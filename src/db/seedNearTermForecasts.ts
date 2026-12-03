@@ -1,0 +1,352 @@
+import type { CoverageSource } from './seedIndustryCoverage.ts';
+
+/**
+ * Live-verified historical predictions, product roadmaps, regulatory milestones, and
+ * policy deadlines made in 2024–2026 whose target verification windows land within ±6 months
+ * of 2026-11-30 (past 6 months recently matured: 2026-06..2026-11; next 6 months coming due:
+ * 2026-12..2027-05).
+ */
+export const NEAR_TERM_FORECAST_SOURCES: CoverageSource[] = [
+  // ── 1 个月内 (2026-12-01 ~ 2026-12-30) ──
+  {
+    leaderName: 'Sundar Pichai',
+    sourceUrl:
+      'https://in.mashable.com/tech/116746/sundar-pichai-says-automated-google-account-suspension-is-resolved-but-internet-is-ready-for-de-goog',
+    sourceTitle: 'Mashable 报道 Sundar Pichai 宣布 2026 年 12 月 1 日扩展账号自助短信核验',
+    platform: 'x',
+    domainTag: '软件',
+    viewpointType: 'prediction',
+    timeHorizon: '1m',
+    targetYear: 2026,
+    publishedAt: '2026-11-30T00:00:00Z',
+    dateDetails: { kind: 'first_published' },
+    summary: '回应谷歌账号自动风控误封风波，宣布自 2026 年 12 月 1 日起扩大自助短信验证适用范围，让用户数秒内自助解封而无需人工等待。',
+    evidenceQuote:
+      "Starting tomorrow, we're expanding the usage of SMS verification in situations like this, so more people can address issues like this in seconds, without waiting on us.",
+    evidenceTranslation:
+      '从明天起，我们将在类似场景下扩大短信验证的使用范围，让更多用户能在几秒钟内自行解决问题，而无需等待我们的人工处理。',
+    reasoningPremise: '自动化反劫持安全模型在规模化运行时难以完全避免误伤，唯有辅以低摩擦即时二次验证才能平衡安全与可用性。',
+  },
+
+  // ── 1–3 个月（2026 年底至 2027 年 2 月） ──
+  {
+    leaderName: 'Christine Lagarde',
+    sourceUrl: 'https://www.globalbankingandfinance.com/ecb-looking-indicators-see-if-december-hike-needed-lagarde/',
+    sourceTitle: 'Global Banking & Finance：拉加德表态 2026 年 12 月欧央行会议将依数据决定是否加息',
+    platform: 'news',
+    domainTag: '金融与资本配置',
+    viewpointType: 'prediction',
+    timeHorizon: '1m',
+    targetYear: 2026,
+    publishedAt: '2026-11-05T00:00:00Z',
+    dateDetails: { kind: 'spoken' },
+    summary: '欧央行行长拉加德在 2026 年 11 月明确表示，将在 12 月政策会议上依据最新通胀、增长、薪资与宏观预测数据决定是否需要进一步加息。',
+    evidenceQuote:
+      'ECB President Christine Lagarde said on Nov 5, 2026 that the bank will rely on incoming economic indicators to determine whether a December rate hike is warranted, with data including inflation, growth, wages, and projections set to guide the decision.',
+    evidenceTranslation:
+      '欧洲央行行长拉加德于 2026 年 11 月 5 日表示，央行将依据即将公布的经济指标决定 12 月是否需要加息，包括通胀、增长、工资及宏观预测在内的数据将指导该决议。',
+    reasoningPremise: '欧元区能源价格波动与薪资粘性使通胀路径仍具不确定性，欧央行坚持逐次会议数据依赖框架。',
+  },
+  {
+    leaderName: 'Jensen Huang',
+    sourceUrl: 'https://nvidianews.nvidia.com/news/rubin-platform-ai-supercomputer',
+    sourceTitle: 'NVIDIA 官方新闻稿：Rubin 平台全面量产并于 2026 年下半年通过合作伙伴出货',
+    platform: 'news',
+    domainTag: '半导体与算力基础设施',
+    viewpointType: 'prediction',
+    timeHorizon: '3m',
+    targetYear: 2026,
+    publishedAt: '2026-05-20T00:00:00Z',
+    dateDetails: { kind: 'first_published' },
+    summary: '英伟达宣布下一代 Vera Rubin 六芯片协同 AI 超级计算平台进入全面量产，合作伙伴产品及云实例于 2026 年下半年正式供货部署。',
+    evidenceQuote:
+      'NVIDIA Rubin is in full production, and Rubin-based products will be available from partners the second half of 2026.',
+    evidenceTranslation:
+      '英伟达 Rubin 已进入全面量产阶段，基于 Rubin 的产品将于 2026 年下半年通过合作伙伴正式供货。',
+    reasoningPremise: '推理 Token 成本与长思考链算力需求指数级攀升，驱动英伟达维持一年一代的机柜级芯片极速迭代节奏。',
+  },
+  {
+    leaderName: 'C.C. Wei',
+    sourceUrl: 'https://bits-chips.com/article/tsmc-unveils-surprise-a16-node-scheduled-for-mass-production-in-2026/',
+    sourceTitle: 'Bits&Chips：台积电发布 A16（1.6nm）制程节点，规划 2026 年下半年量产',
+    platform: 'news',
+    domainTag: '半导体与算力基础设施',
+    viewpointType: 'prediction',
+    timeHorizon: '3m',
+    targetYear: 2026,
+    publishedAt: '2024-04-25T00:00:00Z',
+    dateDetails: { kind: 'first_published' },
+    summary: '台积电早在 2024 年 4 月即公布引入背面供电网络（Super Power Rail）的 A16（1.6nm 级）先进制程路线图，明确计划于 2026 年下半年投入量产。',
+    evidenceQuote:
+      'TSMC has announced that A16 (1.6nm) chips will enter production in the second half of 2026.',
+    evidenceTranslation: '台积电宣布 A16（1.6 纳米）芯片将于 2026 年下半年进入量产。',
+    reasoningPremise: 'AI 加速器对供电效率与高密度布线的严苛需求，使背面供电技术在 2nm 之后提前成为晶圆代工制高点。',
+  },
+  {
+    leaderName: 'Mark Zuckerberg',
+    sourceUrl: 'https://techcrunch.com/2025/07/14/mark-zuckerberg-says-meta-is-building-a-5gw-ai-data-center/',
+    sourceTitle: 'TechCrunch：扎克伯格在 Threads 宣布 1GW 级超算集群 Prometheus 将于 2026 年上线',
+    platform: 'social',
+    domainTag: '半导体与算力基础设施',
+    viewpointType: 'prediction',
+    timeHorizon: '3m',
+    targetYear: 2026,
+    publishedAt: '2025-07-14T00:00:00Z',
+    dateDetails: { kind: 'first_published' },
+    summary: '扎克伯格于 2025 年 7 月在 Threads 公布 Meta 超级智能算力基建规划，计划在 2026 年将位于俄亥俄州的 1 吉瓦级 AI 超算集群 Prometheus 投入运行。',
+    evidenceQuote:
+      'Zuckerberg also noted that Meta plans to bring a 1 GW super cluster, called Prometheus, online in 2026, making it one of the first tech companies to control an AI data center of this size.',
+    evidenceTranslation:
+      '扎克伯格还指出，Meta 计划在 2026 年让名为 Prometheus 的 1 吉瓦超算集群投入运行，使其成为首批掌控这一体量 AI 数据中心的科技公司之一。',
+    reasoningPremise: '前沿大模型与超级智能训练正跨入吉瓦级电力门槛，自建超大规模算力集群成为头部 AI 实验室的核心资本壁垒。',
+  },
+  {
+    leaderName: 'Lei Jun',
+    sourceUrl: 'https://www.cls.cn/detail/2246864',
+    sourceTitle: '财联社：雷军 2026 年新年首场直播定下小米汽车全年 55 万辆交付目标',
+    platform: 'interview',
+    domainTag: '汽车与自动驾驶',
+    viewpointType: 'prediction',
+    timeHorizon: '3m',
+    targetYear: 2026,
+    publishedAt: '2026-01-03T00:00:00Z',
+    sourcePublishedAt: '2026-01-04T00:00:00Z',
+    dateDetails: { kind: 'spoken', firstPublishedOn: '2026-01-04' },
+    summary: '在 2025 年交付超 41 万辆基础上，雷军于 2026 年 1 月 3 日新年直播正式定下小米汽车 2026 年全年 55 万辆交付目标，并希望年底超额完成。',
+    evidenceQuote:
+      '雷军表示，今年会将更多的精力放在汽车上，交付目标既不能太高也不能太低，定在了55万辆，希望2026年底能够超越这个成绩。',
+    evidenceTranslation: null,
+    reasoningPremise: '随着 YU7 等主力车型与产能爬坡同步推进，55 万辆成为检验小米汽车迈入主流头部新能源车企阵营的关键年度标尺。',
+  },
+  {
+    leaderName: 'Wang Chuanfu',
+    sourceUrl: 'http://www.news.cn/auto/20260601/e52ed3bc6f764197999ff5e14edcb3f8/c.html',
+    sourceTitle: '新华网：比亚迪规划天神之眼 C 功能于 2026 年 12 月迎来重大 OTA 升级',
+    platform: 'news',
+    domainTag: '汽车与自动驾驶',
+    viewpointType: 'prediction',
+    timeHorizon: '3m',
+    targetYear: 2026,
+    publishedAt: '2026-05-28T00:00:00Z',
+    sourcePublishedAt: '2026-06-01T00:00:00Z',
+    dateDetails: { kind: 'spoken', firstPublishedOn: '2026-06-01' },
+    summary: '在 2026 年 5 月比亚迪“敢为”智能化战略发布会上公布全民智驾升级时间表，明确天神之眼 C 系统预计于 2026 年 12 月进行重大 OTA 推送。',
+    evidenceQuote: '此外，天神之眼C 的功能即将迎来重大升级，预计今年12月OTA。',
+    evidenceTranslation: null,
+    reasoningPremise: '超 315 万辆智驾存量车队每日沉淀超 2 亿公里真实道路数据，支撑物理 AI 大模型通过年底 OTA 快速反哺大众主力车型。',
+  },
+  {
+    leaderName: 'Wang Chuanfu',
+    sourceUrl: 'https://auto.ifeng.com/c/8y4ePHm8UPL',
+    sourceTitle: '凤凰网：比亚迪匈牙利塞格德工厂规划 2026 年第四季度正式爬坡量产',
+    platform: 'news',
+    domainTag: '工业制造与物流',
+    viewpointType: 'prediction',
+    timeHorizon: '3m',
+    targetYear: 2026,
+    publishedAt: '2026-11-15T00:00:00Z',
+    dateDetails: { kind: 'published' },
+    summary: '比亚迪欧洲首座乘用车整车制造基地——总投资 40 亿欧元的匈牙利塞格德工厂规划于 2026 年第四季度正式进入大批量生产与爬坡阶段，以本地化制造应对欧盟关税。',
+    evidenceQuote:
+      '该基地于2023年底选址，2024年初签署土地预购协议，2025年底首批生产设备运抵匈牙利塞格德，计划于2026年第四季度正式爬坡量产。',
+    evidenceTranslation: null,
+    reasoningPremise: '在欧洲本土落地冲压、焊装、涂装、总装四大工艺与刀片电池产线，是中国车企跨越贸易壁垒并兑现单车海外盈利指引的核心抓手。',
+  },
+  {
+    leaderName: 'Elon Musk',
+    sourceUrl: 'https://techcrunch.com/2026/10/21/tesla-says-it-will-start-selling-cybercabs-by-end-of-year/',
+    sourceTitle: 'TechCrunch：特斯拉宣布将于 2026 年底前开始向客户销售 Cybercab',
+    platform: 'filing',
+    domainTag: '汽车与自动驾驶',
+    viewpointType: 'prediction',
+    timeHorizon: '3m',
+    targetYear: 2026,
+    publishedAt: '2026-10-21T00:00:00Z',
+    dateDetails: { kind: 'spoken' },
+    summary: '特斯拉在 2026 年 10 月财报沟通中宣布，计划于 2026 年底前正式开始向第三方客户销售无方向盘无人出租车 Cybercab。',
+    evidenceQuote:
+      'Tesla said Wednesday it will start selling its Cybercab to customers by the end of the year',
+    evidenceTranslation: '特斯拉周三表示，将于今年年底前开始向客户销售其 Cybercab 车型。',
+    reasoningPremise: '面向外部买家直接销售 Cybercab 有助于加速无人驾驶车队规模扩张，但仍面临无踏板与无后视镜设计的联邦法规合规考验。',
+  },
+  {
+    leaderName: 'Christine Lagarde',
+    sourceUrl: 'https://euperspectives.eu/2026/10/lagarde-early-ecb-exit-neutrality-interest-rates/',
+    sourceTitle: 'EU Perspectives：拉加德确认将于 2027 年 2 月 7 日提前卸任欧洲央行行长',
+    platform: 'interview',
+    domainTag: '公共政策与治理',
+    viewpointType: 'prediction',
+    timeHorizon: '3m',
+    targetYear: 2027,
+    publishedAt: '2026-10-29T00:00:00Z',
+    dateDetails: { kind: 'spoken' },
+    summary: '拉加德在 2026 年 10 月 29 日新闻发布会上解释提前卸任原因，确认将于 2027 年 2 月 7 日（原定八年任期结束前约九个月）离开欧洲央行。',
+    evidenceQuote:
+      '“I don’t think that I can remain neutral. I don’t think that I can be comfortable in that neutrality at the present time,” Ms Lagarde said at the 29 October press conference. As EU Perspectives reported earlier, she will step down on 7 February 2027, almost nine months before her eight-year term was due to end.',
+    evidenceTranslation:
+      '拉加德在 10 月 29 日的新闻发布会上表示：“我认为自己无法继续保持中立，在当前形势下我无法安于这种中立立场。”正如 EU Perspectives 早前报道，她将于 2027 年 2 月 7 日卸任，比其八年任期原定届满时间提前约九个月。',
+    reasoningPremise: '欧洲地缘与能源格局剧变引发央行独立性与政策沟通边界的新张力，行长提前更替也将牵动 2027 年初欧元区货币政策预期。',
+  },
+
+  // ── 3–6 个月（2027 年 3 月至 5 月） ──
+  {
+    leaderName: 'Elon Musk',
+    sourceUrl: 'https://cryptobriefing.com/tesla-ai5-chip-optimus-april-2027/',
+    sourceTitle: 'CryptoBriefing：马斯克确认特斯拉下一代 AI5（HW5）芯片预计 2027 年 4 月量产爬坡',
+    platform: 'news',
+    domainTag: '半导体与算力基础设施',
+    viewpointType: 'prediction',
+    timeHorizon: '6m',
+    targetYear: 2027,
+    publishedAt: '2026-11-22T00:00:00Z',
+    sourcePublishedAt: '2026-11-30T00:00:00Z',
+    dateDetails: { kind: 'spoken', firstPublishedOn: '2026-11-30' },
+    summary: '马斯克于 2026 年 11 月 22 日确认，特斯拉下一代 AI5（HW5）芯片将优先供给 Optimus 人形机器人与训练集群，预计于 2027 年 4 月启动规模量产爬坡。',
+    evidenceQuote:
+      "CEO Elon Musk said on November 22, 2026 that the company's next-generation AI5 chip, also called HW5, will be dedicated to the Optimus humanoid robot program. Tesla vehicles will keep running on the existing AI4 hardware, known as HW4. Volume production of AI5 is expected to ramp up in April 2027.",
+    evidenceTranslation:
+      '首席执行官埃隆·马斯克于 2026 年 11 月 22 日表示，公司下一代 AI5（亦称 HW5）芯片将专用于 Optimus 人形机器人项目，特斯拉汽车将继续沿用现有 AI4（HW4）硬件；AI5 预计将于 2027 年 4 月实现量产爬坡。',
+    reasoningPremise: '人形机器人实时全身运动控制与多模态视觉推理对端侧算力密度要求极高，令 AI5 芯片量产成为 Optimus 规模化交付的前置门槛。',
+  },
+
+  // ── 过去半年内刚过验证期（2026-06 ~ 2026-11，含兑现核验） ──
+  {
+    leaderName: 'Sam Altman',
+    sourceUrl:
+      'https://www.techradar.com/pro/openai-says-it-has-built-an-automated-research-intern-to-carry-out-menial-tasks-and-its-only-just-getting-started',
+    sourceTitle: 'TechRadar：奥特曼 2025 年 10 月预言 2026 年 9 月建成“AI 研究实习生”（2026 年 9 月宣布达成）',
+    platform: 'interview',
+    domainTag: 'AI与世界模型',
+    viewpointType: 'prediction',
+    timeHorizon: '1y',
+    targetYear: 2026,
+    publishedAt: '2025-10-28T00:00:00Z',
+    sourcePublishedAt: '2026-09-10T00:00:00Z',
+    dateDetails: { kind: 'spoken', firstPublishedOn: '2026-09-10' },
+    summary: '奥特曼在 2025 年 10 月直播中立下研发里程碑：有望在 2026 年 9 月建成实习生级 AI 研究助手，并在 2028 年 3 月实现真正的自主 AI 研究员；OpenAI 已于 2026 年 9 月宣布达成第一阶段目标。',
+    evidenceQuote:
+      '"We think it is plausible,” he said, “that by September of next year, we have an intern-level AI research assistant and that by March 2028, we have a legitimate AI researcher."',
+    evidenceTranslation:
+      '他表示：“我们认为这是可行的——到明年 9 月，我们就能拥有一名实习生级别的 AI 研究助手；到 2028 年 3 月，我们将拥有一名真正的 AI 研究员。”',
+    reasoningPremise: '长程编程与实验自动化智能体一旦能够独立承担多日科研子任务，将显著加速前沿模型自身的递归研发效率。',
+  },
+  {
+    leaderName: 'David Ricks',
+    sourceUrl: 'https://www.biopharmadive.com/news/lilly-obesity-pill-orforglipron-fda-decision-dtc-sales/809598/',
+    sourceTitle: 'BioPharma Dive：礼来 CEO 预计口服减重药 Orforglipron 于 2026 年二季度获 FDA 审评决定',
+    platform: 'interview',
+    domainTag: '医药与生命科学',
+    viewpointType: 'prediction',
+    timeHorizon: '6m',
+    targetYear: 2026,
+    publishedAt: '2026-01-14T00:00:00Z',
+    dateDetails: { kind: 'spoken' },
+    summary: '礼来 CEO 大卫·里克斯在 2026 年 1 月摩根大通医疗健康大会上表示，小分子口服 GLP-1 减重药 Orforglipron 审评正加速推进，公司预计 2026 年二季度迎来 FDA 审评决定。',
+    evidenceQuote:
+      'Speaking at the J.P. Morgan conference, CEO David Ricks said he anticipates a “rapid review” for orforglipron that’s currently speeding along “at pace.”',
+    evidenceTranslation:
+      '礼来首席执行官大卫·里克斯在摩根大通大会上表示，他预计 Orforglipron 将迎来“快速审评”，目前整个进程正“按节奏快速推进”。',
+    reasoningPremise: '摆脱冷链与注射限制的口服小分子 GLP-1 药物一旦获批，将极大拓展全球减重与代谢慢病市场的可及人群。',
+  },
+
+  // ── 开放式未来趋势预判（无固定日历节点，充实「期限未明确」视图） ──
+  {
+    leaderName: 'Jensen Huang',
+    sourceUrl: 'https://www.businessinsider.com/nvidia-ceo-jensen-huang-pushes-robot-revolution-taiwan-computex-speech-2024-6',
+    sourceTitle: 'Business Insider：黄仁勋 Computex 主题演讲预言下一波 AI 浪潮是“物理 AI”与全机器人化工厂',
+    platform: 'interview',
+    domainTag: '具身智能',
+    viewpointType: 'prediction',
+    timeHorizon: '5y',
+    publishedAt: '2024-06-03T00:00:00Z',
+    dateDetails: { kind: 'spoken' },
+    summary: '预言人工智能的下一波浪潮是能够理解物理定律并与人类协同工作的“物理 AI”，未来所有工厂都将全面机器人化，由机器人编排并制造机器人产品。',
+    evidenceQuote:
+      '"The next wave of AI is physical AI. AI that understands the laws of physics. AI that can work among us," said Huang, wearing his signature black jacket. "Everything is going to be robotic. All of the factories will be robotic. The factories will orchestrate robots and those robots will be building products that are robotic."',
+    evidenceTranslation:
+      '黄仁勋表示：“下一波 AI 浪潮是物理 AI——能够理解物理规律、能在我们中间协同工作的 AI。未来一切都将走向机器人化，所有工厂都将由机器人运行，工厂编排机器人，而这些机器人将制造出机器人化的产品。”',
+    reasoningPremise: '数字孪生仿真、世界模型与机器人本体制造形成闭环后，AI 将从屏幕信息处理全面跃迁至重塑重工业与物理制造业。',
+  },
+  {
+    leaderName: 'Satya Nadella',
+    sourceUrl: 'https://www.dwarkesh.com/p/satya-nadella',
+    sourceTitle: 'Dwarkesh Podcast：纳德拉谈大模型与超大规模云、状态存储及智能体运行环境的永久绑定',
+    platform: 'podcast',
+    domainTag: '软件',
+    viewpointType: 'prediction',
+    timeHorizon: '5y',
+    publishedAt: '2025-02-19T00:00:00Z',
+    dateDetails: { kind: 'first_published' },
+    summary: '判断未来模型层绝不会脱离云基建孤立存在，智能体必须依赖状态存储与常规计算环境协同运行，模型与超大规模云基础设施的耦合关系将长期延续。',
+    evidenceQuote:
+      "That's what I meant by the hyperscale layer. In the model layer, one is models need ultimately to run on some hyperscale compute. So that nexus, I feel, is going to be there forever. It's not just the model; the model needs state, that means it needs storage, and it needs regular compute for running these agents and the agent environments.",
+    evidenceTranslation:
+      '这就是我所说的超大规模基础设施层。在模型层，模型最终必须运行在某种超大规模算力之上，我认为这种绑定关系将永久存在。这不只是模型本身的问题；模型需要状态，这意味着它需要存储，也需要常规计算资源来运行智能体及其运行环境。',
+    reasoningPremise: '企业级 AI 智能体执行跨系统长流程任务时，对持久化记忆、权限状态与沙箱工具调用的消耗将同步拉动全栈云基础设施需求。',
+  },
+  {
+    leaderName: 'Lei Jun',
+    sourceUrl: 'https://www.thepaper.cn/newsDetail_forward_34492079',
+    sourceTitle: '澎湃新闻：雷军谈 AI 走向物理世界并与终端深度结合将释放巨大商业机会',
+    platform: 'interview',
+    domainTag: '具身智能',
+    viewpointType: 'prediction',
+    timeHorizon: '5y',
+    publishedAt: '2026-11-17T00:00:00Z',
+    dateDetails: { kind: 'spoken' },
+    summary: '断言 AI 是一个全新的时代，未来随着大模型从虚拟屏幕走向物理世界，与手机、汽车、家电及机器人等终端深度结合，将释放极其庞大的商业机会。',
+    evidenceQuote:
+      '“AI是一个全新的时代，一定会带来非常多的商业机会，尤其是AI走向物理世界，与终端和各种应用场景深度结合以后，将释放巨大机会。”',
+    evidenceTranslation: null,
+    reasoningPremise: '纯云端对话应用的商业闭环相对有限，而掌握海量硬件终端入口与制造供应链的企业最有机会把 AI 转化为真实消费与产业增量。',
+  },
+  {
+    leaderName: 'Wang Xingxing',
+    sourceUrl: 'https://www.cls.cn/detail/2459117',
+    sourceTitle: '财联社：王兴兴定义通用人形机器人爆发临界点——陌生家庭语音自主完成 80% 日常任务',
+    platform: 'interview',
+    domainTag: '具身智能',
+    viewpointType: 'prediction',
+    timeHorizon: '5y',
+    publishedAt: '2026-08-20T00:00:00Z',
+    dateDetails: { kind: 'published' },
+    summary: '明确勾勒通用人形机器人未来的产业爆发临界点：当一台机器人进入任意陌生家庭环境、仅靠语音指令即可自主完成约 80% 的日常任务时，具身智能即迎来实质性爆发。',
+    evidenceQuote:
+      '他强调，未来的产业爆发临界点十分明确：当我们可以将一台机器人带入任意陌生的家庭环境，它能够依靠语音语言指令，自主完成80%左右的日常任务，这就意味着具身智能实现了实质性突破，也是通用机器人产业迎来爆发的重要临界点。',
+    evidenceTranslation: null,
+    reasoningPremise: '家庭场景是高度非结构化的终极试金石，只有跨越跨环境零样本泛化门槛，通用人形机器人才能从工业专用迈向消费级普及。',
+  },
+  {
+    leaderName: 'Robin Li',
+    sourceUrl: 'https://www.cls.cn/detail/2536992',
+    sourceTitle: '财联社：李彦宏预判 AI 落地的深层瓶颈在组织重构，提出未来“智能组织”三大原则',
+    platform: 'interview',
+    domainTag: '软件',
+    viewpointType: 'prediction',
+    timeHorizon: '3y',
+    publishedAt: '2026-11-17T00:00:00Z',
+    dateDetails: { kind: 'spoken' },
+    summary: '判断大模型能力已足够强大，未来企业能否兑现 AI 红利取决于组织方式能否同步重构——打破岗位边界、数字化沉淀隐性知识并建立人机智能体工作流闭环。',
+    evidenceQuote:
+      '他强调，AI落地的深层障碍在组织层面，就好比电机虽然装进工厂，但流水线尚未发明时，电对GDP的贡献有限。大模型能力已经很强，企业组织方式跟不上，同样难以获益。他由此提出智能组织的三条原则：打破岗位边界，因为AI是个通才，一个人可以同时扮演很多角色；沉淀隐性知识，把只存在于人脑中的经验数字化；形成工作流闭环，让人与智能体协作的每个环节数据流通。',
+    evidenceTranslation: null,
+    reasoningPremise: '正如电力革命需等待流水线组织发明才引爆工业生产率，AI 价值释放必须突破传统部门墙与经验孤岛，让智能体深度融入业务流。',
+  },
+  {
+    leaderName: 'Demis Hassabis',
+    sourceUrl: 'https://www.cam.ac.uk/stories/demis-hassabis-AI-Cambridge',
+    sourceTitle: '剑桥大学官网：哈萨比斯宣告 AI 正引领生命科学迈入“数字速度”新药研发时代',
+    platform: 'interview',
+    domainTag: '医药与生命科学',
+    viewpointType: 'prediction',
+    timeHorizon: '10y',
+    publishedAt: '2025-03-24T00:00:00Z',
+    dateDetails: { kind: 'first_published' },
+    summary: '在剑桥大学演讲中指出，借助人工智能与计算生物学模型，生命科学正迈入以“数字速度（digital speed）”推进新药发现的全新纪元。',
+    evidenceQuote:
+      "Nobel laureate and Cambridge University alumnus Sir Demis Hassabis heralds a new era of 'digital speed' drug discovery",
+    evidenceTranslation:
+      '诺贝尔奖得主、剑桥大学校友德米斯·哈萨比斯宣告“数字速度”新药研发新时代的到来。',
+    reasoningPremise: '当蛋白质结构预测、分子相互作用模拟与虚拟细胞模型逐步成熟，漫长的物理湿实验试错将大规模前置至高速数字仿真完成。',
+  },
+];

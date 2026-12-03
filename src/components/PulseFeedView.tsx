@@ -1,0 +1,939 @@
+import { forecastTarget } from '../lib/forecastTimeline.ts';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  BookmarkPlus,
+  Check,
+  ChevronDown,
+  Copy,
+  FileSearch,
+  Scale,
+  Search,
+  SlidersHorizontal,
+  Star,
+  X,
+} from 'lucide-react';
+import { apiGet, getCachedApiGet } from '../lib/api.ts';
+import { DOMAIN_TAGS } from '../lib/constants.ts';
+import {
+  formatMarkdownCitation,
+  formatTimestampSec,
+  PLATFORM_LABELS,
+  VIEWPOINT_TYPE_LABELS,
+} from '../lib/format.ts';
+import { matchesLeaderQuery } from '../lib/leaderSearch.ts';
+import { localizeDomain, useLanguage } from '../context/LanguageContext.tsx';
+import { useResearchWorkspace } from '../context/ResearchWorkspaceContext.tsx';
+import type { LeaderRecord, ViewpointRecord } from '../types/research.ts';
+import { LeaderAvatar } from './LeaderAvatar.tsx';
+import { ViewpointEvidenceStatus } from './ViewpointEvidenceStatus.tsx';
+import { publicationDate } from '../lib/publicationWindow.ts';
+import { ViewpointDates } from './ViewpointDates.tsx';
+import { DailyBriefingPanel } from './DailyBriefingPanel.tsx';
+
+interface PulseFeedViewProps {
+  leaders: LeaderRecord[];
+  onOpenEvidenceById: (id: string) => Promise<void>;
+  onSelectEvidence: (vp: ViewpointRecord) => void;
+  onOpenLeader: (leaderId: string) => void;
+  onStartPk: (leaderId: string, domainTag: string) => void;
+  onStartPkPair: (leaderAId: string, leaderBId: string, domainTag: string) => void;
+}
+
+function relativeDateHint(isoDate: string, todayIso: string, lang: 'zh' | 'en'): string | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) return null;
+  if (isoDate === todayIso) return lang === 'en' ? 'Today' : '今日';
+  const d1 = new Date(`${todayIso}T00:00:00Z`).getTime();
+  const d2 = new Date(`${isoDate}T00:00:00Z`).getTime();
+  const diffDays = Math.round((d1 - d2) / (24 * 60 * 60 * 1000));
+  if (diffDays === 1) return lang === 'en' ? 'Yesterday' : '昨日';
+  if (diffDays > 1 && diffDays <= 6) return lang === 'en' ? `${diffDays}d ago` : `${diffDays} 天前`;
+  return null;
+}
+
+export function PulseFeedView({
+  leaders,
+  onOpenEvidenceById,
+  onSelectEvidence,
+  onOpenLeader,
+  onStartPk,
+  onStartPkPair,
+}: PulseFeedViewProps) {
+  const { followedLeaderIds, followedDomains, openSaveToNotebook } = useResearchWorkspace();
+  const { lang, t } = useLanguage();
+  const [watchlistOnly, setWatchlistOnly] = useState(false);
+  const [dateBasis, setDateBasis] = useState<'source' | 'recorded'>('source');
+  const [day, setDay] = useState('');
+  const [days, setDays] = useState<number | null>(7);
+  const [domain, setDomain] = useState<string>('all');
+  const [viewpointType, setViewpointType] = useState<string>('all');
+  const [platformFilter, setPlatformFilter] = useState<string>('all');
+  const [selectedLeaderIds, setSelectedLeaderIds] = useState<string[]>([]);
+  const [leaderDropdownOpen, setLeaderDropdownOpen] = useState(false);
+  const [leaderDropdownSearch, setLeaderDropdownSearch] = useState('');
+  const [search, setSearch] = useState('');
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+
+  const filteredDropdownLeaders = useMemo(() => {
+    const q = leaderDropdownSearch.trim();
+    if (!q) return leaders;
+    return leaders.filter((l) => matchesLeaderQuery(l, q));
+  }, [leaders, leaderDropdownSearch]);
+
+  const [verification, setVerification] = useState('all');
+  const [page, setPage] = useState(1);
+  const [showWatchlistHelp, setShowWatchlistHelp] = useState(false);
+  const pageSize = 20;
+  const hasWatchlist = followedLeaderIds.length > 0 || followedDomains.length > 0;
+
+  const feedUrl = useMemo(() => {
+    const params = new URLSearchParams({ page: String(page), limit: String(pageSize) });
+    if (search.trim()) params.set('q', search.trim());
+    if (verification !== 'all') params.set('verification', verification);
+    if (watchlistOnly && hasWatchlist) {
+      if (followedLeaderIds.length > 0) params.set('watchLeaderIds', followedLeaderIds.join(','));
+      if (followedDomains.length > 0) params.set('watchDomains', followedDomains.join(','));
+    }
+    if (dateBasis === 'recorded') params.set('dateBasis', dateBasis);
+    if (day) params.set('day', day);
+    else if (days !== null) params.set('days', String(days));
+    if (domain !== 'all') params.set('domain', domain);
+    if (viewpointType !== 'all') params.set('type', viewpointType);
+    if (platformFilter !== 'all') params.set('platform', platformFilter);
+    if (selectedLeaderIds.length > 0) params.set('leaderIds', selectedLeaderIds.join(','));
+    return `/api/viewpoints?${params.toString()}`;
+  }, [
+    dateBasis,
+    day,
+    days,
+    domain,
+    viewpointType,
+    platformFilter,
+    selectedLeaderIds,
+    search,
+    verification,
+    page,
+    watchlistOnly,
+    hasWatchlist,
+    followedLeaderIds,
+    followedDomains,
+  ]);
+
+  const initialCachedFeed = getCachedApiGet<{ viewpoints: ViewpointRecord[]; total: number }>(feedUrl);
+  const [viewpoints, setViewpoints] = useState<ViewpointRecord[]>(() => initialCachedFeed?.viewpoints ?? []);
+  const [total, setTotal] = useState<number>(() => initialCachedFeed?.total ?? 0);
+  const [loading, setLoading] = useState<boolean>(() => !initialCachedFeed);
+  const [error, setError] = useState<string | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const todayIso = useMemo(() => publicationDate(new Date()), []);
+
+  useEffect(() => {
+    if (!hasWatchlist && watchlistOnly) {
+      setWatchlistOnly(false);
+    }
+  }, [hasWatchlist, watchlistOnly]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const cached = getCachedApiGet<{ viewpoints: ViewpointRecord[]; total: number }>(feedUrl);
+    if (cached) {
+      setViewpoints(cached.viewpoints);
+      setTotal(cached.total);
+      setLoading(false);
+      setError(null);
+      return;
+    }
+
+    setLoading(true);
+    setError(null);
+
+    const timer = window.setTimeout(
+      () => {
+        apiGet<{ viewpoints: ViewpointRecord[]; total: number }>(feedUrl)
+          .then((res) => {
+            if (!cancelled) {
+              setViewpoints(res.viewpoints);
+              setTotal(res.total);
+            }
+          })
+          .catch((err) => {
+            if (!cancelled) setError(err instanceof Error ? err.message : '加载观点流失败');
+          })
+          .finally(() => {
+            if (!cancelled) setLoading(false);
+          });
+      },
+      search.trim() ? 220 : 0
+    );
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [feedUrl, search]);
+
+  const toggleLeader = (id: string) => {
+    setPage(1);
+    setSelectedLeaderIds((prev) => {
+      const adding = !prev.includes(id);
+      if (adding && dateBasis === 'source' && !day && days === 7) setDays(null);
+      return adding ? [...prev, id] : prev.filter((item) => item !== id);
+    });
+  };
+
+  const handleCopy = async (vp: ViewpointRecord) => {
+    try {
+      await navigator.clipboard.writeText(formatMarkdownCitation(vp));
+      setCopiedId(vp.id);
+      setTimeout(() => setCopiedId((cur) => (cur === vp.id ? null : cur)), 1600);
+    } catch {
+      // Clipboard blocked
+    }
+  };
+
+  const resetAllFilters = () => {
+    setPage(1);
+    setDateBasis('source');
+    setVerification('all');
+    setDay('');
+    setDays(null);
+    setDomain('all');
+    setViewpointType('all');
+    setPlatformFilter('all');
+    setSelectedLeaderIds([]);
+    setLeaderDropdownSearch('');
+    setWatchlistOnly(false);
+    setSearch('');
+  };
+
+  const advancedFilterCount = useMemo(() => {
+    let count = 0;
+    if (dateBasis === 'recorded') count += 1;
+    if (day) count += 1;
+    if (platformFilter !== 'all') count += 1;
+    if (viewpointType !== 'all') count += 1;
+    if (verification !== 'all') count += 1;
+    if (selectedLeaderIds.length > 0) count += 1;
+    return count;
+  }, [dateBasis, day, platformFilter, viewpointType, verification, selectedLeaderIds]);
+
+  const hasAnyActiveFilter =
+    domain !== 'all' || watchlistOnly || search.trim().length > 0 || advancedFilterCount > 0;
+
+  // Group viewpoints chronologically by display date for a calmer, scannable stream rhythm
+  const groupedByDate = useMemo(() => {
+    const groups: Array<{ dateKey: string; items: ViewpointRecord[] }> = [];
+    const map = new Map<string, ViewpointRecord[]>();
+    for (const vp of viewpoints) {
+      const dateKey =
+        dateBasis === 'recorded'
+          ? publicationDate(new Date(vp.createdAt))
+          : vp.sourcePublishedDate || publicationDate(new Date(vp.publishedAt));
+      let arr = map.get(dateKey);
+      if (!arr) {
+        arr = [];
+        map.set(dateKey, arr);
+        groups.push({ dateKey, items: arr });
+      }
+      arr.push(vp);
+    }
+    return groups;
+  }, [viewpoints, dateBasis]);
+
+  return (
+    <div className="space-y-5">
+      {/* Clean Single-Row Header */}
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-5 border-b border-slate-200 dark:border-slate-800">
+        <div className="space-y-1 max-w-2xl">
+          <h1 className="text-xl font-semibold tracking-tight text-slate-900 dark:text-slate-50 [text-wrap:balance]">
+            {dateBasis === 'recorded'
+              ? t('最近补录', 'Recently Added')
+              : !day && days === null
+                ? t('观点历史库', 'Viewpoint Archive')
+                : t('近期异动流', 'Pulse Feed')}
+          </h1>
+          <p className="text-sm text-slate-500 dark:text-slate-400">
+            {dateBasis === 'recorded'
+              ? t(
+                  '按入库时间查看最新补充的观点，原始发言与刊载日期保留在每条底部。',
+                  'Browse viewpoints by ingestion date; confirmed source dates remain on each entry.'
+                )
+              : t(
+                  `追踪 ${leaders.length || 80} 位国内外核心人物的公开表态、预测与前沿论文，按来源日期倒序归档。`,
+                  `Track ${leaders.length || 80} public figures across speeches, social posts, and papers.`
+                )}
+          </p>
+        </div>
+
+        {/* Single primary time-range segmented switcher */}
+        <div
+          className="inline-flex items-center self-start sm:self-auto rounded-lg border border-slate-200 bg-slate-100 p-1 dark:border-slate-800 dark:bg-slate-900 shrink-0"
+          role="group"
+          aria-label={t('时间范围筛选（北京时间）', 'Time range filter')}
+        >
+          {[
+            { label: t('近 7 天', '7 Days'), value: 7 },
+            { label: t('近 30 天', '30 Days'), value: 30 },
+            { label: t('全部记录', 'All Time'), value: null },
+          ].map((option) => {
+            const selected = !day && days === option.value;
+            return (
+              <button
+                key={option.label}
+                type="button"
+                aria-pressed={selected}
+                onClick={() => {
+                  setPage(1);
+                  setDay('');
+                  setDays(option.value);
+                }}
+                className={`whitespace-nowrap shrink-0 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                  selected
+                    ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-800 dark:text-slate-50'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+                }`}
+              >
+                {option.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Daily 3-Minute Research Briefing (Unread + Forecast Deadlines + Conflicts + Domain Heat) */}
+      <DailyBriefingPanel
+        leaders={leaders}
+        onOpenEvidenceById={onOpenEvidenceById}
+        onSelectEvidence={onSelectEvidence}
+        onOpenLeader={onOpenLeader}
+        onStartPkPair={onStartPkPair}
+      />
+
+      {/* Unified Compact Toolbar + Collapsible Advanced Filters */}
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center gap-2.5">
+          {/* Primary Search */}
+          <div className="relative flex-1 min-w-[220px]">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="search"
+              aria-label="搜索观点"
+              value={search}
+              onChange={(e) => {
+                const query = e.target.value;
+                if (dateBasis === 'source' && !day && !search.trim() && query.trim()) setDays(null);
+                setPage(1);
+                setSearch(query);
+              }}
+              placeholder={t(
+                '检索观点摘要、原声证据、关键词或大佬姓名…',
+                'Search summaries, verbatim quotes, keywords or leaders...'
+              )}
+              className="w-full h-9 pl-9 pr-3 text-xs rounded-md bg-white dark:bg-[#11141B] border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600/25"
+            />
+          </div>
+
+          {/* Domain Select (replaces noisy 12-button scrolling strip) */}
+          <select
+            value={domain}
+            onChange={(e) => {
+              setPage(1);
+              setDomain(e.target.value);
+            }}
+            className="h-9 px-3 text-xs font-medium rounded-md bg-white dark:bg-[#11141B] border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-600/25 shrink-0"
+            aria-label={t('按赛道筛选', 'Filter by domain')}
+          >
+            <option value="all">{t('全部赛道', 'All Domains')}</option>
+            {DOMAIN_TAGS.map((tag) => (
+              <option key={tag} value={tag}>
+                {localizeDomain(tag, lang)}
+              </option>
+            ))}
+          </select>
+
+          {/* Watchlist Toggle */}
+          <button
+            type="button"
+            aria-pressed={watchlistOnly}
+            aria-describedby={showWatchlistHelp && !hasWatchlist ? 'watchlist-help' : undefined}
+            onClick={() => {
+              if (!hasWatchlist && !watchlistOnly) {
+                setShowWatchlistHelp(true);
+                return;
+              }
+              setShowWatchlistHelp(false);
+              setPage(1);
+              setWatchlistOnly((value) => !value);
+            }}
+            className={`h-9 px-3 inline-flex items-center gap-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+              watchlistOnly
+                ? 'border-amber-500 bg-amber-500/10 text-amber-800 dark:text-amber-300'
+                : 'bg-white dark:bg-[#11141B] border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/80'
+            }`}
+          >
+            <Star
+              className={`w-3.5 h-3.5 ${
+                watchlistOnly ? 'fill-amber-500 text-amber-500' : 'text-slate-400'
+              }`}
+            />
+            {t('仅看关注', 'Watchlist')}
+            {hasWatchlist && (
+              <span className="font-mono tabular-nums text-[11px] opacity-80">
+                ({followedLeaderIds.length + followedDomains.length})
+              </span>
+            )}
+          </button>
+
+          {/* Advanced Filter Drawer Toggle */}
+          <button
+            type="button"
+            aria-expanded={advancedOpen}
+            onClick={() => setAdvancedOpen((prev) => !prev)}
+            className={`h-9 px-3 inline-flex items-center gap-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+              advancedOpen || advancedFilterCount > 0
+                ? 'border-slate-900 bg-slate-900 text-white dark:border-slate-100 dark:bg-slate-100 dark:text-slate-900'
+                : 'bg-white dark:bg-[#11141B] border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/80'
+            }`}
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5" />
+            {t('高级筛选', 'Filters')}
+            {advancedFilterCount > 0 && (
+              <span className="font-mono tabular-nums text-[11px] opacity-85">
+                ({advancedFilterCount})
+              </span>
+            )}
+            <ChevronDown
+              className={`w-3.5 h-3.5 transition-transform ${advancedOpen ? 'rotate-180' : ''}`}
+            />
+          </button>
+
+          {/* Compact Result Counter */}
+          <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400 ml-auto whitespace-nowrap">
+            {loading ? t('加载中…', 'Loading…') : t(`共 ${total} 条`, `${total} entries`)}
+          </span>
+        </div>
+
+        {showWatchlistHelp && !hasWatchlist && (
+          <p id="watchlist-help" role="status" className="text-xs text-slate-600 dark:text-slate-400">
+            请先在上方「订阅配置」或人物档案页添加关注人物/赛道。
+          </p>
+        )}
+
+        {/* Collapsible Advanced Filter Panel */}
+        {advancedOpen && (
+          <div className="p-4 rounded-lg bg-slate-50/80 dark:bg-slate-900/40 border border-slate-200 dark:border-slate-800 space-y-3">
+            <div className="flex flex-wrap items-center gap-2.5">
+              {/* Date basis */}
+              <div
+                className="inline-flex items-center rounded-md border border-slate-200 bg-white p-0.5 dark:border-slate-700 dark:bg-[#11141B]"
+                role="group"
+                aria-label={t('日期口径', 'Date basis')}
+              >
+                {([
+                  { basis: 'source', label: t('按来源日期', 'Source date') },
+                  { basis: 'recorded', label: t('最近补录', 'Recently added') },
+                ] as const).map((option) => (
+                  <button
+                    key={option.basis}
+                    type="button"
+                    aria-pressed={dateBasis === option.basis}
+                    onClick={() => {
+                      if (option.basis === dateBasis) return;
+                      setDateBasis(option.basis);
+                      setDay('');
+                      setDays(7);
+                      setPage(1);
+                    }}
+                    className={`whitespace-nowrap rounded px-2.5 py-1 text-xs font-medium ${
+                      dateBasis === option.basis
+                        ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
+                        : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    {option.label}
+                  </button>
+                ))}
+              </div>
+
+              {/* Exact Date */}
+              <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400">
+                <span className="whitespace-nowrap">{t('指定日期', 'Exact date')}</span>
+                <input
+                  type="date"
+                  value={day}
+                  max={todayIso}
+                  onChange={(event) => {
+                    setPage(1);
+                    setDay(event.target.value);
+                  }}
+                  className="h-8 rounded-md border border-slate-200 bg-white px-2 text-xs font-mono text-slate-800 dark:border-slate-700 dark:bg-[#11141B] dark:text-slate-100"
+                />
+              </label>
+
+              {/* Platform */}
+              <select
+                value={platformFilter}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  if (next !== 'all' && dateBasis === 'source' && !day && days === 7) setDays(null);
+                  setPage(1);
+                  setPlatformFilter(next);
+                }}
+                className="h-8 px-2.5 text-xs font-medium rounded-md bg-white dark:bg-[#11141B] border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 shrink-0"
+                aria-label={t('按信源类型筛选', 'Filter by source platform')}
+              >
+                <option value="all">{t('全部信源', 'All Sources')}</option>
+                <option value="paper">{t('学术论文 / arXiv', 'Academic Papers')}</option>
+                <option value="youtube">{t('YouTube 访谈', 'YouTube')}</option>
+                <option value="x">X (Twitter)</option>
+                <option value="social">{t('公开社交媒体', 'Social Platforms')}</option>
+                <option value="podcast">{t('播客逐字稿', 'Podcasts')}</option>
+                <option value="interview">{t('媒体访谈与报道', 'Interviews')}</option>
+                <option value="filing">{t('财报与监管披露', 'Earnings & Filings')}</option>
+                <option value="news">{t('官方发布 / 股东信', 'Official / Letters')}</option>
+                <option value="manual">{t('手动录入', 'Manual')}</option>
+              </select>
+
+              {/* Viewpoint Type */}
+              <select
+                value={viewpointType}
+                onChange={(e) => {
+                  setPage(1);
+                  setViewpointType(e.target.value);
+                }}
+                className="h-8 px-2.5 text-xs font-medium rounded-md bg-white dark:bg-[#11141B] border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 shrink-0"
+                aria-label={t('按观点性质筛选', 'Filter by viewpoint type')}
+              >
+                <option value="all">{t('全部性质', 'All Types')}</option>
+                <option value="prediction">{t('趋势预测', 'Forecasts')}</option>
+                <option value="value">{t('底层价值观', 'Core Values')}</option>
+                <option value="judgment">{t('现状判断', 'Judgments')}</option>
+              </select>
+
+              {/* Verification Status */}
+              <select
+                aria-label="预测复盘状态"
+                value={verification}
+                onChange={(event) => {
+                  const next = event.target.value;
+                  if (next !== 'all' && dateBasis === 'source' && !day && days === 7) setDays(null);
+                  setPage(1);
+                  setVerification(next);
+                }}
+                className="h-8 px-2.5 text-xs font-medium rounded-md bg-white dark:bg-[#11141B] border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 shrink-0"
+              >
+                <option value="all">{t('全部复盘状态', 'All Review Status')}</option>
+                <option value="pending">{t('暂无复盘结果', 'Unreviewed')}</option>
+                <option value="reviewed">{t('有复盘记录', 'Reviewed')}</option>
+              </select>
+
+              {/* Multi-Select Leaders Popover */}
+              <div className="relative shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setLeaderDropdownOpen((o) => !o)}
+                  className="h-8 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium rounded-md bg-white dark:bg-[#11141B] border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/80 whitespace-nowrap"
+                >
+                  {selectedLeaderIds.length > 0
+                    ? t(`已选 ${selectedLeaderIds.length} 位人物`, `${selectedLeaderIds.length} leaders`)
+                    : t('指定人物（多选）', 'Select Leaders')}
+                  <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+                </button>
+
+                {leaderDropdownOpen && (
+                  <>
+                    <div
+                      className="fixed inset-0 z-20"
+                      onClick={() => setLeaderDropdownOpen(false)}
+                    />
+                    <div className="absolute right-0 mt-1.5 w-80 max-h-96 flex flex-col z-30 bg-white dark:bg-[#141821] border border-slate-200 dark:border-slate-700 rounded-lg shadow-lg p-2 space-y-1.5">
+                      <div className="flex items-center justify-between px-2 py-1 border-b border-slate-100 dark:border-slate-800 shrink-0">
+                        <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                          勾选追踪人物（共 {leaders.length} 位）
+                        </span>
+                        {selectedLeaderIds.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPage(1);
+                              setSelectedLeaderIds([]);
+                            }}
+                            className="text-[11px] text-blue-700 dark:text-blue-400 hover:underline"
+                          >
+                            清空
+                          </button>
+                        )}
+                      </div>
+                      <div className="relative px-1 shrink-0">
+                        <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          type="text"
+                          value={leaderDropdownSearch}
+                          onChange={(e) => setLeaderDropdownSearch(e.target.value)}
+                          placeholder="搜索姓名、中文名或别名（如老黄、木头姐）..."
+                          className="w-full h-8 pl-8 pr-2.5 text-xs rounded-md bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+                        />
+                      </div>
+                      <div className="overflow-y-auto space-y-0.5 flex-1">
+                        {filteredDropdownLeaders.map((leader) => {
+                          const checked = selectedLeaderIds.includes(leader.id);
+                          return (
+                            <button
+                              key={leader.id}
+                              type="button"
+                              onClick={() => toggleLeader(leader.id)}
+                              className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-md text-left text-xs transition-colors ${
+                                checked
+                                  ? 'bg-blue-50 dark:bg-blue-950/50 text-blue-900 dark:text-blue-100'
+                                  : 'text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                              }`}
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                <LeaderAvatar
+                                  initials={leader.avatarInitials}
+                                  tone={leader.avatarTone}
+                                  name={leader.name}
+                                  avatarUrl={leader.avatarUrl}
+                                  size="xs"
+                                />
+                                <span className="truncate font-medium">
+                                  {leader.nameCn ? `${leader.name} · ${leader.nameCn}` : leader.name}
+                                </span>
+                                <span className="text-[11px] text-slate-400 truncate">
+                                  {leader.company}
+                                </span>
+                              </div>
+                              {checked && <Check className="w-3.5 h-3.5 text-blue-600 shrink-0" />}
+                            </button>
+                          );
+                        })}
+                        {filteredDropdownLeaders.length === 0 && (
+                          <p className="text-xs text-slate-400 text-center py-4">未匹配到相关人物</p>
+                        )}
+                      </div>
+                    </div>
+                  </>
+                )}
+              </div>
+
+              {hasAnyActiveFilter && (
+                <button
+                  type="button"
+                  onClick={resetAllFilters}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 ml-auto whitespace-nowrap"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  {t('重置全部筛选', 'Reset All')}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Quiet inline active-filter summary when advanced drawer is closed */}
+        {!advancedOpen && advancedFilterCount > 0 && (
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
+            <span>{t('已生效筛选：', 'Active filters:')}</span>
+            {dateBasis === 'recorded' && <span>{t('按最近补录排序', 'Sorted by added date')}</span>}
+            {day && <span className="font-mono">{t(`日期 ${day}`, `Date ${day}`)}</span>}
+            {platformFilter !== 'all' && (
+              <span>{PLATFORM_LABELS[platformFilter as keyof typeof PLATFORM_LABELS] ?? platformFilter}</span>
+            )}
+            {viewpointType !== 'all' && (
+              <span>
+                {VIEWPOINT_TYPE_LABELS[viewpointType as keyof typeof VIEWPOINT_TYPE_LABELS] ??
+                  viewpointType}
+              </span>
+            )}
+            {verification !== 'all' && (
+              <span>{verification === 'reviewed' ? t('有复盘记录', 'Reviewed') : t('暂无复盘', 'Unreviewed')}</span>
+            )}
+            {selectedLeaderIds.length > 0 && (
+              <span>{t(`已指定 ${selectedLeaderIds.length} 位人物`, `${selectedLeaderIds.length} leaders`)}</span>
+            )}
+            <button
+              type="button"
+              onClick={resetAllFilters}
+              className="text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap"
+            >
+              {t('清空', 'Clear')}
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Error State */}
+      {error && (
+        <div className="p-4 rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/40 text-xs text-red-700 dark:text-red-300">
+          {error}
+        </div>
+      )}
+
+      {/* Date-Grouped Editorial Stream */}
+      {loading ? (
+        <div className="rounded-lg bg-white dark:bg-[#11141B] border border-slate-200 dark:border-slate-800 divide-y divide-slate-200 dark:divide-slate-800">
+          {Array.from({ length: 5 }).map((_, idx) => (
+            <div key={idx} className="p-5 space-y-3 animate-pulse">
+              <div className="h-3.5 bg-slate-100 dark:bg-slate-800 rounded w-1/4" />
+              <div className="h-5 bg-slate-100 dark:bg-slate-800 rounded w-4/5" />
+              <div className="h-3 bg-slate-100 dark:bg-slate-800 rounded w-2/5" />
+            </div>
+          ))}
+        </div>
+      ) : viewpoints.length === 0 ? (
+        <div className="py-16 px-6 text-center rounded-lg bg-white dark:bg-[#11141B] border border-slate-200 dark:border-slate-800 space-y-3">
+          <p className="text-sm font-medium text-slate-700 dark:text-slate-300">
+            {t('当前筛选条件下暂无符合条件的观点记录', 'No matching viewpoints under current filters')}
+          </p>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            {t(
+              '你可以放宽时间范围至「近 30 天 / 全部记录」或清空筛选条件。',
+              'Try broadening the time range to Last 30 Days / All Time or clearing filters.'
+            )}
+          </p>
+          <div className="pt-2">
+            <button
+              type="button"
+              onClick={resetAllFilters}
+              className="px-3.5 py-2 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+            >
+              {t('重置筛选并查看全部记录', 'Reset Filters & View All')}
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="space-y-5">
+          {groupedByDate.map((group) => {
+            const relHint = relativeDateHint(group.dateKey, todayIso, lang);
+            return (
+              <section
+                key={group.dateKey}
+                className="rounded-lg bg-white dark:bg-[#11141B] border border-slate-200 dark:border-slate-800 overflow-hidden"
+              >
+                {/* Clean Date Section Bar */}
+                <header className="px-5 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40 flex items-center justify-between text-xs">
+                  <div className="flex items-center gap-2">
+                    <time
+                      dateTime={group.dateKey}
+                      className="font-mono tabular-nums font-semibold text-slate-800 dark:text-slate-200"
+                    >
+                      {group.dateKey}
+                    </time>
+                    {relHint && (
+                      <>
+                        <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">
+                          ·
+                        </span>
+                        <span className="text-slate-500 dark:text-slate-400">{relHint}</span>
+                      </>
+                    )}
+                    {dateBasis === 'recorded' && (
+                      <>
+                        <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">
+                          ·
+                        </span>
+                        <span className="text-slate-500 dark:text-slate-400">
+                          {t('入库批次', 'Added')}
+                        </span>
+                      </>
+                    )}
+                  </div>
+                  <span className="font-mono tabular-nums text-slate-400">
+                    {t(`${group.items.length} 条`, `${group.items.length} items`)}
+                  </span>
+                </header>
+
+                {/* Hairline-Divided Feed Entries */}
+                <div className="divide-y divide-slate-200/80 dark:divide-slate-800">
+                  {group.items.map((vp) => {
+                    const ts = formatTimestampSec(vp.videoTimestampSec);
+                    const target = vp.viewpointType === 'prediction' ? forecastTarget(vp) : null;
+                    return (
+                      <article
+                        key={vp.id}
+                        className="px-5 py-4 hover:bg-slate-50/50 dark:hover:bg-slate-900/35 transition-colors space-y-2.5"
+                      >
+                        {/* Tier 1: Strictly 4 high-signal essentials */}
+                        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-xs">
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
+                            <button
+                              type="button"
+                              onClick={() => onOpenLeader(vp.leader.id)}
+                              className="inline-flex items-center gap-2 group"
+                            >
+                              <LeaderAvatar
+                                initials={vp.leader.avatarInitials}
+                                tone={vp.leader.avatarTone}
+                                name={vp.leader.name}
+                                avatarUrl={vp.leader.avatarUrl}
+                                size="xs"
+                              />
+                              <span className="font-semibold text-slate-900 dark:text-slate-100 group-hover:underline">
+                                {vp.leader.nameCn
+                                  ? `${vp.leader.nameCn} · ${vp.leader.name}`
+                                  : vp.leader.name}
+                              </span>
+                            </button>
+                            <span className="text-slate-400 dark:text-slate-500">
+                              {vp.leader.company}
+                            </span>
+                            <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">
+                              ·
+                            </span>
+                            <span className="font-medium text-slate-700 dark:text-slate-300">
+                              {localizeDomain(vp.domainTag, lang)}
+                            </span>
+                            <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">
+                              ·
+                            </span>
+                            <span className="text-slate-500 dark:text-slate-400">
+                              {VIEWPOINT_TYPE_LABELS[vp.viewpointType]}
+                            </span>
+                          </div>
+
+                          {vp.viewpointType === 'prediction' && (
+                            <span className="font-mono tabular-nums font-semibold text-blue-700 dark:text-blue-400 shrink-0">
+                              {t('目标期 ', 'Target ')}
+                              {target?.label ?? t('待确认', 'TBD')}
+                            </span>
+                          )}
+                        </div>
+
+                        {/* Tier 2: Unobstructed Primary Summary & Optional Premise */}
+                        <div className="space-y-1.5 max-w-4xl">
+                          <h2 className="text-[15px] sm:text-base font-medium leading-relaxed text-slate-900 dark:text-slate-50">
+                            <button
+                              type="button"
+                              onClick={() => onSelectEvidence(vp)}
+                              className="text-left hover:text-blue-700 dark:hover:text-blue-400 transition-colors"
+                            >
+                              {vp.summary}
+                            </button>
+                          </h2>
+
+                          {vp.reasoningPremise && (
+                            <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400 max-w-3xl">
+                              {t('推演前提：', 'Premise: ')}
+                              {vp.reasoningPremise}
+                            </p>
+                          )}
+                        </div>
+
+                        {/* Tier 3: Quiet Source Metadata + Lightweight Actions */}
+                        <div className="pt-1 flex flex-wrap items-center justify-between gap-x-4 gap-y-2 text-[11px]">
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-slate-500 dark:text-slate-400 min-w-0">
+                            {vp.source && (
+                              <span
+                                className={`font-mono tabular-nums ${
+                                  vp.source.platform === 'paper'
+                                    ? 'text-indigo-700 dark:text-indigo-400 font-medium'
+                                    : ''
+                                }`}
+                              >
+                                {PLATFORM_LABELS[vp.source.platform]}
+                                {ts ? ` ${ts}` : ''}
+                              </span>
+                            )}
+                            {dateBasis === 'recorded' && (
+                              <>
+                                <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">
+                                  ·
+                                </span>
+                                <ViewpointDates viewpoint={vp} showRecorded={false} />
+                              </>
+                            )}
+                            <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">
+                              ·
+                            </span>
+                            <ViewpointEvidenceStatus viewpoint={vp} />
+                          </div>
+
+                          <div className="flex items-center gap-3.5 shrink-0 text-xs">
+                            <button
+                              type="button"
+                              onClick={() => onSelectEvidence(vp)}
+                              className="inline-flex items-center gap-1 font-medium text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap"
+                            >
+                              <FileSearch className="w-3.5 h-3.5" />
+                              {t('原声溯源', 'Evidence')}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                openSaveToNotebook({
+                                  itemType: 'viewpoint',
+                                  viewpointId: vp.id,
+                                  viewpoint: vp,
+                                  title: `${vp.leader.name}：${vp.summary}`,
+                                  excerpt: `${vp.summary}\n原声证据：“${vp.evidenceQuote}”`,
+                                })
+                              }
+                              className="inline-flex items-center gap-1 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 whitespace-nowrap"
+                              title="收入个人研报本"
+                            >
+                              <BookmarkPlus className="w-3.5 h-3.5" />
+                              {t('收藏', 'Save')}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleCopy(vp)}
+                              className="inline-flex items-center gap-1 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 whitespace-nowrap"
+                              title="一键复制 Markdown 引用"
+                            >
+                              {copiedId === vp.id ? (
+                                <Check className="w-3.5 h-3.5 text-emerald-600" />
+                              ) : (
+                                <Copy className="w-3.5 h-3.5" />
+                              )}
+                              {copiedId === vp.id ? t('已复制', 'Copied') : t('引用', 'Cite')}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onStartPk(vp.leader.id, vp.domainTag)}
+                              className="inline-flex items-center gap-1 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 whitespace-nowrap"
+                              title="以此人物发起双人 PK"
+                            >
+                              <Scale className="w-3.5 h-3.5" />
+                              PK
+                            </button>
+                          </div>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              </section>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Clean Pagination */}
+      {total > pageSize && (
+        <nav
+          aria-label="观点分页"
+          className="flex items-center justify-center gap-4 pt-2 text-xs text-slate-600 dark:text-slate-400"
+        >
+          <button
+            type="button"
+            disabled={page === 1 || loading}
+            onClick={() => setPage((value) => value - 1)}
+            className="rounded-md border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#11141B] px-3.5 py-2 font-medium hover:bg-slate-50 dark:hover:bg-slate-900 disabled:opacity-40"
+          >
+            {t('上一页', 'Previous')}
+          </button>
+          <span aria-live="polite" className="font-mono tabular-nums">
+            {page} / {Math.ceil(total / pageSize)}
+          </span>
+          <button
+            type="button"
+            disabled={page * pageSize >= total || loading}
+            onClick={() => setPage((value) => value + 1)}
+            className="rounded-md border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#11141B] px-3.5 py-2 font-medium hover:bg-slate-50 dark:hover:bg-slate-900 disabled:opacity-40"
+          >
+            {t('下一页', 'Next')}
+          </button>
+        </nav>
+      )}
+    </div>
+  );
+}

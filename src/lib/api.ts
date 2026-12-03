@@ -1,0 +1,252 @@
+import { auth } from './firebase.ts';
+import { getAdminBearerToken, getUserBearerToken } from './authTokenStore.ts';
+
+interface CachedGetEntry {
+  data: unknown;
+  cachedAt: number;
+  expiresAt: number;
+}
+
+const DEFAULT_GET_TTL_MS = 60_000;
+const MAX_CLIENT_CACHE_ENTRIES = 160;
+const getCache = new Map<string, CachedGetEntry>();
+const inflightGets = new Map<string, Promise<unknown>>();
+
+function getAuthCacheScope(): string {
+  const onAdminRoute =
+    typeof window !== 'undefined' && window.location.pathname.startsWith('/admin');
+  const adminToken = getAdminBearerToken();
+  if (onAdminRoute && adminToken) {
+    return `admin:${adminToken.slice(-12)}`;
+  }
+  const userToken = getUserBearerToken();
+  if (userToken) {
+    return `user:${userToken.slice(-12)}`;
+  }
+  if (auth.currentUser?.uid) {
+    return `fb:${auth.currentUser.uid}`;
+  }
+  if (adminToken) {
+    return `admin:${adminToken.slice(-12)}`;
+  }
+  return 'guest';
+}
+
+function makeCacheKey(url: string): string {
+  return `${getAuthCacheScope()}::${url}`;
+}
+
+function trimClientCache(): void {
+  if (getCache.size <= MAX_CLIENT_CACHE_ENTRIES) return;
+  const now = Date.now();
+  for (const [key, entry] of getCache.entries()) {
+    if (entry.expiresAt <= now) {
+      getCache.delete(key);
+    }
+  }
+  while (getCache.size > MAX_CLIENT_CACHE_ENTRIES) {
+    const oldestKey = getCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    getCache.delete(oldestKey);
+  }
+}
+
+export function getCachedApiGet<T>(url: string, maxAgeMs = DEFAULT_GET_TTL_MS): T | null {
+  const key = makeCacheKey(url);
+  const hit = getCache.get(key);
+  if (!hit) return null;
+  const now = Date.now();
+  if (hit.expiresAt <= now || now - hit.cachedAt > maxAgeMs) {
+    return null;
+  }
+  return hit.data as T;
+}
+
+export function invalidateApiCache(urlPrefix?: string): void {
+  if (!urlPrefix) {
+    getCache.clear();
+    inflightGets.clear();
+    return;
+  }
+  for (const key of Array.from(getCache.keys())) {
+    const sep = key.indexOf('::');
+    const url = sep >= 0 ? key.slice(sep + 2) : key;
+    if (url.startsWith(urlPrefix)) {
+      getCache.delete(key);
+    }
+  }
+  for (const key of Array.from(inflightGets.keys())) {
+    const sep = key.indexOf('::');
+    const url = sep >= 0 ? key.slice(sep + 2) : key;
+    if (url.startsWith(urlPrefix)) {
+      inflightGets.delete(key);
+    }
+  }
+}
+
+async function resolveAuthToken(): Promise<string | null> {
+  const onAdminRoute =
+    typeof window !== 'undefined' && window.location.pathname.startsWith('/admin');
+  const adminToken = getAdminBearerToken();
+  if (onAdminRoute && adminToken) {
+    return adminToken;
+  }
+
+  const userToken = getUserBearerToken();
+  if (userToken) {
+    return userToken;
+  }
+
+  if (auth.currentUser) {
+    try {
+      return await auth.currentUser.getIdToken();
+    } catch {
+      // Fall through
+    }
+  }
+
+  if (adminToken) {
+    return adminToken;
+  }
+
+  return null;
+}
+
+async function buildHeaders(includeJson = true): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {};
+  if (includeJson) {
+    headers['Content-Type'] = 'application/json';
+  }
+  const token = await resolveAuthToken();
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
+  return headers;
+}
+
+export interface ApiGetOptions {
+  fresh?: boolean;
+  ttlMs?: number;
+}
+
+export async function apiGet<T>(url: string, options?: ApiGetOptions): Promise<T> {
+  const ttlMs = options?.ttlMs ?? DEFAULT_GET_TTL_MS;
+  const cacheKey = makeCacheKey(url);
+  const now = Date.now();
+
+  if (!options?.fresh) {
+    const cached = getCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      return cached.data as T;
+    }
+    const pending = inflightGets.get(cacheKey);
+    if (pending) {
+      return pending as Promise<T>;
+    }
+  }
+
+  const requestPromise = (async () => {
+    const headers = await buildHeaders(false);
+    const res = await fetch(url, { headers });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error((data as { error?: string }).error || `Request failed (${res.status})`);
+    }
+    const doneAt = Date.now();
+    getCache.set(cacheKey, {
+      data,
+      cachedAt: doneAt,
+      expiresAt: doneAt + ttlMs,
+    });
+    trimClientCache();
+    return data as T;
+  })().finally(() => {
+    if (inflightGets.get(cacheKey) === requestPromise) {
+      inflightGets.delete(cacheKey);
+    }
+  });
+
+  inflightGets.set(cacheKey, requestPromise);
+  return requestPromise;
+}
+
+function isReadOnlyPost(url: string): boolean {
+  return (
+    url.startsWith('/api/rag/') ||
+    url.startsWith('/api/horizon-synthesis') ||
+    url.startsWith('/api/clipper/source/analyze') ||
+    url.startsWith('/api/clipper/source/transcribe')
+  );
+}
+
+export async function apiPost<T>(url: string, body: unknown): Promise<T> {
+  const headers = await buildHeaders(true);
+  const res = await fetch(url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data as { error?: string }).error || `Request failed (${res.status})`);
+  }
+  if (!isReadOnlyPost(url)) {
+    invalidateApiCache();
+  }
+  return data as T;
+}
+
+export async function apiPut<T>(url: string, body: unknown): Promise<T> {
+  const headers = await buildHeaders(true);
+  const res = await fetch(url, {
+    method: 'PUT',
+    headers,
+    body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data as { error?: string }).error || `Request failed (${res.status})`);
+  }
+  invalidateApiCache();
+  return data as T;
+}
+
+export async function apiPatch<T>(url: string, body: unknown): Promise<T> {
+  const headers = await buildHeaders(true);
+  const res = await fetch(url, {
+    method: 'PATCH',
+    headers,
+    body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data as { error?: string }).error || `Request failed (${res.status})`);
+  }
+  invalidateApiCache();
+  return data as T;
+}
+
+export async function apiDelete<T>(url: string): Promise<T> {
+  const headers = await buildHeaders(false);
+  const res = await fetch(url, {
+    method: 'DELETE',
+    headers,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data as { error?: string }).error || `Request failed (${res.status})`);
+  }
+  invalidateApiCache();
+  return data as T;
+}
+
+export async function apiPostFile<T>(url: string, file: File, mime: string): Promise<T> {
+  const headers = await buildHeaders(false);
+  const res = await fetch(url, { method: 'POST', headers: { ...headers, 'Content-Type': mime }, body: file });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error((data as { error?: string }).error || `上传失败（${res.status}）`);
+  if (!isReadOnlyPost(url)) {
+    invalidateApiCache();
+  }
+  return data as T;
+}
