@@ -134,7 +134,7 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
   const [publishMode, setPublishMode] = useState<PublishMode>('review_queue');
   const [scheduleHourUtc8, setScheduleHourUtc8] = useState(8);
   const [leadersPerRun, setLeadersPerRun] = useState(6);
-  const [lookbackDays, setLookbackDays] = useState(7);
+  const [lookbackDays, setLookbackDays] = useState(1);
   const [focusLeaderIds, setFocusLeaderIds] = useState<string[]>([]);
   const [focusSearch, setFocusSearch] = useState('');
   const [savingConfig, setSavingConfig] = useState(false);
@@ -635,7 +635,7 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
 
             <label className="space-y-1.5 block">
               <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                检索回溯窗口
+                检索回溯窗口（仅采窗口内发布）
               </span>
               <select
                 value={lookbackDays}
@@ -644,7 +644,7 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
               >
                 {[1, 3, 7, 14, 30].map((d) => (
                   <option key={d} value={d}>
-                    最近 {d} 天
+                    {d === 1 ? '最近 1 天（每日更新推荐）' : `最近 ${d} 天`}
                   </option>
                 ))}
               </select>

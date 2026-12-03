@@ -153,7 +153,7 @@ export function AdminClipperView({
   const loadAllViewpoints = async () => {
     setVpsLoading(true);
     try {
-      const res = await apiGet<{ viewpoints: ViewpointRecord[] }>('/api/viewpoints');
+      const res = await apiGet<{ viewpoints: ViewpointRecord[] }>('/api/viewpoints', { fresh: true });
       setAllVps(res.viewpoints);
     } catch (err) {
       setCurateError(err instanceof Error ? err.message : '加载观点列表失败');
@@ -255,7 +255,8 @@ export function AdminClipperView({
     setSavingEdit(true);
     setCurateError(null);
     try {
-      const parsedYear = editTargetYear.trim() ? Number(editTargetYear.trim()) : null;
+      const rawYear = editTargetYear.trim() ? Number(editTargetYear.trim()) : null;
+      const parsedYear = rawYear !== null && Number.isInteger(rawYear) ? rawYear : null;
       const parsedTs = editTimestampSec.trim() ? Number(editTimestampSec.trim()) : null;
       const trimmedSourceUrl = editSourceUrl.trim();
       const sourceUrlChanged =
@@ -263,7 +264,8 @@ export function AdminClipperView({
         trimmedSourceUrl !== (editingVp.source?.sourceUrl ?? '') &&
         /^https?:\/\//i.test(trimmedSourceUrl);
 
-      const dateChanged = editPublishedAt !== formatDateShort(editingVp.publishedAt);
+      const initialDateStr = editingVp.sourcePublishedDate ?? formatDateShort(editingVp.publishedAt);
+      const dateChanged = editPublishedAt !== initialDateStr;
       const detailsChanged = JSON.stringify(editDateDetails) !== JSON.stringify(editingVp.dateDetails ?? {});
       await apiPatch(`/api/viewpoints/${editingVp.id}`, {
         summary: editSummary.trim(),

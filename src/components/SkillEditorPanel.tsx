@@ -129,10 +129,14 @@ export function SkillEditorPanel({
   useEffect(() => {
     if (initialLeaderId) {
       setSelectedId(initialLeaderId);
-    } else if (!selectedId && leaders.length > 0) {
+    }
+  }, [initialLeaderId]);
+
+  useEffect(() => {
+    if (!selectedId && leaders.length > 0) {
       setSelectedId(leaders[0].id);
     }
-  }, [initialLeaderId, leaders, selectedId]);
+  }, [leaders, selectedId]);
 
   useEffect(() => {
     if (!selectedId) return;

@@ -109,6 +109,7 @@ function RootRouter() {
         darkMode={darkMode}
         onToggleDarkMode={() => setDarkMode((d) => !d)}
         onNavigateUserApp={(chatLeaderId) => {
+          invalidateApiCache();
           if (chatLeaderId) {
             setPendingChatLeaderId(chatLeaderId);
           }
@@ -167,7 +168,7 @@ function WorkspaceShell({
   const [notebookViewpoints, setNotebookViewpoints] = useState<ViewpointRecord[]>(
     () => getCachedApiGet<{ viewpoints: ViewpointRecord[] }>('/api/viewpoints')?.viewpoints ?? []
   );
-  const [refreshTick] = useState(0);
+  const [refreshTick, setRefreshTick] = useState(0);
 
   // Global Evidence Drawer & Dual PK Modal
   const [evidenceVp, setEvidenceVp] = useState<ViewpointRecord | null>(null);
@@ -212,8 +213,14 @@ function WorkspaceShell({
   }, [activeTab, hasNotebookTracking]);
 
   const openEvidenceById = async (id: string) => {
-    const { viewpoint } = await apiGet<{ viewpoint: ViewpointRecord }>(`/api/viewpoints/${encodeURIComponent(id)}`);
-    setEvidenceVp(viewpoint);
+    try {
+      const { viewpoint } = await apiGet<{ viewpoint: ViewpointRecord }>(
+        `/api/viewpoints/${encodeURIComponent(id)}`
+      );
+      setEvidenceVp(viewpoint);
+    } catch (err) {
+      console.error('Failed to load viewpoint evidence:', err);
+    }
   };
 
   const handleOpenLeader = (leaderId: string) => {
@@ -545,6 +552,7 @@ function WorkspaceShell({
           setEvidenceVp(updated);
           setNotebookViewpoints((prev) => prev.map((v) => (v.id === updated.id ? updated : v)));
           invalidateApiCache();
+          setRefreshTick((tick) => tick + 1);
         }}
       />
 

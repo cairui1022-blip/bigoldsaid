@@ -23,7 +23,14 @@ const DEFAULT_TIMEOUT_MS = 35_000;
 
 export class AiServiceError extends Error {
   statusCode: number;
-  code: 'NO_API_KEY' | 'AUTH_ERROR' | 'RATE_LIMIT' | 'TIMEOUT' | 'MODEL_ERROR' | 'EMPTY_RESPONSE';
+  code:
+    | 'NO_API_KEY'
+    | 'AUTH_ERROR'
+    | 'RATE_LIMIT'
+    | 'OVERLOADED'
+    | 'TIMEOUT'
+    | 'MODEL_ERROR'
+    | 'EMPTY_RESPONSE';
 
   constructor(
     message: string,
@@ -42,22 +49,28 @@ let sharedClient: GoogleGenAI | null = null;
 let sharedClientKey: string | undefined;
 
 export function hasGeminiApiKey(): boolean {
-  return Boolean(process.env.GEMINI_API_KEY?.trim() || process.env.GOOGLE_API_KEY?.trim());
+  return Boolean(
+    process.env.GEMINI_API_KEY?.trim() ||
+      process.env.GOOGLE_API_KEY?.trim() ||
+      process.env.GOOGLE_GENAI_USE_VERTEXAI?.toLowerCase() === 'true'
+  );
 }
 
 export function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY?.trim() || process.env.GOOGLE_API_KEY?.trim();
-  if (!apiKey) {
+  const useVertex = process.env.GOOGLE_GENAI_USE_VERTEXAI?.toLowerCase() === 'true';
+  if (!apiKey && !useVertex) {
     throw new AiServiceError(
       'AI 服务尚未配置 GEMINI_API_KEY，请在 AI Studio 的 Settings > Secrets 面板配置后再试。',
       503,
       'NO_API_KEY'
     );
   }
-  if (!sharedClient || sharedClientKey !== apiKey) {
-    sharedClientKey = apiKey;
+  const cacheKey = useVertex ? `vertex:${apiKey ?? ''}` : `key:${apiKey ?? ''}`;
+  if (!sharedClient || sharedClientKey !== cacheKey) {
+    sharedClientKey = cacheKey;
     sharedClient = new GoogleGenAI({
-      apiKey,
+      ...(apiKey ? { apiKey } : {}),
       httpOptions: {
         headers: {
           'User-Agent': 'aistudio-build',
@@ -70,10 +83,14 @@ export function getGeminiClient(): GoogleGenAI {
 
 function classifyGeminiError(error: unknown): AiServiceError {
   if (error instanceof AiServiceError) return error;
+  const errObj = error as { status?: number; message?: string } | null;
   const rawMessage = error instanceof Error ? error.message : String(error ?? '');
   const lower = rawMessage.toLowerCase();
+  const status = typeof errObj?.status === 'number' ? errObj.status : undefined;
 
   if (
+    status === 401 ||
+    status === 403 ||
     lower.includes('api_key_invalid') ||
     lower.includes('permission_denied') ||
     lower.includes('invalid api key') ||
@@ -89,6 +106,7 @@ function classifyGeminiError(error: unknown): AiServiceError {
   }
 
   if (
+    status === 429 ||
     lower.includes('resource_exhausted') ||
     lower.includes('429') ||
     lower.includes('quota') ||
@@ -102,16 +120,31 @@ function classifyGeminiError(error: unknown): AiServiceError {
     );
   }
 
+  if (
+    status === 503 ||
+    lower.includes('503') ||
+    lower.includes('unavailable') ||
+    lower.includes('high demand') ||
+    lower.includes('overloaded')
+  ) {
+    return new AiServiceError(
+      '当前上游 AI 模型正处于访问高峰，已自动重试仍暂时拥堵，请稍候 10–30 秒后再点击重试。',
+      503,
+      'OVERLOADED',
+      error
+    );
+  }
+
   if (lower.includes('timeout') || lower.includes('timed out') || lower.includes('abort')) {
     return new AiServiceError(
-      'AI 思考响应超时，请点击「重新发送」再试一次。',
+      'AI 思考响应超时，请点击重试再试一次。',
       504,
       'TIMEOUT',
       error
     );
   }
 
-  if (lower.includes('not_found') || lower.includes('404')) {
+  if (status === 404 || lower.includes('not_found') || lower.includes('404')) {
     return new AiServiceError(
       '当前配置的 Gemini 模型暂不可用，请检查模型配置或稍后重试。',
       502,
@@ -130,7 +163,21 @@ function classifyGeminiError(error: unknown): AiServiceError {
 
 function isRetryableError(error: unknown): boolean {
   if (error instanceof AiServiceError) {
-    return error.code === 'TIMEOUT' || error.code === 'RATE_LIMIT';
+    return (
+      error.code === 'TIMEOUT' ||
+      error.code === 'RATE_LIMIT' ||
+      error.code === 'OVERLOADED'
+    );
+  }
+  const errObj = error as { status?: number } | null;
+  if (
+    errObj?.status === 429 ||
+    errObj?.status === 500 ||
+    errObj?.status === 503 ||
+    errObj?.status === 404 ||
+    errObj?.status === 400
+  ) {
+    return true;
   }
   const msg = (error instanceof Error ? error.message : String(error ?? '')).toLowerCase();
   return (
@@ -139,6 +186,7 @@ function isRetryableError(error: unknown): boolean {
     msg.includes('503') ||
     msg.includes('500') ||
     msg.includes('unavailable') ||
+    msg.includes('high demand') ||
     msg.includes('overloaded') ||
     msg.includes('timeout') ||
     msg.includes('timed out') ||
@@ -158,7 +206,7 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T
       promise,
       new Promise<never>((_resolve, reject) => {
         timer = setTimeout(() => {
-          reject(new AiServiceError('AI 思考响应超时，请点击「重新发送」再试一次。', 504, 'TIMEOUT'));
+          reject(new AiServiceError('AI 思考响应超时，请点击重试再试一次。', 504, 'TIMEOUT'));
         }, timeoutMs);
       }),
     ]);
@@ -206,8 +254,8 @@ function parseModelJson<T>(rawText: string | undefined, contextLabel: string): T
  * Resilient wrapper around ai.models.generateContent with:
  * - Pre-flight API key check
  * - Per-attempt timeout
- * - Exponential backoff retry on transient errors
- * - Automatic fallback to gemini-3.1-flash-lite if primary model hits 404/429/503/timeout
+ * - Exponential backoff with jitter on transient 503/429/timeout spikes
+ * - Automatic fallback to gemini-3.1-flash-lite if primary model hits temporary overload
  */
 async function generateContentResilient(
   params: Omit<GenerateContentParameters, 'model'>,
@@ -226,7 +274,9 @@ async function generateContentResilient(
     const model = modelsToTry[attempt];
     try {
       if (attempt > 0) {
-        await sleep(500);
+        const baseDelayMs = 800;
+        const jitterMs = Math.floor(Math.random() * 350);
+        await sleep(baseDelayMs + jitterMs);
       }
       const nextConfig = { ...params.config };
       if (attempt === 0) {
@@ -234,50 +284,29 @@ async function generateContentResilient(
           nextConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
         }
       } else {
-        // Strip thinkingConfig on fallback attempt so model-specific thinking constraints never block recovery
+        // Strip thinkingConfig on retry/fallback so model-specific thinking constraints never block recovery
         delete nextConfig.thinkingConfig;
       }
+      const attemptTimeoutMs =
+        attempt === 0 ? Math.min(timeoutMs, 14_000) : Math.min(timeoutMs, 16_000);
       return await withTimeout(
         ai.models.generateContent({
           ...params,
           config: nextConfig,
           model,
         }),
-        attempt === 0 && modelsToTry.length > 1 ? Math.min(timeoutMs, 28_000) : timeoutMs
+        attemptTimeoutMs
       );
     } catch (error) {
       lastError = error;
-      const errObj = error as { name?: string; status?: number; code?: unknown; message?: string } | null;
-      const errMsg = error instanceof Error ? error.message : String(error);
-      const sanitizedMsg = errMsg
+      const errMsg = (error instanceof Error ? error.message : String(error))
         .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED]')
         .replace(/key=[^&\s]+/gi, 'key=[REDACTED]')
-        .slice(0, 400);
+        .slice(0, 260);
       console.warn(
         `[Gemini] attempt ${attempt + 1}/${modelsToTry.length} failed on ${model}:`,
-        sanitizedMsg
+        errMsg
       );
-      try {
-        const fs = await import('node:fs');
-        fs.appendFileSync(
-          '/tmp/gemini-diag.log',
-          JSON.stringify({
-            ts: new Date().toISOString(),
-            attempt: attempt + 1,
-            model,
-            errName: errObj?.name ?? typeof error,
-            errStatus: errObj?.status ?? null,
-            errCode: errObj?.code ?? null,
-            errMsg: sanitizedMsg,
-            hasGeminiKey: Boolean(process.env.GEMINI_API_KEY?.trim()),
-            hasGoogleKey: Boolean(process.env.GOOGLE_API_KEY?.trim()),
-            useVertexAi: process.env.GOOGLE_GENAI_USE_VERTEXAI ?? null,
-            geminiModelEnv: process.env.GEMINI_MODEL ?? null,
-          }) + '\n'
-        );
-      } catch {
-        // ignore diag write error
-      }
       if (!isRetryableError(error)) {
         break;
       }
@@ -1142,8 +1171,8 @@ export async function generateDailyBriefingSummary(params: {
     contents: `日期：${params.date}（北京时间）
 关注范围：${params.scopeSummary}
 
-近期新增公开发言：
-${hlText || '暂无'}
+最近 1 天新发布公开发言（仅限昨日至今日原始发布，不含历史补录）：
+${hlText || '最近 1 天内暂无原始发布的新公开发言'}
 
 30天内即将到期检验的预测：
 ${deadlineText || '暂无'}
@@ -1155,8 +1184,8 @@ ${conflictText || '暂无'}
 ${heatText || '暂无'}
 
 请为每天花 1-3 分钟浏览的投研读者生成今日早报 JSON：
-1. headline：一句不超过 28 字的今日总标题，直指今天最值得注意的信号。
-2. bullets：正好 3 条简洁要点（每条 30-55 字），分别提炼近期核心发言、分歧焦点或升温赛道，只基于上述材料，不虚构任何事实。
+1. headline：一句不超过 28 字的今日总标题，直指今天最值得注意的新发布信号（若最近1天暂无新公开发言，则聚焦近期到期检验与赛道变化）。
+2. bullets：正好 3 条简洁要点（每条 30-55 字），优先提炼最近 1 天新发布发言，再结合分歧焦点、升温赛道或到期预测；只基于上述材料，绝不把历史旧闻当作今日新发言，不虚构任何事实。
 3. watchItem：一条 25-45 字的「近期检验提醒」，点出最值得跟踪的 30 天内预测到期节点或产业验证指标。`,
     config: {
       systemInstruction:
@@ -1361,8 +1390,8 @@ export async function discoverLeaderPublicVoicesWithSearch(params: {
 请使用 Google Search 联网检索 ${leaderLabel}（${params.company} · ${params.title}${params.xHandle ? ` · X账号 ${params.xHandle}` : ''}）在 ${sinceDate} 至 ${params.today} 期间发布的最新公开言论、社媒发声（X/Twitter、微博、Truth Social、官方博客、致股东信）、权威新闻专访、公开演讲、财报电话会或最新科研论文。
 
 严格要求：
-1. 只提取确实由 ${leaderLabel} 本人公开发表且有明确权威出处的观点，严禁编造、严禁臆测、严禁使用晚于 ${params.today} 的日期。
-2. 如果在 ${sinceDate} 至 ${params.today} 之间没有检索到新的高价值公开言论，直接返回空数组 []，绝不凑数！
+1. 只提取确实由 ${leaderLabel} 本人在 ${sinceDate} 至 ${params.today} 期间原始公开发表且有明确权威出处的最新观点，publishedAt 必须严格落在 ${sinceDate} 至 ${params.today} 之间；严禁收录早于 ${sinceDate} 的历史旧闻、旧演讲、历史股东信或旧访谈（即使今日被二次转载或回顾），严禁编造、严禁使用晚于 ${params.today} 的日期。
+2. 如果在 ${sinceDate} 至 ${params.today} 之间没有检索到新的高价值公开言论，直接返回空数组 []，绝不拿历史内容凑数！
 3. 最多返回 2 条最具增量信息价值的观点。
 4. platform 仅限："x" | "social" | "news" | "interview" | "paper" | "podcast" | "filing" | "youtube"。
 5. domainTag 必须严格从以下列表选择其一：${params.domainTags.join('、')}。
@@ -1416,7 +1445,13 @@ export async function discoverLeaderPublicVoicesWithSearch(params: {
     const sourceTitle = typeof rec.sourceTitle === 'string' ? rec.sourceTitle.trim() : '';
     const publishedAt = typeof rec.publishedAt === 'string' ? rec.publishedAt.trim() : '';
     if (summary.length < 10 || evidenceQuote.length < 10 || !sourceTitle) continue;
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(publishedAt) || publishedAt > params.today) continue;
+    if (
+      !/^\d{4}-\d{2}-\d{2}$/.test(publishedAt) ||
+      publishedAt < sinceDate ||
+      publishedAt > params.today
+    ) {
+      continue;
+    }
 
     const platform = (
       typeof rec.platform === 'string' && validPlatforms.has(rec.platform)

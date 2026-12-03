@@ -1209,4 +1209,28 @@ export const reviewedForecasts: Record<string, ReviewedForecast | ReviewedForeca
     claimType: 'prediction',
     scope: '2026 年 5 月 ASML CEO 最新上调预测，核验在 AI、机器人与卫星互联网叠加驱动下全球半导体市场规模到 2030 年能否冲击 1.5 万亿美元。',
   },
+  'https://www.prnewswire.com/in/news-releases/isomorphic-labs-announces-5-billion-series-c-funding-302942093.html': {
+    leader: 'Demis Hassabis',
+    quote: 'driving our first therapeutic programs towards clinical trials',
+    anchor: 'first_published',
+    timing: { kind: 'calendar', end: '2027-06', relation: 'by' },
+    claimType: 'company_plan',
+    scope: '2026 年 11 月 Isomorphic Labs 50 亿美元 C 轮官宣口径，跟踪首批自研肿瘤与免疫管线正式进入人体临床试验的里程碑。',
+  },
+  'https://finance.biggo.com/news/53839a35-d518-486e-9afb-2f9f2c419569': {
+    leader: 'Wang Xingxing',
+    quote: 'the last few millimeters problem',
+    anchor: 'spoken',
+    timing: { kind: 'relative', unit: 'year', min: 1, max: 3, relation: 'range' },
+    claimType: 'prediction',
+    scope: '2026 年 11 月 WISE2026 大会发言口径，核验机器人大小脑融合及精细操作“最后几毫米”难题在 1 至 3 年内的攻克进度。',
+  },
+  'https://fortune.com/2026/04/06/jpmorgan-ceo-jamie-dimon-ai-cut-workweek-3-5-days-gen-z-developing-eq-important/': {
+    leader: 'Jamie Dimon',
+    quote: 'working three and a half days a week',
+    anchor: 'first_published',
+    timing: { kind: 'relative', unit: 'year', max: 30, relation: 'by' },
+    claimType: 'prediction',
+    scope: '摩根大通 CEO 对 AI 长期生产率红利带来的工时缩短预测（三十年长周期）。',
+  },
 };

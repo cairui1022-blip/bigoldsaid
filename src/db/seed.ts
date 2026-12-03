@@ -212,13 +212,13 @@ async function syncResearchAndExtensions(): Promise<void> {
     );
   }
 
-  // 6. Sync prediction track record calibrations & Paper-to-Product bridges
-  await syncUpgradesData();
-
-  // 7. Sync domestic China & international cross-industry leaders
+  // 6. Sync domestic China & international cross-industry leaders + wave expansions
   await syncGlobalLeaders();
 
-  // 7b. Backfill missing coreValues (0->3) & top up 2->3 across all 62 leaders
+  // 7. Sync prediction track record calibrations & Paper-to-Product bridges (after all wave viewpoints exist)
+  await syncUpgradesData();
+
+  // 7b. Backfill missing coreValues (0->3) & top up 2->3 across all leaders
   await syncLeaderCoreValuesAndSkills();
 
   // 8. Ensure verified live provenance URLs, citations, and video keyframe screenshots

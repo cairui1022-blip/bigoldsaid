@@ -167,6 +167,8 @@ export function ResearchWorkspaceProvider({ children }: { children: React.ReactN
 
   const persistWatchlist = useCallback(
     async (nextLeaders: string[], nextDomains: DomainTag[]) => {
+      const prevLeaders = followedLeaderIds;
+      const prevDomains = followedDomains;
       setFollowedLeaderIds(nextLeaders);
       setFollowedDomains(nextDomains);
       if (user) {
@@ -174,6 +176,8 @@ export function ResearchWorkspaceProvider({ children }: { children: React.ReactN
           await apiPut('/api/watchlist', { leaderIds: nextLeaders, domains: nextDomains });
         } catch (err) {
           console.error('Failed to save watchlist:', err);
+          setFollowedLeaderIds(prevLeaders);
+          setFollowedDomains(prevDomains);
         }
       } else {
         try {
@@ -186,7 +190,7 @@ export function ResearchWorkspaceProvider({ children }: { children: React.ReactN
         }
       }
     },
-    [user]
+    [followedLeaderIds, followedDomains, user]
   );
 
   const toggleLeaderFollow = useCallback(

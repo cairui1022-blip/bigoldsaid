@@ -175,7 +175,9 @@ function isReadOnlyPost(url: string): boolean {
     url.startsWith('/api/rag/') ||
     url.startsWith('/api/horizon-synthesis') ||
     url.startsWith('/api/clipper/source/analyze') ||
-    url.startsWith('/api/clipper/source/transcribe')
+    url.startsWith('/api/clipper/source/preview') ||
+    url.startsWith('/api/clipper/source/transcribe') ||
+    url.startsWith('/api/clipper/candidates/preview')
   );
 }
 

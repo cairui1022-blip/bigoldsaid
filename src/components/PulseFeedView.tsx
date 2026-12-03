@@ -175,7 +175,7 @@ export function PulseFeedView({
     setPage(1);
     setSelectedLeaderIds((prev) => {
       const adding = !prev.includes(id);
-      if (adding && dateBasis === 'source' && !day && days === 7) setDays(null);
+      if (adding && dateBasis === 'source' && !day && (days === 2 || days === 7)) setDays(null);
       return adding ? [...prev, id] : prev.filter((item) => item !== id);
     });
   };
@@ -271,6 +271,7 @@ export function PulseFeedView({
           aria-label={t('时间范围筛选（北京时间）', 'Time range filter')}
         >
           {[
+            { label: t('近 1 天', 'Last 1d'), value: 2 },
             { label: t('近 7 天', '7 Days'), value: 7 },
             { label: t('近 30 天', '30 Days'), value: 30 },
             { label: t('全部记录', 'All Time'), value: null },
@@ -474,7 +475,7 @@ export function PulseFeedView({
                 value={platformFilter}
                 onChange={(e) => {
                   const next = e.target.value;
-                  if (next !== 'all' && dateBasis === 'source' && !day && days === 7) setDays(null);
+                  if (next !== 'all' && dateBasis === 'source' && !day && (days === 2 || days === 7)) setDays(null);
                   setPage(1);
                   setPlatformFilter(next);
                 }}
@@ -515,7 +516,7 @@ export function PulseFeedView({
                 value={verification}
                 onChange={(event) => {
                   const next = event.target.value;
-                  if (next !== 'all' && dateBasis === 'source' && !day && days === 7) setDays(null);
+                  if (next !== 'all' && dateBasis === 'source' && !day && (days === 2 || days === 7)) setDays(null);
                   setPage(1);
                   setVerification(next);
                 }}

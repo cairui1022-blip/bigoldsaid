@@ -69,6 +69,7 @@ export function ThesisNotebookView({
   const [itemNoteDraft, setItemNoteDraft] = useState('');
 
   const [copiedMd, setCopiedMd] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -300,20 +301,41 @@ export function ThesisNotebookView({
                     </button>
 
                     {notebooks.length > 1 && (
-                      <button
-                        onClick={async () => {
-                          setActionError(null);
-                          try {
-                            await deleteNotebook(nb.id);
-                          } catch (err) {
-                            setActionError(err instanceof Error ? err.message : '删除研报主题失败，请重试');
-                          }
-                        }}
-                        className="p-1 text-slate-400 hover:text-red-600 dark:hover:text-red-400 shrink-0"
-                        title="删除该研报主题"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      confirmDeleteId === nb.id ? (
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              setActionError(null);
+                              try {
+                                await deleteNotebook(nb.id);
+                                setConfirmDeleteId(null);
+                              } catch (err) {
+                                setActionError(err instanceof Error ? err.message : '删除研报主题失败，请重试');
+                              }
+                            }}
+                            className="px-1.5 py-0.5 text-[11px] font-medium rounded bg-red-600 text-white hover:bg-red-700"
+                          >
+                            确认
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(null)}
+                            className="px-1.5 py-0.5 text-[11px] text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+                          >
+                            取消
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(nb.id)}
+                          className="p-1 text-slate-400 hover:text-red-600 dark:hover:text-red-400 shrink-0"
+                          title="删除该研报主题"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )
                     )}
                   </div>
                 );
@@ -519,7 +541,7 @@ export function ThesisNotebookView({
                               />
                               <span>{item.viewpoint.leader.name}</span>
                               <span className="text-slate-400">
-                                {formatDateShort(item.viewpoint.publishedAt)}
+                                {item.viewpoint.sourcePublishedDate ?? formatDateShort(item.viewpoint.publishedAt)}
                               </span>
                             </button>
                             <button

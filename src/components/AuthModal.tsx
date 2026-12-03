@@ -1,7 +1,8 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Loader2, Lock, Phone, User, X } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { useLanguage } from '../context/LanguageContext.tsx';
+import { WorkspaceDialog } from './WorkspaceDialog.tsx';
 
 const COUNTRY_CODES = [
   { code: '+86', label: '中国 +86' },
@@ -30,6 +31,15 @@ export function AuthModal() {
   const [password, setPassword] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [googleSubmitting, setGoogleSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!authModalOpen) {
+      setPassword('');
+      setSubmitting(false);
+      setGoogleSubmitting(false);
+    }
+  }, [authModalOpen]);
 
   if (!authModalOpen) return null;
 
@@ -38,29 +48,42 @@ export function AuthModal() {
     if (!phone.trim() || !password) return;
     setSubmitting(true);
     try {
-      if (mode === 'register') {
-        await registerWithPhone({
-          countryCode,
-          phone: phone.trim(),
-          password,
-          displayName: displayName.trim() || undefined,
-        });
-      } else {
-        await loginWithPhone({
-          countryCode,
-          phone: phone.trim(),
-          password,
-        });
+      const ok =
+        mode === 'register'
+          ? await registerWithPhone({
+              countryCode,
+              phone: phone.trim(),
+              password,
+              displayName: displayName.trim() || undefined,
+            })
+          : await loginWithPhone({
+              countryCode,
+              phone: phone.trim(),
+              password,
+            });
+      if (ok) {
+        setPassword('');
       }
     } finally {
       setSubmitting(false);
     }
   };
 
+  const handleGoogleSignIn = async () => {
+    if (googleSubmitting || submitting) return;
+    setGoogleSubmitting(true);
+    try {
+      await signInWithGoogle();
+    } finally {
+      setGoogleSubmitting(false);
+    }
+  };
+
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-[2px]"
-      onClick={closeAuthModal}
+    <WorkspaceDialog
+      label={mode === 'login' ? t('登录研究账号', 'Sign In to Workspace') : t('手机号注册账号', 'Register with Phone')}
+      className="items-center justify-center p-4"
+      onClose={closeAuthModal}
     >
       <div
         className="w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#11151E] shadow-xl overflow-hidden"
@@ -81,6 +104,7 @@ export function AuthModal() {
             </p>
           </div>
           <button
+            type="button"
             onClick={closeAuthModal}
             className="p-1.5 rounded-md text-slate-400 hover:text-slate-900 dark:hover:text-slate-100"
             aria-label={t('关闭', 'Close')}
@@ -220,13 +244,15 @@ export function AuthModal() {
 
           <button
             type="button"
-            onClick={() => void signInWithGoogle()}
-            className="w-full py-2.5 px-4 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors flex items-center justify-center gap-2"
+            disabled={googleSubmitting || submitting}
+            onClick={() => void handleGoogleSignIn()}
+            className="w-full py-2.5 px-4 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors flex items-center justify-center gap-2"
           >
+            {googleSubmitting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
             <span>{t('使用 Google 账号一键登录', 'Continue with Google')}</span>
           </button>
         </div>
       </div>
-    </div>
+    </WorkspaceDialog>
   );
 }

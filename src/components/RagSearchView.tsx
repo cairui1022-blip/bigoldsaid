@@ -1,10 +1,11 @@
 import { forecastTarget } from '../lib/forecastTimeline.ts';
 import { formatMarkdownCitation } from '../lib/format.ts';
 import React, { useEffect, useState } from 'react';
-import { Check, Copy, ExternalLink, Loader2, RotateCcw, Search, SendHorizontal } from 'lucide-react';
+import { BookmarkPlus, Check, Copy, ExternalLink, Loader2, RotateCcw, Search, SendHorizontal } from 'lucide-react';
 import { apiPost } from '../lib/api.ts';
 import { DOMAIN_TAGS } from '../lib/constants.ts';
 import { localizeDomain, useLanguage } from '../context/LanguageContext.tsx';
+import { useResearchWorkspace } from '../context/ResearchWorkspaceContext.tsx';
 import type { RagQueryResponse, ViewpointRecord } from '../types/research.ts';
 import { LeaderAvatar } from './LeaderAvatar.tsx';
 import { SafeMarkdown } from './SafeMarkdown.tsx';
@@ -25,6 +26,7 @@ const RAG_SESSION_STORAGE_KEY = 'bigold_last_rag_result_v1';
 
 export function RagSearchView({ onSelectEvidence, onOpenLeader }: RagSearchViewProps) {
   const { lang, t } = useLanguage();
+  const { openSaveToNotebook } = useResearchWorkspace();
   const [question, setQuestion] = useState(() => {
     try {
       const saved = sessionStorage.getItem(RAG_SESSION_STORAGE_KEY);
@@ -60,9 +62,13 @@ export function RagSearchView({ onSelectEvidence, onOpenLeader }: RagSearchViewP
     }
   }, [result]);
 
-  const runQuery = async (q: string) => {
+  const runQuery = async (q: string, overrideDomain?: string) => {
     const trimmed = q.trim();
     if (trimmed.length < 2) return;
+    const effectiveDomain = overrideDomain ?? domainTag;
+    if (overrideDomain !== undefined && overrideDomain !== domainTag) {
+      setDomainTag(overrideDomain);
+    }
     setQuestion(trimmed);
     setLoading(true);
     setError(null);
@@ -70,7 +76,7 @@ export function RagSearchView({ onSelectEvidence, onOpenLeader }: RagSearchViewP
     try {
       const data = await apiPost<RagQueryResponse>('/api/rag/query', {
         question: trimmed,
-        domainTag,
+        domainTag: effectiveDomain,
         lang,
       });
       setResult(data);
@@ -200,7 +206,7 @@ export function RagSearchView({ onSelectEvidence, onOpenLeader }: RagSearchViewP
             <button
               key={idx}
               type="button"
-              onClick={() => void runQuery(q)}
+              onClick={() => void runQuery(q, 'all')}
               className="text-left text-xs text-slate-600 dark:text-slate-300 hover:text-blue-700 dark:hover:text-blue-400 hover:underline transition-colors"
             >
               {idx + 1}. {q.slice(0, 26)}…
@@ -238,17 +244,40 @@ export function RagSearchView({ onSelectEvidence, onOpenLeader }: RagSearchViewP
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* Synthesized Memo */}
           <section className="lg:col-span-7 p-6 rounded-lg bg-white dark:bg-[#11141B] border border-slate-200 dark:border-slate-800 space-y-5">
-            <div className="flex items-center justify-between gap-3 pb-3 border-b border-slate-200 dark:border-slate-800">
+            <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-200 dark:border-slate-800">
               <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                 {t('跨大佬综合研判备忘录', 'Cross-Leader Research Memo')}
               </h2>
-              <button
-                onClick={handleCopyMemo}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
-              >
-                {copiedMemo ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                {copiedMemo ? t('已复制 Markdown', 'Copied Markdown') : t('复制整篇备忘录', 'Copy Memo')}
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    openSaveToNotebook({
+                      itemType: 'custom_note',
+                      title: `跨大佬检索：${result.question.slice(0, 48)}`,
+                      excerpt: [
+                        ...result.keyTakeaways.map((k, idx) => `${idx + 1}. ${k}`),
+                        '',
+                        result.answer,
+                      ]
+                        .filter(Boolean)
+                        .join('\n'),
+                    })
+                  }
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+                >
+                  <BookmarkPlus className="w-3.5 h-3.5" />
+                  {t('收入研报本', 'Save to Notebook')}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCopyMemo}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+                >
+                  {copiedMemo ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copiedMemo ? t('已复制 Markdown', 'Copied Markdown') : t('复制整篇备忘录', 'Copy Memo')}
+                </button>
+              </div>
             </div>
 
             {result.keyTakeaways.length > 0 && (

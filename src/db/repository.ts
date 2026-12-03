@@ -2092,10 +2092,13 @@ export async function buildDailyBriefing(params: {
       const cutoffPrev7dEnd = shiftCalendarDay(targetDate, -7);
       const cutoff30d = shiftCalendarDay(targetDate, -29);
 
-      const recent24hCount = verifiedAsOf.filter((v) => effectiveDateKey(v) >= cutoff24h).length;
+      const recent24hItems = verifiedAsOf.filter((v) => effectiveDateKey(v) >= cutoff24h);
+      const recent24hCount = recent24hItems.length;
       const recent72hCount = verifiedAsOf.filter((v) => effectiveDateKey(v) >= cutoff72h).length;
 
-      const recentHighlights = verifiedAsOf.slice(0, 12);
+      // Daily briefing highlights strictly contain statements originally published within the last 1 day
+      // (yesterday through targetDate in Asia/Shanghai), never older historical backfills.
+      const recentHighlights = recent24hItems.slice(0, 12);
 
       // Forecast verification calendar
       const timeline = buildForecastTimeline(scopedVps, targetDate);
@@ -2324,13 +2327,19 @@ export async function buildDailyBriefing(params: {
       };
     });
 
-    // Compute per-visitor unread items in-memory without exploding server cache
+    // Compute per-visitor unread items strictly within the last 1 day of original publication
+    // so historical backfills inserted today never pollute daily updates.
     let newItems: ViewpointRecord[] = [];
     if (params.since && !Number.isNaN(Date.parse(params.since))) {
       const sinceMs = Date.parse(params.since);
       const sinceDate = publicationDate(new Date(sinceMs));
+      const cutoff24h = shiftCalendarDay(targetDate, -1);
       newItems = core.verifiedAsOf
-        .filter((v) => Date.parse(v.createdAt) > sinceMs || effectiveDateKey(v) > sinceDate)
+        .filter((v) => {
+          const pubDate = effectiveDateKey(v);
+          if (pubDate < cutoff24h) return false;
+          return pubDate > sinceDate || Date.parse(v.createdAt) > sinceMs;
+        })
         .slice(0, 12);
     }
 

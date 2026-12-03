@@ -1,5 +1,5 @@
 import { WorkspaceDialog } from './WorkspaceDialog.tsx';
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { BookmarkCheck, Loader2, Plus, X } from 'lucide-react';
 import { DOMAIN_TAGS, type DomainTag } from '../lib/constants.ts';
 import { NOTEBOOK_ITEM_LABELS } from '../lib/format.ts';
@@ -22,8 +22,13 @@ export function SaveToNotebookModal() {
   const [saving, setSaving] = useState(false);
   const [savedDone, setSavedDone] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
+    if (closeTimerRef.current) {
+      clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
     if (!saveDraft) return;
     setSelectedNotebookId(notebooks[0]?.id ?? '');
     setCreatingNew(notebooks.length === 0);
@@ -32,6 +37,14 @@ export function SaveToNotebookModal() {
     setSavedDone(false);
     setError(null);
   }, [saveDraft]);
+
+  useEffect(() => {
+    return () => {
+      if (closeTimerRef.current) {
+        clearTimeout(closeTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!saveDraft || selectedNotebookId || notebooks.length === 0) return;
@@ -65,7 +78,8 @@ export function SaveToNotebookModal() {
         personalNote,
       });
       setSavedDone(true);
-      setTimeout(() => {
+      closeTimerRef.current = setTimeout(() => {
+        closeTimerRef.current = null;
         closeSaveToNotebook();
       }, 650);
     } catch (err) {

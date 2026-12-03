@@ -318,17 +318,21 @@ export function EvidenceDrawer({
                   {progress.note}
                 </p>
               )}
-              {publicEvidenceUrl(progress.url) && (
-                <a
-                  href={progress.url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 dark:text-blue-400 hover:underline"
-                >
-                  查看事后公开佐证链接
-                  <ExternalLink className="w-3 h-3" />
-                </a>
-              )}
+              {(() => {
+                const safeProgressUrl = publicEvidenceUrl(progress.url);
+                if (!safeProgressUrl) return null;
+                return (
+                  <a
+                    href={safeProgressUrl.href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 dark:text-blue-400 hover:underline"
+                  >
+                    查看事后公开佐证链接
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                );
+              })()}
             </section>
           )}
 
@@ -641,15 +645,16 @@ export function EvidenceDrawer({
                   </div>
                 )}
 
-                {shotNotice && (
-                  <p className="text-xs text-emerald-700 dark:text-emerald-400">{shotNotice}</p>
-                )}
+              </div>
+            )}
 
-                {shotError && (
-                  <div className="flex items-center justify-between gap-2 text-xs text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 rounded-md px-3 py-2">
-                    <span>{shotError}</span>
-                  </div>
-                )}
+            {shotNotice && (
+              <p className="text-xs text-emerald-700 dark:text-emerald-400">{shotNotice}</p>
+            )}
+
+            {shotError && (
+              <div className="flex items-center justify-between gap-2 text-xs text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 rounded-md px-3 py-2">
+                <span>{shotError}</span>
               </div>
             )}
 

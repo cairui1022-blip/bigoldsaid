@@ -316,7 +316,7 @@ export function PaperProductBridgeView({
     });
   }, [papers, domainFilter, paperWindow, onlyBridgedPapers, bridgeByPaperId, searchQuery]);
 
-  // Group filtered papers by year (2026 -> 2025 -> 2024 -> Classic <= 2023)
+  // Group filtered papers by year (newest >= 2024 descending -> Classic <= 2023)
   const papersByYearGroup = useMemo(() => {
     const groups = new Map<string, ViewpointRecord[]>();
     for (const vp of filteredPapers) {
@@ -326,7 +326,10 @@ export function PaperProductBridgeView({
       arr.push(vp);
       groups.set(key, arr);
     }
-    const order = ['2026', '2025', '2024', 'classic'];
+    const numericYears = Array.from(groups.keys())
+      .filter((k) => k !== 'classic')
+      .sort((a, b) => Number(b) - Number(a));
+    const order = [...numericYears, ...(groups.has('classic') ? ['classic'] : [])];
     return order
       .filter((k) => (groups.get(k)?.length ?? 0) > 0)
       .map((key) => ({
@@ -338,6 +341,15 @@ export function PaperProductBridgeView({
         items: groups.get(key)!,
       }));
   }, [filteredPapers, t]);
+
+  const latestPaperYear = useMemo(() => {
+    let maxYear = 2026;
+    for (const vp of papers) {
+      const yr = new Date(vp.publishedAt).getUTCFullYear();
+      if (Number.isFinite(yr) && yr > maxYear) maxYear = yr;
+    }
+    return maxYear;
+  }, [papers]);
 
   const recentPaperCount = useMemo(
     () =>
@@ -559,7 +571,7 @@ export function PaperProductBridgeView({
                       : 'text-slate-600 dark:text-slate-400'
                   }`}
                 >
-                  {t('近 3 年 (2024–2026)', '2024–2026')}
+                  {t(`前沿期 (2024–${latestPaperYear})`, `2024–${latestPaperYear}`)}
                 </button>
                 <button
                   type="button"

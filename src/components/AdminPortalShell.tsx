@@ -11,7 +11,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { useLanguage } from '../context/LanguageContext.tsx';
-import { apiGet } from '../lib/api.ts';
+import { apiGet, invalidateApiCache } from '../lib/api.ts';
 import type { LeaderRecord, ViewpointRecord } from '../types/research.ts';
 import { AdminClipperView, type AdminTab } from './AdminClipperView.tsx';
 import { EvidenceDrawer } from './EvidenceDrawer.tsx';
@@ -75,7 +75,7 @@ export function AdminPortalShell({
 
   const loadLeaders = useCallback(async () => {
     try {
-      const res = await apiGet<{ leaders: LeaderRecord[] }>('/api/leaders');
+      const res = await apiGet<{ leaders: LeaderRecord[] }>('/api/leaders', { fresh: true });
       setLeaders(res.leaders);
     } catch (err) {
       console.error('Admin failed to load leaders:', err);
@@ -299,7 +299,10 @@ export function AdminPortalShell({
             initialTab={initialTabParam && ['autocrawl', 'skills', 'clipper', 'candidates', 'coverage', 'curate', 'sources'].includes(initialTabParam)
               ? initialTabParam : 'autocrawl'}
             initialSkillLeaderId={initialLeaderParam}
-            onDataChanged={() => setRefreshTick((tick) => tick + 1)}
+            onDataChanged={() => {
+              invalidateApiCache();
+              setRefreshTick((tick) => tick + 1);
+            }}
             onSelectEvidence={setEvidenceVp}
             onOpenChatWithLeader={(leaderId) => onNavigateUserApp(leaderId)}
           />
@@ -314,6 +317,7 @@ export function AdminPortalShell({
         onChatWithLeader={(leaderId) => onNavigateUserApp(leaderId)}
         onViewpointUpdated={(updated) => {
           setEvidenceVp(updated);
+          invalidateApiCache();
           setRefreshTick((tick) => tick + 1);
         }}
       />

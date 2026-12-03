@@ -3,11 +3,10 @@ import { onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
 import { auth, googleAuthProvider } from '../lib/firebase.ts';
 import {
   clearAllInMemoryTokens,
-  getAdminBearerToken,
-  getUserBearerToken,
   setAdminBearerToken,
   setUserBearerToken,
 } from '../lib/authTokenStore.ts';
+import { invalidateApiCache } from '../lib/api.ts';
 
 export interface AppUser {
   uid: string;
@@ -169,6 +168,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setUserBearerToken(null);
       setPhoneUser(null);
       setFirebaseUser(synced);
+      invalidateApiCache();
       setAuthModalOpen(false);
       return true;
     } catch (error) {
@@ -209,6 +209,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         role: data.user.role,
         authProvider: 'phone',
       });
+      invalidateApiCache();
       setAuthModalOpen(false);
       return true;
     } catch (error) {
@@ -245,6 +246,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         role: data.user.role,
         authProvider: 'phone',
       });
+      invalidateApiCache();
       setAuthModalOpen(false);
       return true;
     } catch (error) {
@@ -277,6 +279,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         role: 'admin',
         authProvider: 'admin_passcode',
       });
+      invalidateApiCache();
       return true;
     } catch (error) {
       setAuthError(error instanceof Error ? error.message : '初始化管理员密码失败。');
@@ -308,6 +311,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         role: 'admin',
         authProvider: 'admin_passcode',
       });
+      invalidateApiCache();
       return true;
     } catch (error) {
       setAuthError(error instanceof Error ? error.message : '管理员登录失败。');
@@ -317,28 +321,26 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const signOutUser = async () => {
     setAuthError(null);
-    if (getUserBearerToken()) {
-      setUserBearerToken(null);
-      setPhoneUser(null);
-    }
+    setUserBearerToken(null);
+    setPhoneUser(null);
     if (auth.currentUser) {
       await signOut(auth);
       setFirebaseUser(null);
     }
+    invalidateApiCache();
   };
 
   const signOutAdmin = async () => {
     setAuthError(null);
-    if (getAdminBearerToken()) {
-      setAdminBearerToken(null);
-      setAdminSessionUser(null);
-    }
+    setAdminBearerToken(null);
+    setAdminSessionUser(null);
     if (auth.currentUser && firebaseUser?.role === 'admin') {
       await signOut(auth);
       setFirebaseUser(null);
     }
     clearAllInMemoryTokens();
     setPhoneUser(null);
+    invalidateApiCache();
   };
 
   return (

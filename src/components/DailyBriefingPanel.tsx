@@ -53,10 +53,10 @@ function readInitialLastRead(): string | null {
   try {
     const val = localStorage.getItem(LAST_READ_KEY);
     if (val && !Number.isNaN(Date.parse(val))) return val;
-    // First-time visitor: set 3 days ago so they immediately see recent unread deltas
-    const threeDaysAgo = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString();
-    localStorage.setItem(LAST_READ_KEY, threeDaysAgo);
-    return threeDaysAgo;
+    // First-time visitor: set 1 day ago to align with the daily 24h publication window
+    const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    localStorage.setItem(LAST_READ_KEY, oneDayAgo);
+    return oneDayAgo;
   } catch {
     return null;
   }
@@ -477,11 +477,11 @@ export function DailyBriefingPanel({
                   }`}
                 >
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    {t('未读增量 / 近 72h 异动', 'Unread / Last 72h')}
+                    {t('近 1 天新发布 / 近 72h', 'Last 24h / 72h')}
                   </p>
                   <div className="mt-1 flex items-baseline gap-2 font-mono tabular-nums">
                     <span className="text-lg font-semibold text-slate-900 dark:text-slate-50">
-                      {data.unreadCount}
+                      {data.recent24hCount}
                     </span>
                     <span className="text-xs text-slate-400">/ {data.recent72hCount}</span>
                   </div>
@@ -652,84 +652,100 @@ export function DailyBriefingPanel({
                     </div>
                   )}
 
-                  {/* Unread or Recent Highlights Stream */}
+                  {/* Last-1-Day Newly Published Highlights Stream */}
                   <div className="px-5 py-4 space-y-3">
-                    <div className="flex items-center justify-between text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                       <span className="font-semibold text-slate-800 dark:text-slate-200">
                         {data.newItems.length > 0 && !selectedDate
                           ? t(
-                              `自上次访问以来的新增重点（${data.newItems.length} 条）`,
-                              `New Since Last Visit (${data.newItems.length})`
+                              `近 1 天新发布未读重点（${data.newItems.length} 条 · 仅限昨日至今日发布）`,
+                              `Unread Published in Last 24h (${data.newItems.length})`
                             )
-                          : t('近期高信号公开发言速览', 'Latest High-Signal Statements')}
+                          : t(
+                              `近 1 天新发布公开发言（${data.recentHighlights.length} 条 · 昨日至今日）`,
+                              `Published in Last 24h (${data.recentHighlights.length})`
+                            )}
                       </span>
                       <span className="text-[11px] font-mono tabular-nums text-slate-400">
                         {data.crawlSummary.enabled
                           ? t(
-                              `每日 ${String(data.crawlSummary.scheduleHourUtc8).padStart(2, '0')}:00 自动巡检`,
+                              `每日 ${String(data.crawlSummary.scheduleHourUtc8).padStart(2, '0')}:00 仅采近 1 天发布`,
                               `Auto-crawl daily ${String(data.crawlSummary.scheduleHourUtc8).padStart(2, '0')}:00 UTC+8`
                             )
                           : t('定时巡检已暂停', 'Auto-crawl paused')}
                         {data.crawlSummary.lastRunAt
-                          ? ` · ${t('最近更新', 'Last')} ${formatDateShort(data.crawlSummary.lastRunAt)}`
+                          ? ` · ${t('最近巡检', 'Last')} ${formatDateShort(data.crawlSummary.lastRunAt)}`
                           : ''}
                       </span>
                     </div>
 
-                    <div className="divide-y divide-slate-200/70 dark:divide-slate-800/80">
-                      {(data.newItems.length > 0 && !selectedDate
-                        ? data.newItems
-                        : data.recentHighlights
-                      )
-                        .slice(0, 6)
-                        .map((vp) => (
-                          <div
-                            key={vp.id}
-                            className="py-2.5 first:pt-0 last:pb-0 flex items-start justify-between gap-3"
-                          >
-                            <div className="min-w-0 space-y-0.5">
-                              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                    {(() => {
+                      const displayItems =
+                        data.newItems.length > 0 && !selectedDate
+                          ? data.newItems
+                          : data.recentHighlights;
+                      if (displayItems.length === 0) {
+                        return (
+                          <div className="rounded-md border border-dashed border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/30 px-4 py-4 text-xs text-slate-500 dark:text-slate-400">
+                            {t(
+                              `在 ${data.date} 最近 1 天（昨日至今日）内，当前关注范围暂无原始发布的新公开言论。历史日期补录的观点已直接归档至下方「观点历史库」，不会混入每日更新。`,
+                              `No public statements were originally published within the last 1 day of ${data.date} in this scope. Historical archive additions remain in the Viewpoint Archive below.`
+                            )}
+                          </div>
+                        );
+                      }
+                      return (
+                        <div className="divide-y divide-slate-200/70 dark:divide-slate-800/80">
+                          {displayItems.slice(0, 6).map((vp) => (
+                            <div
+                              key={vp.id}
+                              className="py-2.5 first:pt-0 last:pb-0 flex items-start justify-between gap-3"
+                            >
+                              <div className="min-w-0 space-y-0.5">
+                                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                                  <button
+                                    type="button"
+                                    onClick={() => onOpenLeader(vp.leader.id)}
+                                    className="font-semibold text-slate-900 dark:text-slate-100 hover:underline"
+                                  >
+                                    {vp.leader.nameCn || vp.leader.name}
+                                  </button>
+                                  <span>{vp.leader.company}</span>
+                                  <span aria-hidden="true">·</span>
+                                  <span>{localizeDomain(vp.domainTag, lang)}</span>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="font-mono tabular-nums">
+                                    {vp.sourcePublishedDate || formatDateShort(vp.publishedAt)}
+                                  </span>
+                                  {data.newItems.some((n) => n.id === vp.id) && !selectedDate && (
+                                    <>
+                                      <span aria-hidden="true">·</span>
+                                      <span className="font-medium text-blue-700 dark:text-blue-400">
+                                        {t('新', 'New')}
+                                      </span>
+                                    </>
+                                  )}
+                                </div>
                                 <button
                                   type="button"
-                                  onClick={() => onOpenLeader(vp.leader.id)}
-                                  className="font-semibold text-slate-900 dark:text-slate-100 hover:underline"
+                                  onClick={() => onSelectEvidence(vp)}
+                                  className="text-left text-xs sm:text-[13px] text-slate-800 dark:text-slate-200 hover:text-blue-700 dark:hover:text-blue-400 leading-snug"
                                 >
-                                  {vp.leader.nameCn || vp.leader.name}
+                                  {vp.summary}
                                 </button>
-                                <span>{vp.leader.company}</span>
-                                <span aria-hidden="true">·</span>
-                                <span>{localizeDomain(vp.domainTag, lang)}</span>
-                                <span aria-hidden="true">·</span>
-                                <span className="font-mono tabular-nums">
-                                  {vp.sourcePublishedDate || formatDateShort(vp.publishedAt)}
-                                </span>
-                                {data.newItems.some((n) => n.id === vp.id) && !selectedDate && (
-                                  <>
-                                    <span aria-hidden="true">·</span>
-                                    <span className="font-medium text-blue-700 dark:text-blue-400">
-                                      {t('新', 'New')}
-                                    </span>
-                                  </>
-                                )}
                               </div>
                               <button
                                 type="button"
                                 onClick={() => onSelectEvidence(vp)}
-                                className="text-left text-xs sm:text-[13px] text-slate-800 dark:text-slate-200 hover:text-blue-700 dark:hover:text-blue-400 leading-snug"
+                                className="text-[11px] text-slate-400 hover:text-blue-700 dark:hover:text-blue-400 shrink-0 mt-1 whitespace-nowrap"
                               >
-                                {vp.summary}
+                                {t('溯源', 'Source')}
                               </button>
                             </div>
-                            <button
-                              type="button"
-                              onClick={() => onSelectEvidence(vp)}
-                              className="text-[11px] text-slate-400 hover:text-blue-700 dark:hover:text-blue-400 shrink-0 mt-1 whitespace-nowrap"
-                            >
-                              {t('溯源', 'Source')}
-                            </button>
-                          </div>
-                        ))}
-                    </div>
+                          ))}
+                        </div>
+                      );
+                    })()}
                   </div>
                 </div>
               )}

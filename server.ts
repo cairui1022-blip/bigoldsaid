@@ -1875,8 +1875,17 @@ async function startServer() {
             })),
           });
         } catch (aiErr) {
-          console.warn('Weekly AI summary unavailable:', aiErr instanceof Error ? aiErr.name : 'unknown error');
-          digest.aiAvailable = false;
+          console.warn(
+            'Weekly AI summary unavailable:',
+            aiErr instanceof Error ? aiErr.message : 'unknown error'
+          );
+          const status = aiErr instanceof AiServiceError ? aiErr.statusCode : 502;
+          return res.status(status).json({
+            error:
+              aiErr instanceof Error
+                ? aiErr.message
+                : 'AI 周报摘要生成遇到临时异常，请稍后重试。',
+          });
         }
       }
 

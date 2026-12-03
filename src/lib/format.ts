@@ -46,7 +46,27 @@ export function predictionReviewStatus(v: ViewpointRecord, today = new Date()) {
   const target = forecastTarget(v);
   if (!target) return { label: '期限未明确', tone: VERIFICATION_TEXT_COLORS.pending, due: false };
   const review = forecastProgress(v, asOf);
-  if (review) return { label: review.label, tone: VERIFICATION_TEXT_COLORS[v.verificationStatus], due: false };
+  if (review) {
+    let tone = VERIFICATION_TEXT_COLORS[v.verificationStatus];
+    if (v.verificationStatus === 'pending') {
+      const label = review.label;
+      if (label.includes('未按原计划') || label.includes('证伪')) {
+        tone = VERIFICATION_TEXT_COLORS.falsified;
+      } else if (label.includes('延期') || label.includes('推迟')) {
+        tone = VERIFICATION_TEXT_COLORS.delayed;
+      } else if (label.includes('待核')) {
+        tone = VERIFICATION_TEXT_COLORS.partially_met;
+      } else if (
+        label.includes('已确认') ||
+        label.includes('已宣布') ||
+        label.includes('已有') ||
+        label.includes('兑现')
+      ) {
+        tone = VERIFICATION_TEXT_COLORS.fulfilled;
+      }
+    }
+    return { label: review.label, tone, due: false };
+  }
   const due = target.endsOn < asOf;
   return due
     ? { label: '已到期 · 结果待核', tone: waitingTone, due: true }

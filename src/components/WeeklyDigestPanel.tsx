@@ -149,11 +149,14 @@ export function WeeklyDigestPanel({
     setAiLoading(true);
     setError(null);
     try {
-      const res = await apiGet<WeeklyDigestResponse>(`/api/digest/weekly?${buildQuery(true)}`);
+      const res = await apiGet<WeeklyDigestResponse>(`/api/digest/weekly?${buildQuery(true)}`, {
+        fresh: true,
+      });
       setDigest(res);
       setExpanded(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'AI 周报摘要生成失败');
+      setExpanded(true);
     } finally {
       setAiLoading(false);
     }

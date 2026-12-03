@@ -420,6 +420,57 @@ export const PAPER_PRODUCT_BRIDGE_SEEDS: BridgeSeed[] = [
     commercialSignal:
       '关键观测指标：口服小分子 GLP-1 全球医保覆盖进展、产能爬坡速度，以及三靶点药物在心血管与肝病适应症的扩展获批。',
   },
+  {
+    themeTitle: '端到端多模态智驾大模型（Waymo EMMA）→ 无图城市 NOA 与 Robotaxi 规模化落地',
+    domainTag: '汽车与自动驾驶',
+    stage: 'early_capex',
+    estimatedLagMonths: 18,
+    paperLeaderName: 'Sundar Pichai',
+    paperUrlSubstring: '2410.23262',
+    industryTargets: [
+      { leaderName: 'Elon Musk', domainTag: '汽车与自动驾驶' },
+      { leaderName: 'He Xiaopeng', domainTag: '汽车与自动驾驶' },
+      { leaderName: 'Mary Barra', domainTag: '汽车与自动驾驶' },
+    ],
+    translationMechanism:
+      'EMMA 证明可将预训练多模态大模型的世界常识直接注入端到端驾驶规划，打破传统模块化规则栈在复杂施工、交警手势等长尾城市场景的泛化上限，加速车企从高精地图依赖转向端到端 VLA 智驾架构。',
+    commercialSignal:
+      '关键观测指标：无安全员 Robotaxi 在多城扩张的每周付费单量、车端端到端模型接管间隔里程（MPI）跃升与硬件 BOM 成本下探。',
+  },
+  {
+    themeTitle: '物理 AI 世界基础模型（NVIDIA Cosmos）→ 百万级仓储物流与具身产线合成训练',
+    domainTag: '工业制造与物流',
+    stage: 'early_capex',
+    estimatedLagMonths: 12,
+    paperLeaderName: 'Jensen Huang',
+    paperUrlSubstring: '2501.03575',
+    industryTargets: [
+      { leaderName: 'Andy Jassy', domainTag: '工业制造与物流' },
+      { leaderName: 'Wang Xingxing', domainTag: '工业制造与物流' },
+      { leaderName: 'Bernt Børnich', domainTag: '具身智能' },
+    ],
+    translationMechanism:
+      'Cosmos 开源物理世界基础模型与视频分词器允许工业和物流企业在数字仿真中大规模合成高保真物理交互轨迹，结合亚马逊 DeepFleet 式群体调度模型与大小脑融合架构，显著压降工厂与仓库机器人的长尾调试周期。',
+    commercialSignal:
+      '关键观测指标：仓储履约中心机器人车队调度效率提升幅度、工厂精细装配“最后几毫米”一次成功率与新产线导入周期缩短比例。',
+  },
+  {
+    themeTitle: 'IsoDDE 生物分子引擎与药企-算力共创实验室（Lilly–NVIDIA）→ 肿瘤/免疫 AI 新药冲刺临床',
+    domainTag: '医药与生命科学',
+    stage: 'early_capex',
+    estimatedLagMonths: 18,
+    paperLeaderName: 'Demis Hassabis',
+    paperUrlSubstring: 's41586-024-07487-w',
+    industryTargets: [
+      { leaderName: 'David Ricks', domainTag: '医药与生命科学' },
+      { leaderName: 'Demis Hassabis', domainTag: '医药与生命科学' },
+      { leaderName: 'Jensen Huang', domainTag: '医药与生命科学' },
+    ],
+    translationMechanism:
+      '从 AlphaFold 3 结构预测走向 Isomorphic Labs 50 亿美元 C 轮支撑的 IsoDDE 自主分子设计引擎，叠加礼来与英伟达 10 亿美元干湿实验共创实验室，AI 制药正跨越纯计算概念期进入高壁垒肿瘤与免疫管线的临床转化冲刺。',
+    commercialSignal:
+      '关键观测指标：Isomorphic Labs 首批自研管线正式提交 IND 进入人体 I 期临床的时间节点，以及跨国药企 AI 联合实验室产出的临床前候选分子数量。',
+  },
 ];
 
 /**

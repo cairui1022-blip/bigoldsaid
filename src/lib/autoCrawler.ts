@@ -40,7 +40,7 @@ export const DEFAULT_AUTO_CRAWL_CONFIG: AutoCrawlConfig = {
   publishMode: 'review_queue',
   scheduleHourUtc8: 8,
   leadersPerRun: 10,
-  lookbackDays: 7,
+  lookbackDays: 1,
   roundRobinOffset: 0,
   lastScheduledDate: null,
   focusLeaderIds: [],
@@ -58,8 +58,10 @@ function nowUtc8Parts(now = new Date()): { date: string; hour: number; minute: n
   };
 }
 
-function todayIsoUtc(): string {
-  return new Date().toISOString().slice(0, 10);
+function shiftDateDays(isoDate: string, deltaDays: number): string {
+  const dt = new Date(`${isoDate}T00:00:00Z`);
+  dt.setUTCDate(dt.getUTCDate() + deltaDays);
+  return dt.toISOString().slice(0, 10);
 }
 
 function normalizeText(value: string): string {
@@ -631,7 +633,8 @@ async function executeAutoCrawlRun(params: {
   nextOffset: number;
   adminUid?: string;
 }): Promise<void> {
-  const today = todayIsoUtc();
+  const today = nowUtc8Parts().date;
+  const minAllowedPublishedAt = shiftDateDays(today, -Math.max(1, Math.min(30, params.lookbackDays)));
   const details: AutoCrawlLeaderLog[] = [];
   let leadersScanned = 0;
   let itemsDiscovered = 0;
@@ -683,6 +686,17 @@ async function executeAutoCrawlRun(params: {
 
         for (let idx = 0; idx < result.items.length; idx++) {
           const item = result.items[idx];
+
+          // Hard publication-date freshness gate: never ingest historical dates outside lookback window
+          if (
+            !/^\d{4}-\d{2}-\d{2}$/.test(item.publishedAt) ||
+            item.publishedAt < minAllowedPublishedAt ||
+            item.publishedAt > today
+          ) {
+            log.rejected += 1;
+            itemsRejected += 1;
+            continue;
+          }
 
           // Pick & verify best canonical URL: prefer matching grounding chunk, else verify item.sourceUrl
           let verifiedUrlObj: { url: string; verified: boolean } | null = null;

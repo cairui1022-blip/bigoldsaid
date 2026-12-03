@@ -124,6 +124,7 @@ export function LeaderChatView({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const roundtableComposerRef = useRef<HTMLTextAreaElement | null>(null);
   const prevUidRef = useRef<string | null>(user?.uid ?? null);
+  const roundtableInitializedRef = useRef(false);
 
   // Sync guest 1-on-1 chats to localStorage so switching tabs or reloading preserves state.
   // Guard against prevUidRef so signing out never writes signed-in cloud history into guest storage.
@@ -183,7 +184,8 @@ export function LeaderChatView({
   }, [user?.uid]);
 
   useEffect(() => {
-    if (roundtableLeaderIds.length === 0 && leaders.length >= 3) {
+    if (!roundtableInitializedRef.current && roundtableLeaderIds.length === 0 && leaders.length >= 3) {
+      roundtableInitializedRef.current = true;
       const preferredNames = ['Sam Altman', 'Yann LeCun', 'Jensen Huang'];
       const matched = preferredNames
         .map((n) => leaders.find((l) => l.name === n)?.id)
@@ -213,16 +215,18 @@ export function LeaderChatView({
   );
   const activeLeaderId = activeLeader?.id ?? null;
 
-  // Immediately hydrate skill from leaders prop; only fetch persisted history when signed in
+  // Keep skill preview synced with latest leaders list without resetting active chat state
+  useEffect(() => {
+    if (!activeLeader) return;
+    setActiveSkill(activeLeader.skillConfig);
+    setSkillViewpointCount(activeLeader.viewpointCount ?? 0);
+  }, [activeLeader]);
+
+  // Only fetch persisted history when activeLeaderId or signed-in user actually changes
   useEffect(() => {
     if (!activeLeaderId) return;
     let cancelled = false;
     setError(null);
-
-    if (activeLeader) {
-      setActiveSkill(activeLeader.skillConfig);
-      setSkillViewpointCount(activeLeader.viewpointCount ?? 0);
-    }
 
     if (!user) {
       setLoadingHistory(false);
@@ -267,7 +271,7 @@ export function LeaderChatView({
     return () => {
       cancelled = true;
     };
-  }, [activeLeaderId, activeLeader, user?.uid]);
+  }, [activeLeaderId, user?.uid]);
 
   const currentMessages = activeLeader ? messagesByLeader[activeLeader.id] ?? [] : [];
 

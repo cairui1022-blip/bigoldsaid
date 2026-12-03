@@ -1,6 +1,6 @@
 import type { DateDetails } from '../lib/viewpointDates.ts';
 import { and, eq, isNull } from 'drizzle-orm';
-import { COVERAGE_LEADERS, COVERAGE_SOURCES } from './seedIndustryCoverage.ts';
+import { COVERAGE_LEADERS, COVERAGE_SOURCES, type CoverageSource } from './seedIndustryCoverage.ts';
 import { NEXT_COVERAGE_LEADERS, NEXT_COVERAGE_SOURCES } from './seedNextCoverage.ts';
 import { VOICE_EXPANSION_SOURCES } from './seedVoiceExpansion.ts';
 import { DATED_VIEWPOINT_SOURCES } from './seedDatedViewpoints.ts';
@@ -28,6 +28,12 @@ import {
   FORECAST_WAVE4_LEADERS,
   FRONTIER_FORECAST_WAVE4_SOURCES,
 } from './seedFrontierForecastsWave4.ts';
+import { FRONTIER_WAVE5_SOURCES } from './seedFrontierWave5.ts';
+import {
+  BUFFETT_MUNGER_LEADERS,
+  BUFFETT_MUNGER_SOURCES,
+} from './seedBuffettMunger.ts';
+import { JUSTIN_SUN_2026_SOURCES } from './seedJustinSun2026.ts';
 import { BACKFILL_X_HANDLES } from '../lib/leaderSocials.ts';
 import { extractYouTubeVideoId, getYouTubeThumbnailUrl } from '../lib/format.ts';
 import { db } from './index.ts';
@@ -1183,7 +1189,7 @@ const coverageLeaders: GlobalLeaderSeed[] = [...COVERAGE_LEADERS, ...NEXT_COVERA
 }));
 
 const coverageRawByUrl = new Map<string, GlobalRawSeed>();
-const reviewedSources = [
+const reviewedSources: CoverageSource[] = [
   ...COVERAGE_SOURCES,
   ...VOICE_EXPANSION_SOURCES,
   ...NEXT_COVERAGE_SOURCES,
@@ -1203,6 +1209,50 @@ const reviewedSources = [
   ...PUBLIC_VOICES_WAVE2_SOURCES,
   ...PUBLIC_VOICES_WAVE3_SOURCES,
   ...FRONTIER_FORECAST_WAVE4_SOURCES,
+  ...FRONTIER_WAVE5_SOURCES,
+  ...BUFFETT_MUNGER_SOURCES,
+  ...JUSTIN_SUN_2026_SOURCES,
+  {
+    leaderName: 'Jensen Huang',
+    platform: 'filing',
+    sourceTitle: 'U.S. Senate Banking Committee Hearing — Jensen Huang Prepared Opening Statement (TIME)',
+    sourceUrl: 'https://time.com/article/2026/12/03/jensen-huang-nvidia-affair-china-megaspeed-testimony-senate/',
+    publishedAt: '2026-12-03T13:00:00Z',
+    sourcePublishedAt: '2026-12-03T13:00:00Z',
+    domainTag: '半导体与算力基础设施',
+    viewpointType: 'judgment',
+    timeHorizon: 'none',
+    summary: '黄仁勋在美参议院银行委员会听证会书面证词中坦言此前低估了英伟达所处的地缘政治位置，表示公司已更清晰识别受限技术流向风险并加强合规防线，同时强调美国国家安全优先与赢得全球 AI 竞争。',
+    evidenceQuote:
+      'I have been devoted to engineering and building a world-leading technology business and did not see clearly enough, until recently, NVIDIA\'s place in geopolitics. The company and I see it more clearly now–the methods China and others might employ to obtain restricted technology. We are taking steps to strengthen our preparedness to address that dynamic.',
+    evidenceTranslation:
+      '我一直专注于工程研发和打造世界领先的科技企业，直到最近才更清楚地看清英伟达在地缘政治中所处的位置。公司和我现在看得更清楚了——包括中国及其他方面获取受限技术可能采取的手段。我们正在采取措施加强应对准备，以处理这一动态局势。',
+    reasoningPremise: 'AI 算力芯片已上升为大国科技博弈与国家安全核心资产，头部半导体企业在维持技术领先的同时必须强化出口合规与安全治理。',
+    dateDetails: {
+      kind: 'first_published',
+      firstPublishedOn: '2026-12-03',
+    },
+  },
+  {
+    leaderName: 'Elon Musk',
+    platform: 'x',
+    sourceTitle: 'Elon Musk on X — Post-Quantum Cryptography & Bitcoin Security (The Block)',
+    sourceUrl: 'https://www.theblock.co/news/ecosystems/2026-12-03-elon-musk-says-bitcoin-is-safe-for-now-as-cryptography-concerns-spread-449614',
+    publishedAt: '2026-12-03T12:00:00Z',
+    sourcePublishedAt: '2026-12-03T12:00:00Z',
+    domainTag: '金融与资本配置',
+    viewpointType: 'judgment',
+    timeHorizon: '1y',
+    targetYear: 2027,
+    summary: '针对 NSA 与科技巨头推动后量子加密迁移引发的加密市场恐慌，马斯克在 X 转发 Grok 分析并表态称比特币“目前依然安全”，缓解市场对现有量子算力短期攻破椭圆曲线加密的担忧。',
+    evidenceQuote: 'Ur btc is safe (for now)',
+    evidenceTranslation: '你的比特币（目前）是安全的。',
+    reasoningPremise: '尽管未来大规模容错量子计算机理论上威胁椭圆曲线加密算法，但当前阶段的量子硬件算力尚未达到攻破比特币密码学防线的门槛。',
+    dateDetails: {
+      kind: 'first_published',
+      firstPublishedOn: '2026-12-03',
+    },
+  },
 ];
 for (const source of reviewedSources) {
   const existing = coverageRawByUrl.get(source.sourceUrl);
@@ -1272,6 +1322,7 @@ export async function syncGlobalLeaders(): Promise<void> {
     ...FORECAST_EXPANSION_LEADERS,
     ...FORECAST_WAVE2_LEADERS,
     ...FORECAST_WAVE4_LEADERS,
+    ...BUFFETT_MUNGER_LEADERS,
   ].filter((g) => !leaderByName.has(g.name));
   if (missing.length > 0) {
     const inserted = await db

@@ -52,10 +52,14 @@ export function PkModal({
       initialLeaderBId && initialLeaderBId !== defaultA
         ? initialLeaderBId
         : leaders.find((l) => l.id !== defaultA)?.id || leaders[1].id;
-    setLeaderAId(defaultA);
-    setLeaderBId(defaultB);
+    setLeaderAId((prev) => (initialLeaderAId ? defaultA : prev && leaders.some((l) => l.id === prev) ? prev : defaultA));
+    setLeaderBId((prev) => {
+      if (initialLeaderBId) return defaultB;
+      if (prev && prev !== defaultA && leaders.some((l) => l.id === prev)) return prev;
+      return defaultB;
+    });
     setDomainTag(initialDomain || 'all');
-  }, [open, leaders.length, initialLeaderAId, initialLeaderBId, initialDomain]);
+  }, [open, initialLeaderAId, initialLeaderBId, initialDomain]);
 
   useEffect(() => {
     if (!open || !leaderAId || !leaderBId) return;
@@ -206,7 +210,7 @@ export function PkModal({
         ctx.fillStyle = '#60A5FA';
         ctx.font = '500 13px "JetBrains Mono", "Noto Sans SC", sans-serif';
         ctx.fillText(
-          `${forecastTarget(vp)?.label ?? '无明确期限'} · ${localizeDomain(vp.domainTag, lang)} · ${vp.sourceDateVerified ? formatDateShort(vp.publishedAt) : '信源待核'}`,
+          `${forecastTarget(vp)?.label ?? '无明确期限'} · ${localizeDomain(vp.domainTag, lang)} · ${vp.sourceDateVerified ? (vp.sourcePublishedDate ?? formatDateShort(vp.publishedAt)) : '信源待核'}`,
           colX + 16,
           y + 2
         );
@@ -281,7 +285,7 @@ export function PkModal({
                     <span>{VIEWPOINT_TYPE_LABELS[vp.viewpointType]}</span>
                   </div>
                   <span className="font-mono tabular-nums shrink-0">
-                    {vp.sourceDateVerified ? formatDateShort(vp.publishedAt) : '信源待核'}
+                    {vp.sourceDateVerified ? (vp.sourcePublishedDate ?? formatDateShort(vp.publishedAt)) : '信源待核'}
                   </span>
                 </div>
 
