@@ -456,7 +456,7 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
       {/* Alerts */}
       {state && !state.hasApiKey && (
         <div className="p-3.5 rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 text-xs text-amber-800 dark:text-amber-300">
-          尚未检测到服务端检索密钥配置，联网采集暂不可用。完成服务端密钥配置后即可自动运行。
+          尚未配置联网采集密钥。请在「AI 设置」中添加 DeepSeek API Key。
         </div>
       )}
 

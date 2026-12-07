@@ -9,6 +9,7 @@ import { CandidateBatchSchema, reviewCandidates } from './src/db/candidateReview
 import { rankRagViewpoints } from './src/lib/ragRanking.ts';
 import { assertDeploymentConfig, allowAdminBootstrap } from './src/lib/deploymentPolicy.ts';
 import { createAiBudget, readAiBudgetConfig } from './src/lib/aiBudget.ts';
+import { getDeepSeekApiKey, saveDeepSeekApiKey } from './src/lib/deepseek.ts';
 import { publicationWindow } from './src/lib/publicationWindow.ts';
 import { createHash } from 'node:crypto';
 import { gzip } from 'node:zlib';
@@ -98,11 +99,12 @@ import {
   compileLeaderSkillSystemPrompt,
   distillLeaderSkillFromViewpoints,
   extractViewpointsFromRawText,
-  fetchContentFromUrlWithGemini,
+  fetchContentFromUrlWithAi,
   generateDailyBriefingSummary,
   generateEmbedding,
   generateRagAnswer,
   generateWeeklyDigestSummary,
+  hasTextAi,
   normalizeAndCompactCitations,
   synthesizeHorizonConsensus,
   synthesizeRoundtableConsensus,
@@ -616,6 +618,34 @@ async function startServer() {
     }
   });
 
+  app.get('/api/admin/ai-settings', requireAdmin, async (_req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+      return res.json({ deepseekConfigured: Boolean(await getDeepSeekApiKey()) });
+    } catch (error) {
+      return res.status(error instanceof AiServiceError ? error.statusCode : 500)
+        .json({ error: error instanceof AiServiceError ? error.message : '无法读取 DeepSeek 配置。' });
+    }
+  });
+
+  app.put('/api/admin/ai-settings', requireAdmin, async (req: AuthRequest, res) => {
+    res.set('Cache-Control', 'no-store');
+    const parsed = z.object({
+      deepseekApiKey: z.string().trim().min(12).max(512).regex(/^[!-~]+$/).nullable(),
+    }).safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: '请输入有效的 DeepSeek API Key。' });
+    if (!checkRateLimit(`ai-settings:${req.user!.uid}`, 12, 60_000)) {
+      return res.status(429).json({ error: '密钥设置过于频繁，请稍后再试。' });
+    }
+    try {
+      await saveDeepSeekApiKey(parsed.data.deepseekApiKey);
+      return res.json({ deepseekConfigured: parsed.data.deepseekApiKey !== null });
+    } catch (error) {
+      return res.status(error instanceof AiServiceError ? error.statusCode : 500)
+        .json({ error: error instanceof AiServiceError ? error.message : '无法保存 DeepSeek 配置。' });
+    }
+  });
+
   app.get('/api/admin/coverage', requireAdmin, async (_req, res) => {
     try {
       return res.json(await getPeopleCoverage());
@@ -672,7 +702,7 @@ async function startServer() {
       return res.status(202).json({ started: true, ...started });
     } catch (error) {
       const msg = error instanceof Error ? error.message : '启动自动联网抓取失败。';
-      const status = msg.includes('已有正在执行') ? 409 : msg.includes('GEMINI_API_KEY') ? 503 : 500;
+      const status = error instanceof AiServiceError ? error.statusCode : msg.includes('已有正在执行') ? 409 : 500;
       return res.status(status).json({ error: msg });
     }
   });
@@ -1296,7 +1326,7 @@ async function startServer() {
       }
 
       if (!rawText && sourceUrl) {
-        rawText = await fetchContentFromUrlWithGemini(sourceUrl);
+        rawText = await fetchContentFromUrlWithAi(sourceUrl);
         if (!rawText || rawText.length < 30) {
           return res.status(422).json({
             error: '无法从该链接自动提取有效文本，请直接粘贴原文正文或字幕后重试。',
@@ -1831,8 +1861,7 @@ async function startServer() {
       }).safeParse(req.query);
       if (!archive.success) return res.status(400).json({ error: '周报页码参数无效。' });
       const digest = await buildWeeklyDigest({ leaderIds, domains, ...archive.data });
-      digest.aiAvailable = Boolean(process.env.GEMINI_API_KEY?.trim() || process.env.GOOGLE_API_KEY?.trim()
-        || process.env.GOOGLE_GENAI_USE_VERTEXAI?.toLowerCase() === 'true');
+      digest.aiAvailable = await hasTextAi();
 
       if (req.query.withAi === '1' && digest.aiAvailable && digest.watchlistHighlights.length > 0) {
         const digestRateKey = `ai-digest:${req.user?.uid ?? req.ip ?? 'anon'}`;
@@ -1910,11 +1939,7 @@ async function startServer() {
           : undefined;
 
       const briefing = await buildDailyBriefing({ date, since, leaderIds, domains });
-      briefing.aiAvailable = Boolean(
-        process.env.GEMINI_API_KEY?.trim() ||
-          process.env.GOOGLE_API_KEY?.trim() ||
-          process.env.GOOGLE_GENAI_USE_VERTEXAI?.toLowerCase() === 'true'
-      );
+      briefing.aiAvailable = await hasTextAi();
       return res.json(briefing);
     } catch (error) {
       return res.status(500).json({

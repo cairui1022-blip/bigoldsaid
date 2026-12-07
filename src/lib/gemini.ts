@@ -2,8 +2,6 @@ import {
   GoogleGenAI,
   ThinkingLevel,
   Type,
-  type GenerateContentParameters,
-  type GenerateContentResponse,
 } from '@google/genai';
 import {
   EXTRACTION_SYSTEM_PROMPT,
@@ -17,34 +15,14 @@ import type { LeaderSkillConfig, SynthesisPoint } from '../db/schema.ts';
 import type { LeaderRecord, MatrixHorizon, ViewpointRecord } from '../types/research.ts';
 import { formatDateShort, HORIZON_LABELS } from './format.ts';
 import { rankRagViewpoints } from './ragRanking.ts';
+import { AiServiceError } from './aiServiceError.ts';
+import { generateDeepSeekContent, getDeepSeekApiKey, type TextGenerationRequest, type TextGenerationResponse } from './deepseek.ts';
+
+export { AiServiceError } from './aiServiceError.ts';
 
 const PRIMARY_TEXT_MODEL = process.env.GEMINI_MODEL?.trim() || 'gemini-4-hydrogen';
 const FALLBACK_TEXT_MODEL = 'gemini-3.1-flash-lite';
 const DEFAULT_TIMEOUT_MS = 35_000;
-
-export class AiServiceError extends Error {
-  statusCode: number;
-  code:
-    | 'NO_API_KEY'
-    | 'AUTH_ERROR'
-    | 'RATE_LIMIT'
-    | 'OVERLOADED'
-    | 'TIMEOUT'
-    | 'MODEL_ERROR'
-    | 'EMPTY_RESPONSE';
-
-  constructor(
-    message: string,
-    statusCode: number,
-    code: AiServiceError['code'],
-    cause?: unknown
-  ) {
-    super(message, cause ? { cause } : undefined);
-    this.name = 'AiServiceError';
-    this.statusCode = statusCode;
-    this.code = code;
-  }
-}
 
 let sharedClient: GoogleGenAI | null = null;
 let sharedClientKey: string | undefined;
@@ -55,6 +33,10 @@ export function hasGeminiApiKey(): boolean {
       process.env.GOOGLE_API_KEY?.trim() ||
       process.env.GOOGLE_GENAI_USE_VERTEXAI?.toLowerCase() === 'true'
   );
+}
+
+export async function hasTextAi(): Promise<boolean> {
+  return hasGeminiApiKey() || Boolean(await getDeepSeekApiKey());
 }
 
 export function getGeminiClient(): GoogleGenAI {
@@ -259,11 +241,16 @@ function parseModelJson<T>(rawText: string | undefined, contextLabel: string): T
  * - Automatic fallback to gemini-3.1-flash-lite if primary model hits temporary overload
  */
 async function generateContentResilient(
-  params: Omit<GenerateContentParameters, 'model'>,
+  params: TextGenerationRequest,
   options?: { timeoutMs?: number; allowFallbackModel?: boolean }
-): Promise<GenerateContentResponse> {
-  const ai = getGeminiClient();
+): Promise<TextGenerationResponse> {
   const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const deepSeekKey = await getDeepSeekApiKey();
+  if (deepSeekKey) return generateDeepSeekContent(deepSeekKey, params, timeoutMs);
+  if (!hasGeminiApiKey()) {
+    throw new AiServiceError('AI 服务尚未配置。管理员可在「AI 设置」中配置 DeepSeek API Key。', 503, 'NO_API_KEY');
+  }
+  const ai = getGeminiClient();
   const allowFallback = options?.allowFallbackModel ?? true;
   const modelsToTry =
     allowFallback && PRIMARY_TEXT_MODEL !== FALLBACK_TEXT_MODEL
@@ -407,7 +394,7 @@ function sanitizeHistory(
   }));
 }
 
-export async function fetchContentFromUrlWithGemini(url: string): Promise<string> {
+export async function fetchContentFromUrlWithAi(url: string): Promise<string> {
   const response = await generateContentResilient(
     {
       contents: `请完整提取以下网页链接中的核心原文演讲稿、采访正文或推文内容（保留原始发言人原话，不要自行杜撰）：${url}`,
@@ -641,14 +628,6 @@ export async function generateRagAnswer(params: {
   keyTakeaways: string[];
   usedIndices: number[];
 }> {
-  if (!hasGeminiApiKey()) {
-    throw new AiServiceError(
-      'AI 投研检索服务尚未配置 GEMINI_API_KEY，请在 AI Studio 的 Settings > Secrets 面板配置后再试。',
-      503,
-      'NO_API_KEY'
-    );
-  }
-
   const isEn = params.lang === 'en';
   const docs = params.retrieved
     .map(
@@ -1182,7 +1161,7 @@ async function resolveGroundingUrl(uri: string): Promise<string> {
 }
 
 /**
- * Uses Gemini with live Google Search grounding to verify whether a dated
+ * Uses live search grounding to verify whether a dated
  * prediction/company plan/policy goal has been fulfilled, partially met,
  * delayed, falsified, or remains pending as of today.
  */
@@ -1197,7 +1176,7 @@ export async function verifyForecastOutcomeWithSearch(params: {
   asOf: string;
 }): Promise<ForecastVerificationResult> {
   const prompt = `你是一名严谨的科技与金融投研事实核查员。今天日期是 ${params.asOf}。
-请使用 Google Search 联网核查以下历史公开预测或规划是否已达成、部分达成、延期、证伪或尚无定论：
+请联网核查以下历史公开预测或规划是否已达成、部分达成、延期、证伪或尚无定论：
 
 - 发言人物：${params.leaderNameCn ? `${params.leaderNameCn}（${params.leaderName}）` : params.leaderName} · ${params.company}
 - 原始发言/首发日期：${params.originDate}
@@ -1298,7 +1277,7 @@ export interface DiscoverLeaderVoicesResult {
 }
 
 /**
- * Uses Gemini with live Google Search grounding to discover recent verified public statements
+ * Uses live search grounding to discover recent verified public statements
  * (news, official blogs, X/Twitter, Weibo, interviews, shareholder letters, papers) for a leader.
  */
 export async function discoverLeaderPublicVoicesWithSearch(params: {
@@ -1320,7 +1299,7 @@ export async function discoverLeaderPublicVoicesWithSearch(params: {
     : params.leaderName;
 
   const prompt = `你是一名机构投研情报采集员。今天日期是 ${params.today}。
-请使用 Google Search 联网检索 ${leaderLabel}（${params.company} · ${params.title}${params.xHandle ? ` · X账号 ${params.xHandle}` : ''}）在 ${sinceDate} 至 ${params.today} 期间发布的最新公开言论、社媒发声（X/Twitter、微博、Truth Social、官方博客、致股东信）、权威新闻专访、公开演讲、财报电话会或最新科研论文。
+请联网检索 ${leaderLabel}（${params.company} · ${params.title}${params.xHandle ? ` · X账号 ${params.xHandle}` : ''}）在 ${sinceDate} 至 ${params.today} 期间发布的最新公开言论、社媒发声（X/Twitter、微博、Truth Social、官方博客、致股东信）、权威新闻专访、公开演讲、财报电话会或最新科研论文。
 
 严格要求：
 1. 只提取确实由 ${leaderLabel} 本人在 ${sinceDate} 至 ${params.today} 期间原始公开发表且有明确权威出处的最新观点，publishedAt 必须严格落在 ${sinceDate} 至 ${params.today} 之间；严禁收录早于 ${sinceDate} 的历史旧闻、旧演讲、历史股东信或旧访谈（即使今日被二次转载或回顾），严禁编造、严禁使用晚于 ${params.today} 的日期。

@@ -100,6 +100,16 @@ export async function getSystemSetting(key: string): Promise<string | null> {
   return rows[0]?.value ?? null;
 }
 
+export async function setSystemSetting(key: string, value: string | null): Promise<void> {
+  if (value === null) {
+    await db.delete(systemSettings).where(eq(systemSettings.key, key));
+    return;
+  }
+  const updatedAt = new Date();
+  await db.insert(systemSettings).values({ key, value, updatedAt })
+    .onConflictDoUpdate({ target: systemSettings.key, set: { value, updatedAt } });
+}
+
 /**
  * Atomic one-time claim for the initial admin passcode hash.
  * Returns true if claimed by this call, false if already claimed.

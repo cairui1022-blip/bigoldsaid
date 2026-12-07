@@ -1,0 +1,155 @@
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
+import { FinishReason, type Content, type GenerateContentParameters, type GenerateContentResponse } from '@google/genai';
+import { getSystemSetting, setSystemSetting } from '../db/users.ts';
+import { AiServiceError } from './aiServiceError.ts';
+
+const SETTINGS_KEY = 'deepseek_api_key';
+const API_URL = 'https://api.deepseek.com';
+const MODEL = 'deepseek-flash';
+const CIPHER = 'aes-256-gcm';
+
+export type TextGenerationRequest = Omit<GenerateContentParameters, 'model' | 'contents'> & {
+  contents: string | Content[];
+};
+export type TextGenerationResponse = Pick<GenerateContentResponse, 'text' | 'candidates'>;
+
+function encryptionKey(): Buffer {
+  const secret = process.env.AUTH_SESSION_SECRET?.trim();
+  if (!secret || secret.length < 32) {
+    throw new AiServiceError('请先在服务器配置 AUTH_SESSION_SECRET，再保存 DeepSeek API Key。', 503, 'MODEL_ERROR');
+  }
+  return createHash('sha256').update('bigoldsaid:deepseek:v1:').update(secret).digest();
+}
+
+export async function getDeepSeekApiKey(): Promise<string | null> {
+  const stored = await getSystemSetting(SETTINGS_KEY);
+  if (!stored) return null;
+  try {
+    const [iv, tag, encrypted] = stored.split('.').map((part) => Buffer.from(part, 'base64url'));
+    const decipher = createDecipheriv(CIPHER, encryptionKey(), iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(encrypted), decipher.final()]).toString('utf8');
+  } catch {
+    throw new AiServiceError('无法读取 DeepSeek API Key，请在管理端重新保存。', 503, 'AUTH_ERROR');
+  }
+}
+
+export async function saveDeepSeekApiKey(apiKey: string | null): Promise<void> {
+  if (apiKey === null) {
+    await setSystemSetting(SETTINGS_KEY, null);
+    return;
+  }
+  const iv = randomBytes(12);
+  const cipher = createCipheriv(CIPHER, encryptionKey(), iv);
+  const encrypted = Buffer.concat([cipher.update(apiKey, 'utf8'), cipher.final()]);
+  const models = await requestDeepSeek<{ data?: { id?: string }[] }>('/models', apiKey, 12_000);
+  if (!models.data?.some((model) => model.id === MODEL)) {
+    throw new AiServiceError('此 DeepSeek API Key 无法访问所需模型。', 422, 'AUTH_ERROR');
+  }
+  await setSystemSetting(SETTINGS_KEY, [iv, cipher.getAuthTag(), encrypted].map((part) => part.toString('base64url')).join('.'));
+}
+
+async function requestDeepSeek<T>(
+  endpoint: '/models' | '/chat/completions',
+  apiKey: string,
+  timeoutMs: number,
+  body?: object,
+): Promise<T> {
+  const signal = AbortSignal.timeout(timeoutMs);
+  try {
+    const response = await fetch(API_URL + endpoint, {
+      method: body ? 'POST' : 'GET',
+      headers: { Authorization: `Bearer ${apiKey}`, ...(body && { 'Content-Type': 'application/json' }) },
+      body: body && JSON.stringify(body),
+      signal,
+      redirect: 'error',
+    });
+    if ([401, 403].includes(response.status)) {
+      throw new AiServiceError('DeepSeek API Key 无效或无权访问，请在管理端检查。', 422, 'AUTH_ERROR');
+    }
+    if (response.status === 402) {
+      throw new AiServiceError('DeepSeek 账户余额不足。', 503, 'MODEL_ERROR');
+    }
+    if (response.status === 429) {
+      throw new AiServiceError('DeepSeek 调用过于频繁，请稍后再试。', 429, 'RATE_LIMIT');
+    }
+    if (!response.ok) {
+      throw new AiServiceError('DeepSeek 暂不可用，请稍后再试。', 502, 'MODEL_ERROR');
+    }
+    return await response.json() as T;
+  } catch (error) {
+    if (error instanceof AiServiceError) throw error;
+    if (signal.aborted) throw new AiServiceError('DeepSeek 响应超时，请稍后再试。', 504, 'TIMEOUT');
+    throw new AiServiceError('暂时无法连接 DeepSeek，请稍后再试。', 502, 'MODEL_ERROR');
+  }
+}
+
+type WebSource = { url: string; title?: string };
+
+type DeepSeekCompletion = {
+  error?: unknown;
+  choices?: Array<{
+    finish_reason?: string;
+    message?: {
+      content?: string | null;
+      annotations?: Array<{ url_citation?: WebSource }>;
+      server_tool_calls?: Array<{
+        calls?: Array<{ status?: string; type?: string; page?: WebSource; sources?: WebSource[] }>;
+      }>;
+    };
+  }>;
+};
+
+export async function generateDeepSeekContent(
+  apiKey: string, { contents, config }: TextGenerationRequest, timeoutMs: number,
+): Promise<TextGenerationResponse> {
+  const webSearch = config?.tools?.some((tool) => 'googleSearch' in tool);
+  const readUrl = config?.tools?.some((tool) => 'urlContext' in tool);
+  const tools = [
+    ...(webSearch ? [{ type: 'deepseek_web_search' }] : []),
+    ...(readUrl ? [{ type: 'deepseek_read_url' }] : []),
+  ];
+  const jsonOutput = config?.responseMimeType === 'application/json';
+  const instructions = typeof config?.systemInstruction === 'string' ? [config.systemInstruction] : [];
+  if (jsonOutput) {
+    const schema = JSON.stringify(config?.responseSchema, (key, value: unknown) =>
+      key === 'type' && typeof value === 'string' ? value.toLowerCase() : value);
+    instructions.push(`Return only a JSON object matching this schema: ${schema ?? '{}'}`);
+  }
+  const messages = typeof contents === 'string' ? [{ role: 'user', content: contents }]
+    : contents.map(({ role, parts }) => ({
+      role: role === 'model' ? 'assistant' : 'user',
+      content: parts?.map((part) => part.text ?? '').join('\n') ?? '',
+    }));
+  if (instructions.length > 0) messages.unshift({ role: 'system', content: instructions.join('\n\n') });
+
+  const payload = await requestDeepSeek<DeepSeekCompletion>('/chat/completions', apiKey, timeoutMs, {
+    model: MODEL,
+    messages,
+    thinking: { type: 'disabled' },
+    max_tokens: config?.maxOutputTokens ?? 8192,
+    ...(jsonOutput && tools.length === 0 && { response_format: { type: 'json_object' } }),
+    ...(tools.length > 0 && { tools }),
+  });
+  const choice = payload.choices?.[0];
+  if (payload.error || !choice || choice.finish_reason === 'length') {
+    throw new AiServiceError('DeepSeek 未能返回完整结果，请稍后再试。', 502, 'MODEL_ERROR');
+  }
+  const calls = choice.message?.server_tool_calls?.flatMap((step) => step.calls ?? [])
+    .filter((call) => call.status === 'completed') ?? [];
+  const sourcePages = calls.flatMap((call) => [...(call.sources ?? []), ...(call.page ? [call.page] : [])]);
+  const citations = choice.message?.annotations?.flatMap(({ url_citation }) => url_citation ? [url_citation] : []) ?? [];
+  const groundingChunks = Array.from(new Map(
+    [...sourcePages, ...citations]
+      .filter((source) => /^https?:\/\//i.test(source.url))
+      .map((source) => [source.url, { web: { uri: source.url, title: source.title } }]),
+  ).values());
+  const readVerifiedPage = calls.some((call) => call.type === 'deepseek_read_url' && call.page?.url);
+  return {
+    text: readUrl && !readVerifiedPage ? '' : choice.message?.content ?? '',
+    candidates: [{
+      finishReason: choice.finish_reason === 'content_filter' ? FinishReason.SAFETY : undefined,
+      groundingMetadata: { groundingChunks },
+    }],
+  };
+}

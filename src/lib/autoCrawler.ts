@@ -14,9 +14,10 @@ import { DOMAIN_TAGS, type PlatformType } from './constants.ts';
 import {
   discoverLeaderPublicVoicesWithSearch,
   generateEmbedding,
-  hasGeminiApiKey,
+  hasTextAi,
   type DiscoveredPublicVoice,
 } from './gemini.ts';
+import { AiServiceError } from './aiServiceError.ts';
 import { manualPublicSourceUrl, sourceKey } from './sourceEvidence.ts';
 import { readPublicSource } from './readPublicSource.ts';
 import {
@@ -526,8 +527,8 @@ export async function startAutoCrawlRun(options: StartAutoCrawlOptions): Promise
   mode: AutoCrawlPublishMode;
   targetLeaderCount: number;
 }> {
-  if (!hasGeminiApiKey()) {
-    throw new Error('未检测到 GEMINI_API_KEY，无法启动联网采集。请先在 Settings > Secrets 中配置。');
+  if (!(await hasTextAi())) {
+    throw new AiServiceError('AI 服务尚未配置。请在「AI 设置」中配置 DeepSeek API Key 后重试。', 503, 'NO_API_KEY');
   }
   if (activeRunId) {
     throw new Error('当前已有正在执行的采集任务，请等待本轮完成后再启动。');
@@ -863,9 +864,10 @@ async function executeAutoCrawlRun(params: {
     invalidatePublicReadCache();
 
     // Auto-precipitate today's AI morning briefing snapshot when new voices are published
-    if (itemsPublished > 0 && hasGeminiApiKey()) {
+    if (itemsPublished > 0) {
       void (async () => {
         try {
+          if (!(await hasTextAi())) return;
           const [{ buildDailyBriefing, saveDailyBriefingSnapshot }, { generateDailyBriefingSummary }] =
             await Promise.all([import('../db/repository.ts'), import('./gemini.ts')]);
           const briefing = await buildDailyBriefing({});
@@ -1070,7 +1072,7 @@ export async function getAutoCrawlDashboardState() {
     config,
     isRunning: isAutoCrawlRunning(),
     activeRunId,
-    hasApiKey: hasGeminiApiKey(),
+    hasApiKey: await hasTextAi(),
     nextScheduledRunLabel: computeNextScheduledRunLabel(config),
     runs,
     pendingCandidates: candidates,
@@ -1103,7 +1105,7 @@ export function startAutoCrawlScheduler(): void {
       const now = new Date();
       const decision = decideScheduledRun({
         enabled: config.enabled,
-        hasApiKey: hasGeminiApiKey(),
+        hasApiKey: await hasTextAi(),
         activeRunId,
         scheduleHourUtc8: config.scheduleHourUtc8,
         lastScheduledDate: config.lastScheduledDate,

@@ -304,7 +304,7 @@ export function AdminPortalShell({
         ) : (
           <AdminClipperView
             leaders={leaders}
-            initialTab={initialTabParam && ['autocrawl', 'skills', 'clipper', 'candidates', 'coverage', 'curate', 'sources'].includes(initialTabParam)
+            initialTab={initialTabParam && ['autocrawl', 'ai-settings', 'skills', 'clipper', 'candidates', 'coverage', 'curate', 'sources'].includes(initialTabParam)
               ? initialTabParam : 'autocrawl'}
             initialSkillLeaderId={initialLeaderParam}
             onDataChanged={() => {

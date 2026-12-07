@@ -263,7 +263,7 @@ export function createHarness(options: HarnessOptions = {}) {
     DOMAIN_TAGS: ['AI与世界模型'],
     ensureDatabaseSeeded: async () => {},
     invalidatePublicReadCache: () => {},
-    hasGeminiApiKey: () => options.hasApiKey ?? true,
+    hasTextAi: async () => options.hasApiKey ?? true,
     generateEmbedding: async () => null,
     discoverLeaderPublicVoicesWithSearch: async (params: any) => {
       state.searchCalls.push({ leaderName: params.leaderName, today: params.today, lookbackDays: params.lookbackDays });

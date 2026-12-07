@@ -50,8 +50,9 @@ import { CandidateReviewPanel } from './CandidateReviewPanel.tsx';
 import { LeaderAvatar } from './LeaderAvatar.tsx';
 import { SkillEditorPanel } from './SkillEditorPanel.tsx';
 import { AutoCrawlPanel } from './AutoCrawlPanel.tsx';
+import { AdminAiSettings } from './AdminAiSettings.tsx';
 
-export type AdminTab = 'autocrawl' | 'clipper' | 'skills' | 'curate' | 'sources' | 'candidates' | 'coverage';
+export type AdminTab = 'autocrawl' | 'clipper' | 'skills' | 'curate' | 'sources' | 'candidates' | 'coverage' | 'ai-settings';
 
 interface AdminClipperViewProps {
   leaders: LeaderRecord[];
@@ -404,7 +405,7 @@ export function AdminClipperView({
   return (
     <div className="space-y-6">
       {/* Header & Tabs */}
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-5 border-b border-slate-200 dark:border-slate-800">
+      <div className="flex flex-col xl:flex-row xl:items-end justify-between gap-4 pb-5 border-b border-slate-200 dark:border-slate-800">
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-slate-900 dark:text-slate-50">
             后台配置与投喂中心
@@ -417,6 +418,7 @@ export function AdminClipperView({
         <div className="inline-flex items-center p-1 rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 self-start sm:self-auto shrink-0 overflow-x-auto max-w-full">
           {[
             { id: 'autocrawl', label: '每日自动采集' },
+            { id: 'ai-settings', label: 'AI 设置' },
             { id: 'skills', label: '大佬 Skill 配置' },
             { id: 'clipper', label: '补充材料' },
             { id: 'candidates', label: '候选审核台' },
@@ -427,6 +429,7 @@ export function AdminClipperView({
             <button
               key={t.id}
               onClick={() => setActiveTab(t.id as AdminTab)}
+              aria-pressed={activeTab === t.id}
               className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
                 activeTab === t.id
                   ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-50 shadow-xs'
@@ -445,6 +448,8 @@ export function AdminClipperView({
       {activeTab === 'autocrawl' && (
         <AutoCrawlPanel leaders={leaders} onDataChanged={onDataChanged} />
       )}
+
+      {activeTab === 'ai-settings' && <AdminAiSettings />}
 
       {/* TAB 0: Leader Skill Configuration */}
       {activeTab === 'skills' && (
