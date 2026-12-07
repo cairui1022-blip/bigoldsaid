@@ -110,6 +110,7 @@ export const atomicViewpoints = pgTable('atomic_viewpoints', {
   }),
   summary: text('summary').notNull(),
   evidenceQuote: text('evidence_quote').notNull(),
+  originalQuoteFingerprint: text('original_quote_fingerprint'),
   evidenceTranslation: text('evidence_translation'),
   videoTimestampSec: integer('video_timestamp_sec'),
   screenshotUrl: text('screenshot_url'),
@@ -123,6 +124,8 @@ export const atomicViewpoints = pgTable('atomic_viewpoints', {
   verificationNote: text('verification_note'),
   verificationEvidenceUrl: text('verification_evidence_url'),
   verifiedAt: timestamp('verified_at', { withTimezone: true }),
+  reviewedByUid: text('reviewed_by_uid'),
+  archivedReviewSuppressed: boolean('archived_review_suppressed').default(false).notNull(),
   sourceDateVerified: boolean('source_date_verified').default(false).notNull(),
   dateDetails: jsonb('date_details').$type<DateDetails>(),
   embedding: jsonb('embedding').$type<number[]>(),
@@ -217,9 +220,11 @@ export const paperProductBridges = pgTable('paper_product_bridges', {
 export const autoCrawlRuns = pgTable('auto_crawl_runs', {
   id: uuid('id').defaultRandom().primaryKey(),
   trigger: text('trigger').default('manual').notNull(), // 'scheduled' | 'manual'
-  mode: text('mode').default('review_queue').notNull(), // 'auto_publish' | 'review_queue'
+  mode: text('mode').default('auto_publish').notNull(), // 'auto_publish' | 'review_queue'
   status: text('status').default('running').notNull(), // 'running' | 'completed' | 'failed'
   leadersScanned: integer('leaders_scanned').default(0).notNull(),
+  leadersFailed: integer('leaders_failed').default(0).notNull(),
+  lookbackDays: integer('lookback_days').default(1).notNull(),
   itemsDiscovered: integer('items_discovered').default(0).notNull(),
   itemsPublished: integer('items_published').default(0).notNull(),
   itemsQueued: integer('items_queued').default(0).notNull(),
@@ -242,6 +247,8 @@ export const autoCrawlCandidates = pgTable('auto_crawl_candidates', {
   sourceTitle: text('source_title').notNull(),
   sourceUrl: text('source_url').notNull(),
   urlVerified: boolean('url_verified').default(false).notNull(),
+  contentVerified: boolean('content_verified').default(false).notNull(),
+  holdReason: text('hold_reason'), // 'source_unreadable' | 'quote_not_found' | 'date_mismatch'
   publishedAt: text('published_at').notNull(), // YYYY-MM-DD
   summary: text('summary').notNull(),
   evidenceQuote: text('evidence_quote').notNull(),

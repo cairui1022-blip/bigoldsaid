@@ -1,4 +1,5 @@
 import type { DateDetails } from '../lib/viewpointDates.ts';
+import { existingSeedQuoteKeys, seedQuoteKey } from '../lib/viewpointSeedIdentity.ts';
 import { and, eq, isNull } from 'drizzle-orm';
 import { COVERAGE_LEADERS, COVERAGE_SOURCES, type CoverageSource } from './seedIndustryCoverage.ts';
 import { NEXT_COVERAGE_LEADERS, NEXT_COVERAGE_SOURCES } from './seedNextCoverage.ts';
@@ -1422,19 +1423,23 @@ export async function syncGlobalLeaders(): Promise<void> {
       leaderId: atomicViewpoints.leaderId,
       rawContentId: atomicViewpoints.rawContentId,
       evidenceQuote: atomicViewpoints.evidenceQuote,
+      originalQuoteFingerprint: atomicViewpoints.originalQuoteFingerprint,
+      archivedReviewSuppressed: atomicViewpoints.archivedReviewSuppressed,
       sourceDateVerified: atomicViewpoints.sourceDateVerified,
       dateDetails: atomicViewpoints.dateDetails,
       screenshotUrl: atomicViewpoints.screenshotUrl,
       publishedAt: atomicViewpoints.publishedAt,
     })
     .from(atomicViewpoints);
-  const existingVpByKey = new Map(existingVps.map((v) => [`${v.leaderId}::${v.evidenceQuote}`, v]));
+  const existingVpByKey = new Map(existingVps.map((v) => [seedQuoteKey(v.leaderId, v.evidenceQuote), v]));
+  const existingVpKeys = existingSeedQuoteKeys(existingVps);
 
   const newVps = [...GLOBAL_VIEWPOINTS_SEED, ...coverageViewpoints].map((v) => {
     const l = leaderByName.get(v.leaderName);
     if (!l) return null;
-    const dedup = `${l.id}::${v.evidenceQuote}`;
-    if (existingVpByKey.has(dedup)) return null;
+    const dedup = seedQuoteKey(l.id, v.evidenceQuote);
+    if (existingVpKeys.has(dedup)) return null;
+    existingVpKeys.add(dedup);
     return {
       leaderId: l.id,
       rawContentId: rawIdByKey.get(v.rawKey) ?? null,
@@ -1464,8 +1469,8 @@ export async function syncGlobalLeaders(): Promise<void> {
     const leaderId = leaderByName.get(clip.leaderName)?.id;
     const rawContentId = rawIdByKey.get(clip.rawKey);
     if (!leaderId || !rawContentId) continue;
-    const existing = existingVpByKey.get(`${leaderId}::${clip.evidenceQuote}`);
-    if (!existing) continue;
+    const existing = existingVpByKey.get(seedQuoteKey(leaderId, clip.evidenceQuote));
+    if (!existing || existing.archivedReviewSuppressed) continue;
 
     const patch: Partial<typeof atomicViewpoints.$inferInsert> = {};
     if (!existing.sourceDateVerified && existing.rawContentId === rawContentId) {
@@ -1480,6 +1485,10 @@ export async function syncGlobalLeaders(): Promise<void> {
     }
     if (clip.screenshotUrl && !existing.screenshotUrl && existing.rawContentId === rawContentId) {
       patch.screenshotUrl = clip.screenshotUrl;
+    }
+    if (patch.sourceDateVerified !== undefined || patch.dateDetails !== undefined || patch.publishedAt !== undefined) {
+      patch.reviewedByUid = null;
+      patch.verifiedAt = null;
     }
     if (Object.keys(patch).length > 0) {
       await db.update(atomicViewpoints).set(patch).where(eq(atomicViewpoints.id, existing.id));

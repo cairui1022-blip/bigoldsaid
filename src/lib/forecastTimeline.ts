@@ -1,9 +1,27 @@
-import type { MatrixHorizon } from './constants.ts';
+import type { MatrixHorizon, VerificationStatus } from './constants.ts';
 import { DATE_KIND_LABELS } from './viewpointDates.ts';
 import { publicationDate } from './publicationWindow.ts';
 import { manualPublicSourceUrl } from './sourceEvidence.ts';
 import { reviewedForecasts } from './reviewedForecasts.ts';
+import { matchesLeaderQuery } from './leaderSearch.ts';
 import type { ViewpointRecord } from '../types/research.ts';
+
+export const MAX_FORECAST_QUERY_LENGTH = 200;
+
+export function matchesForecastQuery(viewpoint: ViewpointRecord, query: string): boolean {
+  const q = query.trim().toLowerCase();
+  const { summary, evidenceQuote, domainTag, leader } = viewpoint;
+  return !q ||
+    [summary, evidenceQuote, domainTag, leader.name, leader.nameCn, leader.company].join(' ').toLowerCase().includes(q) ||
+    matchesLeaderQuery(leader, q);
+}
+
+export function forecastSynthesisEntries<T extends { viewpoint: ViewpointRecord }>(
+  windowEntries: readonly T[], query: string, visibleIds?: readonly string[]
+): T[] {
+  const ids = visibleIds && new Set(visibleIds);
+  return windowEntries.filter(({ viewpoint }) => (!ids || ids.has(viewpoint.id)) && matchesForecastQuery(viewpoint, query));
+}
 
 export function currentForecastAsOf(now = new Date()): string {
   return publicationDate(now);
@@ -213,7 +231,7 @@ export function buildForecastTimeline(viewpoints: ViewpointRecord[], asOf = curr
     const review = audited(viewpoint);
     if (viewpoint.viewpointType !== 'prediction' && !review) continue;
     const target = forecastTarget(viewpoint);
-    const progress = target ? forecastProgress(viewpoint, asOf) : undefined;
+    const progress = forecastProgress(viewpoint, asOf);
     const entry = { viewpoint, target, claimType: review?.claimType ?? 'prediction', scope: review?.scope, progress } satisfies ForecastEntry;
     if (!origin || !isPublic) result.unverified.push(entry);
     else if (!target) result.undated.push(entry);
@@ -228,12 +246,55 @@ export function buildForecastTimeline(viewpoints: ViewpointRecord[], asOf = curr
 }
 
 export function forecastProgress(v: ViewpointRecord, asOf: string) {
+  if (!forecastOrigin(v) || !manualPublicSourceUrl(v.source?.sourceUrl)) return;
   const recorded = verifiedForecastProgress(v, asOf);
+  if (recorded || v.archivedReviewSuppressed) return recorded;
   const sourced = audited(v)?.progress;
-  return recorded ?? (sourced && (sourced.publishedOn ?? sourced.date) <= asOf ? sourced : undefined);
+  return sourced && (sourced.publishedOn ?? sourced.date) <= asOf ? sourced : undefined;
+}
+
+type ForecastReviewWrite = { reviewedByUid?: string | null; verifiedAt?: Date | null; archivedReviewSuppressed?: true };
+
+export function forecastReviewWrite(
+  { reviewerUid, requestedStatus, invalidated }: { reviewerUid?: string; requestedStatus?: VerificationStatus; invalidated: boolean },
+  now = new Date(),
+): ForecastReviewWrite {
+  // Once an editor acts on a review, an archived conclusion must not reappear on fallback.
+  if (reviewerUid) return { reviewedByUid: reviewerUid, verifiedAt: now, archivedReviewSuppressed: true };
+  if (invalidated || requestedStatus === 'pending') return { reviewedByUid: null, verifiedAt: null, archivedReviewSuppressed: true };
+  return {};
+}
+
+export function publicForecastReview(v: ViewpointRecord, asOf = currentForecastAsOf()): ViewpointRecord {
+  if (v.humanReviewed && verifiedForecastProgress(v, asOf)) return v;
+  return { ...v, verificationStatus: 'pending', verificationNote: null, verificationEvidenceUrl: null, verifiedAt: null, humanReviewed: false };
+}
+
+export function forecastResearchInput(v: ViewpointRecord, asOf: string) {
+  if (v.viewpointType !== 'prediction' || !manualPublicSourceUrl(v.source?.sourceUrl)) return null;
+  const target = forecastTarget(v);
+  if (!target || target.startsOn > asOf) return null;
+  return { originDate: target.anchor, targetLabel: target.label };
+}
+
+export function settledForecastOutcome(label?: string) {
+  switch (label) {
+    case '已兑现': return 'fulfilled';
+    case '部分兑现': return 'partially_met';
+    case '已延期': return 'delayed';
+    case '已证伪': return 'falsified';
+    default: return null;
+  }
+}
+
+export function matchesForecastReviewFilter(v: ViewpointRecord, filter: 'reviewed' | 'pending', asOf: string) {
+  if (v.viewpointType !== 'prediction') return false;
+  const settled = Boolean(settledForecastOutcome(forecastProgress(v, asOf)?.label));
+  return filter === 'reviewed' ? settled : !settled;
 }
 
 export function verifiedForecastProgress(v: ViewpointRecord, asOf: string): ForecastProgress | undefined {
+  if (v.viewpointType !== 'prediction' || !v.humanReviewed || !manualPublicSourceUrl(v.source?.sourceUrl) || !forecastOrigin(v)) return;
   const url = manualPublicSourceUrl(v.verificationEvidenceUrl);
   const date = v.verifiedAt && publicationDate(new Date(v.verifiedAt));
   if (!url || !date || date > asOf || date < (forecastOrigin(v)?.date ?? asOf) || !v.verificationNote?.trim() || v.verificationStatus === 'pending') return;

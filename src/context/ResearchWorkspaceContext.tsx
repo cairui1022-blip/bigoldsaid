@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { apiDelete, apiGet, apiPatch, apiPost, apiPut } from '../lib/api.ts';
 import { useAuth } from './AuthContext.tsx';
 import type {
@@ -23,6 +23,9 @@ interface ResearchWorkspaceContextValue {
   followedLeaderIds: string[];
   followedDomains: DomainTag[];
   watchlistLoaded: boolean;
+  watchlistError: string | null;
+  dismissWatchlistError: () => void;
+  refreshWorkspace: (beforeRefresh?: () => Promise<void>) => Promise<void>;
   isLeaderFollowed: (leaderId: string) => boolean;
   isDomainFollowed: (domain: DomainTag) => boolean;
   toggleLeaderFollow: (leaderId: string) => Promise<void>;
@@ -59,7 +62,21 @@ const GUEST_NOTEBOOKS_KEY = 'listen_leaders_guest_notebooks_v1';
 
 const ResearchWorkspaceContext = createContext<ResearchWorkspaceContextValue | null>(null);
 
-function loadGuestWatchlist(): { leaderIds: string[]; domains: DomainTag[] } {
+type Watchlist = { leaderIds: string[]; domains: DomainTag[] };
+
+function createWorkspaceSession(signedIn: boolean) {
+  const empty: Watchlist = { leaderIds: [], domains: [] };
+  return {
+    signedIn,
+    desired: empty,
+    confirmed: empty,
+    revision: 0,
+    ready: false,
+    refreshes: 0,
+  };
+}
+
+function loadGuestWatchlist(): Watchlist {
   try {
     const raw = localStorage.getItem(GUEST_WATCHLIST_KEY);
     if (!raw) return { leaderIds: [], domains: [] };
@@ -100,118 +117,155 @@ function loadGuestNotebooks(): ResearchNotebookRecord[] {
 
 export function ResearchWorkspaceProvider({ children }: { children: React.ReactNode }) {
   const { user } = useAuth();
-  const [followedLeaderIds, setFollowedLeaderIds] = useState<string[]>([]);
-  const [followedDomains, setFollowedDomains] = useState<DomainTag[]>([]);
+  const uid = user?.uid;
+  const provider = user?.authProvider;
+  const session = useMemo(() => createWorkspaceSession(Boolean(uid)), [uid, provider]);
+  const activeSession = useRef<typeof session | null>(null);
+  const pendingByAccount = useRef(new Map<string, Promise<void>>());
+  const [watchlist, setWatchlist] = useState(session.desired);
+  const { leaderIds: followedLeaderIds, domains: followedDomains } = watchlist;
   const [watchlistLoaded, setWatchlistLoaded] = useState(false);
-
+  const [watchlistError, setWatchlistError] = useState<string | null>(null);
   const [notebooks, setNotebooks] = useState<ResearchNotebookRecord[]>([]);
   const [notebooksLoading, setNotebooksLoading] = useState(false);
   const [saveDraft, setSaveDraft] = useState<SaveToNotebookDraft | null>(null);
 
-  // Sync Watchlist & Notebooks from Cloud SQL (when signed in) or localStorage (guest)
-  useEffect(() => {
-    let cancelled = false;
+  useLayoutEffect(() => {
+    activeSession.current = session;
+    setWatchlist(session.desired);
+    setWatchlistLoaded(false);
+    setWatchlistError(null);
+    setNotebooks([]);
+    setNotebooksLoading(session.signedIn);
+    setSaveDraft(null);
+    return () => { activeSession.current = null; };
+  }, [session]);
 
-    const bootstrap = async () => {
-      if (!user) {
-        const guestWl = loadGuestWatchlist();
-        const guestNbs = loadGuestNotebooks();
-        if (!cancelled) {
-          setFollowedLeaderIds(guestWl.leaderIds);
-          setFollowedDomains(guestWl.domains);
-          setWatchlistLoaded(true);
-          setNotebooks(guestNbs);
-          setNotebooksLoading(false);
-        }
-        return;
+  const enqueueCloudTask = useCallback(<T,>(execute: (isCurrent: () => boolean) => Promise<T>) => {
+    const isCurrent = () => activeSession.current === session;
+    if (!uid || !isCurrent()) return Promise.reject(new Error('登录状态已变更。'));
+    const tasks = pendingByAccount.current;
+    // A new login to the same account must wait for requests already sent by the old session.
+    const task = (tasks.get(uid) ?? Promise.resolve()).then(() => {
+      if (!isCurrent()) throw new Error('登录状态已变更。');
+      return execute(isCurrent);
+    });
+    const settled = task.then(() => {}, () => {}).finally(() => {
+      if (tasks.get(uid) === settled) tasks.delete(uid);
+    });
+    tasks.set(uid, settled);
+    return task;
+  }, [session, uid]);
+
+  const syncWorkspace = useCallback((createStarter: boolean, beforeRefresh?: () => Promise<void>) => {
+    const isCurrent = () => activeSession.current === session;
+    if (!isCurrent() || !session.signedIn) return Promise.reject(new Error('登录状态已变更。'));
+    session.refreshes += 1;
+    setWatchlistLoaded(false);
+    setNotebooksLoading(true);
+
+    // Import/refresh, full watchlist writes and notebook mutations share the account queue.
+    return enqueueCloudTask(async () => {
+      await beforeRefresh?.();
+      if (!isCurrent()) throw new Error('登录状态已变更。');
+      const [wl, nb] = await Promise.allSettled([
+        apiGet<Watchlist>('/api/watchlist', { fresh: true }),
+        apiGet<{ notebooks: ResearchNotebookRecord[] }>('/api/notebooks', { fresh: true }),
+      ]);
+      if (!isCurrent()) return;
+      session.ready = wl.status === 'fulfilled';
+      if (wl.status === 'fulfilled') {
+        session.desired = session.confirmed = { leaderIds: wl.value.leaderIds ?? [], domains: wl.value.domains ?? [] };
+        setWatchlist(session.desired);
+        setWatchlistError(null);
+      } else {
+        setWatchlistError('关注列表未能加载。');
       }
-
-      setNotebooksLoading(true);
-      try {
-        const [wlRes, nbRes] = await Promise.all([
-          apiGet<{ leaderIds: string[]; domains: DomainTag[] }>('/api/watchlist'),
-          apiGet<{ notebooks: ResearchNotebookRecord[] }>('/api/notebooks'),
-        ]);
-        if (cancelled) return;
-        setFollowedLeaderIds(wlRes.leaderIds ?? []);
-        setFollowedDomains(wlRes.domains ?? []);
-        setWatchlistLoaded(true);
-
-        if (nbRes.notebooks.length === 0) {
-          // Ensure signed-in user starts with 1 clean starter notebook
-          const created = await apiPost<{ notebook: ResearchNotebookRecord }>('/api/notebooks', {
+      if (nb.status === 'fulfilled') {
+        if (createStarter && nb.value.notebooks.length === 0) {
+          const { notebook } = await apiPost<{ notebook: ResearchNotebookRecord }>('/api/notebooks', {
             title: '2027 AI 算力、电力与具身智能投资备忘录',
-            thesisSummary:
-              '核心跟踪未来 12-36 个月内推理成本曲线、北美电网基荷瓶颈与世界模型在工厂场景的真实转化节奏。',
+            thesisSummary: '核心跟踪未来 12-36 个月内推理成本曲线、北美电网基荷瓶颈与世界模型在工厂场景的真实转化节奏。',
             domainTag: 'AI与世界模型',
           });
-          if (!cancelled) {
-            setNotebooks([created.notebook]);
-          }
+          if (isCurrent()) setNotebooks([notebook]);
         } else {
-          setNotebooks(nbRes.notebooks);
-        }
-      } catch (err) {
-        console.error('Failed to load workspace state:', err);
-        if (!cancelled) setWatchlistLoaded(true);
-      } finally {
-        if (!cancelled) setNotebooksLoading(false);
-      }
-    };
-
-    void bootstrap();
-    return () => {
-      cancelled = true;
-    };
-  }, [user]);
-
-  const persistWatchlist = useCallback(
-    async (nextLeaders: string[], nextDomains: DomainTag[]) => {
-      const prevLeaders = followedLeaderIds;
-      const prevDomains = followedDomains;
-      setFollowedLeaderIds(nextLeaders);
-      setFollowedDomains(nextDomains);
-      if (user) {
-        try {
-          await apiPut('/api/watchlist', { leaderIds: nextLeaders, domains: nextDomains });
-        } catch (err) {
-          console.error('Failed to save watchlist:', err);
-          setFollowedLeaderIds(prevLeaders);
-          setFollowedDomains(prevDomains);
+          setNotebooks(nb.value.notebooks);
         }
       } else {
-        try {
-          localStorage.setItem(
-            GUEST_WATCHLIST_KEY,
-            JSON.stringify({ leaderIds: nextLeaders, domains: nextDomains })
-          );
-        } catch {
-          // ignore storage quota
+        throw nb.reason;
+      }
+      if (wl.status === 'rejected') throw wl.reason;
+    }).finally(() => {
+      session.refreshes -= 1;
+      if (isCurrent() && session.refreshes === 0) {
+        setWatchlistLoaded(session.ready);
+        setNotebooksLoading(false);
+      }
+    });
+  }, [enqueueCloudTask, session]);
+
+  const refreshWorkspace = useCallback((beforeRefresh?: () => Promise<void>) =>
+    syncWorkspace(false, beforeRefresh), [syncWorkspace]);
+
+  useEffect(() => {
+    if (!session.signedIn) {
+      session.desired = session.confirmed = loadGuestWatchlist();
+      session.ready = true;
+      setWatchlist(session.desired);
+      setWatchlistLoaded(true);
+      setNotebooks(loadGuestNotebooks());
+      return;
+    }
+    void syncWorkspace(true).catch(err => console.error('Failed to load workspace state:', err));
+  }, [session, syncWorkspace]);
+
+  const changeWatchlist = useCallback((change: (current: Watchlist) => Watchlist) => {
+    const isCurrent = () => activeSession.current === session;
+    if (!isCurrent() || !session.ready || session.refreshes > 0) return Promise.resolve();
+    const next = change(session.desired);
+    const revision = ++session.revision;
+    session.desired = next;
+    setWatchlist(next);
+    setWatchlistError(null);
+
+    if (!session.signedIn) {
+      try {
+        localStorage.setItem(GUEST_WATCHLIST_KEY, JSON.stringify(next));
+        session.confirmed = next;
+      } catch {
+        session.desired = session.confirmed;
+        setWatchlist(session.confirmed);
+        setWatchlistError('关注保存失败：本机存储不可用。');
+      }
+      return Promise.resolve();
+    }
+
+    // Each PUT replaces the entire list. Send snapshots in order and only roll back the final failed intent.
+    return enqueueCloudTask(async () => {
+      try {
+        session.confirmed = await apiPut<Watchlist>('/api/watchlist', next);
+      } catch {
+        if (isCurrent() && revision === session.revision) {
+          session.desired = session.confirmed;
+          setWatchlist(session.confirmed);
+          setWatchlistError('关注保存失败，已恢复为上次保存的关注列表。请重新操作。');
         }
       }
-    },
-    [followedLeaderIds, followedDomains, user]
-  );
+    }).catch(() => { /* Queued action discarded after a session change. */ });
+  }, [enqueueCloudTask, session]);
 
-  const toggleLeaderFollow = useCallback(
-    async (leaderId: string) => {
-      const nextLeaders = followedLeaderIds.includes(leaderId)
-        ? followedLeaderIds.filter((id) => id !== leaderId)
-        : [...followedLeaderIds, leaderId];
-      await persistWatchlist(nextLeaders, followedDomains);
-    },
-    [followedLeaderIds, followedDomains, persistWatchlist]
-  );
+  const toggleLeaderFollow = useCallback((leaderId: string) => changeWatchlist(current => ({
+    ...current,
+    leaderIds: current.leaderIds.includes(leaderId)
+      ? current.leaderIds.filter(id => id !== leaderId) : [...current.leaderIds, leaderId],
+  })), [changeWatchlist]);
 
-  const toggleDomainFollow = useCallback(
-    async (domain: DomainTag) => {
-      const nextDomains = followedDomains.includes(domain)
-        ? followedDomains.filter((d) => d !== domain)
-        : [...followedDomains, domain];
-      await persistWatchlist(followedLeaderIds, nextDomains);
-    },
-    [followedLeaderIds, followedDomains, persistWatchlist]
-  );
+  const toggleDomainFollow = useCallback((domain: DomainTag) => changeWatchlist(current => ({
+    ...current,
+    domains: current.domains.includes(domain)
+      ? current.domains.filter(value => value !== domain) : [...current.domains, domain],
+  })), [changeWatchlist]);
 
   const saveGuestNotebooks = (next: ResearchNotebookRecord[]) => {
     try {
@@ -221,16 +275,31 @@ export function ResearchWorkspaceProvider({ children }: { children: React.ReactN
     }
   };
 
+  const mutateNotebooks = useCallback((persist: (() => Promise<unknown>) | null, apply: () => void) => {
+    if (!persist) {
+      apply();
+      return Promise.resolve();
+    }
+    return enqueueCloudTask(async (isCurrent) => {
+      await persist();
+      if (!isCurrent()) throw new Error('登录状态已变更。');
+      apply();
+    });
+  }, [enqueueCloudTask]);
+
   const createNotebook = useCallback(
     async (input: { title: string; thesisSummary?: string; domainTag?: DomainTag }) => {
       if (user) {
-        const res = await apiPost<{ notebook: ResearchNotebookRecord }>('/api/notebooks', {
-          title: input.title,
-          thesisSummary: input.thesisSummary ?? null,
-          domainTag: input.domainTag ?? 'AI与世界模型',
+        return enqueueCloudTask(async (isCurrent) => {
+          const { notebook } = await apiPost<{ notebook: ResearchNotebookRecord }>('/api/notebooks', {
+            title: input.title,
+            thesisSummary: input.thesisSummary ?? null,
+            domainTag: input.domainTag ?? 'AI与世界模型',
+          });
+          if (!isCurrent()) throw new Error('登录状态已变更。');
+          setNotebooks((prev) => [notebook, ...prev]);
+          return notebook;
         });
-        setNotebooks((prev) => [res.notebook, ...prev]);
-        return res.notebook;
       }
       const now = new Date().toISOString();
       const created: ResearchNotebookRecord = {
@@ -249,24 +318,21 @@ export function ResearchWorkspaceProvider({ children }: { children: React.ReactN
       });
       return created;
     },
-    [user]
+    [enqueueCloudTask, user]
   );
 
   const updateNotebook = useCallback(
     async (
       notebookId: string,
       patch: { title?: string; thesisSummary?: string | null; domainTag?: DomainTag; tracking?: ResearchNotebookRecord['tracking']; markReadId?: string }
-    ) => {
-      if (user) {
-        await apiPatch(`/api/notebooks/${encodeURIComponent(notebookId)}`, patch);
-      }
+    ) => mutateNotebooks(user ? () => apiPatch(`/api/notebooks/${encodeURIComponent(notebookId)}`, patch) : null, () => {
       setNotebooks((prev) => {
         const next = prev.map((nb) =>
           nb.id === notebookId
             ? {
                 ...nb,
-                  tracking: patch.tracking === undefined ? nb.tracking : patch.tracking,
-                  readIds: patch.markReadId ? Array.from(new Set([...(nb.readIds ?? []), patch.markReadId])) : nb.readIds,
+                tracking: patch.tracking === undefined ? nb.tracking : patch.tracking,
+                readIds: patch.markReadId ? Array.from(new Set([...(nb.readIds ?? []), patch.markReadId])) : nb.readIds,
                 title: patch.title !== undefined ? patch.title.trim() : nb.title,
                 thesisSummary:
                   patch.thesisSummary !== undefined ? patch.thesisSummary : nb.thesisSummary,
@@ -278,50 +344,41 @@ export function ResearchWorkspaceProvider({ children }: { children: React.ReactN
         if (!user) saveGuestNotebooks(next);
         return next;
       });
-    },
-    [user]
+    }),
+    [mutateNotebooks, user]
   );
 
   const deleteNotebook = useCallback(
-    async (notebookId: string) => {
-      if (user) {
-        await apiDelete(`/api/notebooks/${encodeURIComponent(notebookId)}`);
-      }
+    (notebookId: string) => mutateNotebooks(user ? () => apiDelete(`/api/notebooks/${encodeURIComponent(notebookId)}`) : null, () => {
       setNotebooks((prev) => {
         const next = prev.filter((nb) => nb.id !== notebookId);
         if (!user) saveGuestNotebooks(next);
         return next;
       });
-    },
-    [user]
+    }),
+    [mutateNotebooks, user]
   );
 
   const addItemToNotebook = useCallback(
     async (notebookId: string, input: SaveToNotebookDraft & { personalNote?: string }) => {
       if (user) {
-        const res = await apiPost<{ item: ResearchNotebookRecord['items'][number] }>(
-          `/api/notebooks/${encodeURIComponent(notebookId)}/items`,
-          {
-            itemType: input.itemType,
-            viewpointId: input.viewpointId ?? null,
-            title: input.title,
-            excerpt: input.excerpt,
-            personalNote: input.personalNote?.trim() || null,
-            metadata: input.metadata ?? {},
-          }
-        );
-        setNotebooks((prev) =>
-          prev.map((nb) =>
-            nb.id === notebookId
-              ? {
-                  ...nb,
-                  updatedAt: new Date().toISOString(),
-                  items: [res.item, ...nb.items],
-                }
-              : nb
-          )
-        );
-        return;
+        return enqueueCloudTask(async (isCurrent) => {
+          const { item } = await apiPost<{ item: ResearchNotebookRecord['items'][number] }>(
+            `/api/notebooks/${encodeURIComponent(notebookId)}/items`,
+            {
+              itemType: input.itemType,
+              viewpointId: input.viewpointId ?? null,
+              title: input.title,
+              excerpt: input.excerpt,
+              personalNote: input.personalNote?.trim() || null,
+              metadata: input.metadata ?? {},
+            }
+          );
+          if (!isCurrent()) throw new Error('登录状态已变更。');
+          setNotebooks((prev) => prev.map((nb) => nb.id === notebookId
+            ? { ...nb, updatedAt: new Date().toISOString(), items: [item, ...nb.items] }
+            : nb));
+        });
       }
 
       const createdItem: ResearchNotebookRecord['items'][number] = {
@@ -350,16 +407,13 @@ export function ResearchWorkspaceProvider({ children }: { children: React.ReactN
         return next;
       });
     },
-    [user]
+    [enqueueCloudTask, user]
   );
 
   const updateItemNote = useCallback(
-    async (notebookId: string, itemId: string, personalNote: string) => {
-      if (user) {
-        await apiPatch(`/api/notebooks/items/${encodeURIComponent(itemId)}`, {
-          personalNote: personalNote.trim() || null,
-        });
-      }
+    (notebookId: string, itemId: string, personalNote: string) => mutateNotebooks(user ? () => apiPatch(
+      `/api/notebooks/items/${encodeURIComponent(itemId)}`, { personalNote: personalNote.trim() || null }
+    ) : null, () => {
       setNotebooks((prev) => {
         const next = prev.map((nb) =>
           nb.id === notebookId
@@ -374,15 +428,12 @@ export function ResearchWorkspaceProvider({ children }: { children: React.ReactN
         if (!user) saveGuestNotebooks(next);
         return next;
       });
-    },
-    [user]
+    }),
+    [mutateNotebooks, user]
   );
 
   const deleteNotebookItem = useCallback(
-    async (notebookId: string, itemId: string) => {
-      if (user) {
-        await apiDelete(`/api/notebooks/items/${encodeURIComponent(itemId)}`);
-      }
+    (notebookId: string, itemId: string) => mutateNotebooks(user ? () => apiDelete(`/api/notebooks/items/${encodeURIComponent(itemId)}`) : null, () => {
       setNotebooks((prev) => {
         const next = prev.map((nb) =>
           nb.id === notebookId
@@ -395,8 +446,8 @@ export function ResearchWorkspaceProvider({ children }: { children: React.ReactN
         if (!user) saveGuestNotebooks(next);
         return next;
       });
-    },
-    [user]
+    }),
+    [mutateNotebooks, user]
   );
 
   return (
@@ -405,6 +456,9 @@ export function ResearchWorkspaceProvider({ children }: { children: React.ReactN
         followedLeaderIds,
         followedDomains,
         watchlistLoaded,
+        watchlistError,
+        dismissWatchlistError: () => setWatchlistError(null),
+        refreshWorkspace,
         isLeaderFollowed: (id) => followedLeaderIds.includes(id),
         isDomainFollowed: (d) => followedDomains.includes(d),
         toggleLeaderFollow,

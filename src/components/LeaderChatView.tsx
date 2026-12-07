@@ -90,6 +90,8 @@ export function LeaderChatView({
 }: LeaderChatViewProps) {
   const { user, openAuthModal } = useAuth();
   const { lang, t } = useLanguage();
+  const aiAttribution = t('AI 推演 · 非本人言论', 'AI analysis · Not a statement by the person');
+  const aiLabelClass = 'text-xs font-semibold text-blue-700 dark:text-blue-300';
   const { openSaveToNotebook } = useResearchWorkspace();
   const [mode, setMode] = useState<'single' | 'roundtable'>('single');
 
@@ -403,7 +405,7 @@ export function LeaderChatView({
 
   const handleCopyReply = async (msg: LeaderChatMessageRecord) => {
     try {
-      await navigator.clipboard.writeText(msg.content);
+      await navigator.clipboard.writeText(`${aiAttribution}\n\n${msg.content}`);
       setCopiedMsgId(msg.id);
       setTimeout(() => setCopiedMsgId((cur) => (cur === msg.id ? null : cur)), 1600);
     } catch {
@@ -522,10 +524,10 @@ export function LeaderChatView({
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 pb-4 border-b border-slate-200 dark:border-slate-800">
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-slate-900 dark:text-slate-50">
-            与大佬对话 & 多大佬圆桌会诊
+            {t('AI 推演与模拟圆桌', 'AI Analysis & Simulated Roundtable')}
           </h1>
           <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-            每位大佬的价值观、能力圈与思考框架均封装为独立 Skill；支持单人深度审视，或同时召唤 2–3 位立场不同的大佬圆桌交锋。
+            {t('参考公开资料整理的人物分析框架，拆解一个问题，或对比 2–3 种视角。回复由 AI 生成，不代表本人立场。', 'Analyze a question or compare 2–3 perspectives using frameworks drawn from public sources. AI replies do not represent the people themselves.')}
           </p>
         </div>
 
@@ -823,6 +825,7 @@ export function LeaderChatView({
                     </div>
                   ) : (
                     <div className="p-5 border-b border-slate-200 dark:border-slate-800 bg-blue-50/30 dark:bg-blue-950/15 space-y-4">
+                      <p className={aiLabelClass}>{t('AI 主持摘要 · 来自模拟圆桌', 'AI moderator summary · Simulated discussion')}</p>
                       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                         <div className="space-y-1.5">
                           <h3 className="text-xs font-semibold text-amber-800 dark:text-amber-400">
@@ -935,12 +938,15 @@ export function LeaderChatView({
                               </button>
                             </div>
                           ) : (
-                            <SafeMarkdown
-                              content={rep.reply}
-                              citations={rep.citations}
-                              onSelectEvidence={onSelectEvidence}
-                              className="text-xs leading-6 text-slate-800 dark:text-slate-200"
-                            />
+                            <>
+                              <p className={aiLabelClass}>{aiAttribution}</p>
+                              <SafeMarkdown
+                                content={rep.reply}
+                                citations={rep.citations}
+                                onSelectEvidence={onSelectEvidence}
+                                className="text-xs leading-6 text-slate-800 dark:text-slate-200"
+                              />
+                            </>
                           )}
                         </div>
 
@@ -1308,6 +1314,7 @@ export function LeaderChatView({
                             </div>
                           </div>
 
+                          <p className={aiLabelClass}>{aiAttribution}</p>
                           <SafeMarkdown
                             content={msg.content}
                             citations={msg.citations}
@@ -1317,8 +1324,8 @@ export function LeaderChatView({
 
                           <p className="text-[11px] text-slate-400 dark:text-slate-500">
                             {t(
-                              '注：带 [编号] 角标内容来自库内已核验真实原声，其余为基于该人物 Skill 框架的 AI 推演分析。',
-                              'Note: [N] citations link to verified public statements; remaining analysis is AI reasoning via this leader Skill.'
+                              '角标可打开存档出处；正文是 AI 推演，不是本人发言。',
+                              'Citation markers open archived sources. The reply is AI analysis, not a statement by the person.'
                             )}
                           </p>
 

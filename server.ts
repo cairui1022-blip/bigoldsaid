@@ -1,4 +1,4 @@
-import { currentForecastAsOf, forecastOrigin, forecastTarget, forecastWindowKey } from './src/lib/forecastTimeline.ts';
+import { currentForecastAsOf, forecastResearchInput, forecastSynthesisEntries, forecastWindowKey, MAX_FORECAST_QUERY_LENGTH } from './src/lib/forecastTimeline.ts';
 import { DateDetailsSchema } from './src/lib/viewpointDateSchema.ts';
 import 'dotenv/config';
 import express from 'express';
@@ -6,7 +6,9 @@ import { analyzeManualSource, transcribeLocalVideo, transcribeSourceVideo } from
 import { MAX_SOURCE_TEXT, MAX_SOURCE_VIDEO, SOURCE_VIDEO_TYPES } from './src/lib/manualSourceTypes.ts';
 import { manualPublicSourceUrl, publicEvidenceUrl } from './src/lib/sourceEvidence.ts';
 import { CandidateBatchSchema, reviewCandidates } from './src/db/candidateReview.ts';
-import { extractMentionedLeaderNames } from './src/lib/leaderSearch.ts';
+import { rankRagViewpoints } from './src/lib/ragRanking.ts';
+import { assertDeploymentConfig, allowAdminBootstrap } from './src/lib/deploymentPolicy.ts';
+import { createAiBudget, readAiBudgetConfig } from './src/lib/aiBudget.ts';
 import { publicationWindow } from './src/lib/publicationWindow.ts';
 import { createHash } from 'node:crypto';
 import { gzip } from 'node:zlib';
@@ -73,6 +75,7 @@ import {
   listUserNotebooks,
   getViewpoint,
   listViewpointPage,
+  listViewpointReviewDrafts,
   listViewpoints,
   listViewpointsWithEmbeddings,
   PredictionReviewValidationError,
@@ -93,7 +96,6 @@ import {
   AiServiceError,
   chatWithLeaderSkill,
   compileLeaderSkillSystemPrompt,
-  cosineSimilarity,
   distillLeaderSkillFromViewpoints,
   extractViewpointsFromRawText,
   fetchContentFromUrlWithGemini,
@@ -171,6 +173,7 @@ const PatchViewpointBodySchema = z.object({
   verificationStatus: z.enum(VERIFICATION_STATUSES).optional(),
   verificationNote: z.string().max(600).nullable().optional(),
   verificationEvidenceUrl: z.string().max(800).nullable().optional(),
+  confirmReview: z.boolean().optional(),
 });
 
 const ClipperIngestBodySchema = z.object({
@@ -198,6 +201,8 @@ const HorizonSynthesisBodySchema = z.object({
   timeHorizon: z.enum(MATRIX_HORIZONS),
   domainTag: z.string().default('all'),
   leaderIds: z.array(z.string().uuid()).max(200).optional(),
+  query: z.string().trim().max(MAX_FORECAST_QUERY_LENGTH).default(''),
+  viewpointIds: z.array(z.string().uuid()).max(10_000).optional(),
 });
 
 const PatchLeaderAvatarSchema = z.object({
@@ -296,6 +301,19 @@ const AutoCrawlBatchApproveSchema = z.object({
 });
 
 async function startServer() {
+  assertDeploymentConfig(process.env);
+  const allowBootstrap = allowAdminBootstrap(process.env);
+  const aiBudget = createAiBudget(readAiBudgetConfig(process.env));
+  const reserveAi = (req: AuthRequest, res: express.Response, units = 1): boolean => {
+    const decision = aiBudget.reserve(req.user ? 'member' : 'guest', req.user?.uid ?? req.ip ?? 'anon', units);
+    if (decision === 'ok') return true;
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(429).json({ error: decision === 'instance'
+      ? '今日 AI 服务额度已用完，原声与档案仍可浏览。额度在北京时间零点刷新。'
+      : req.user ? '账号今日 AI 额度已用完，请于北京时间零点后重试。'
+        : '今日游客 AI 额度已用完。登录可使用账号额度，原声与档案仍可浏览。' });
+    return false;
+  };
   const app = express();
   app.use(express.json({ limit: '6mb' }));
 
@@ -476,12 +494,12 @@ async function startServer() {
   app.get('/api/admin/auth/status', optionalAuth, async (req: AuthRequest, res) => {
     try {
       const envPasscode = (process.env.ADMIN_PASSCODE ?? '').trim();
-      let mode: 'env' | 'claimed' | 'unclaimed' = 'unclaimed';
+      let mode: 'env' | 'claimed' | 'unclaimed' | 'disabled' = 'disabled';
       if (envPasscode.length > 0) {
         mode = 'env';
       } else {
         const storedHash = await getSystemSetting(ADMIN_PASSCODE_SETTING_KEY);
-        mode = storedHash ? 'claimed' : 'unclaimed';
+        mode = storedHash ? 'claimed' : allowBootstrap ? 'unclaimed' : 'disabled';
       }
       return res.json({
         mode,
@@ -495,6 +513,9 @@ async function startServer() {
   });
 
   app.post('/api/admin/auth/setup', async (req, res) => {
+    if (!allowBootstrap) {
+      return res.status(403).json({ error: '管理员初始化未开放，请由部署者配置 ADMIN_PASSCODE。' });
+    }
     try {
       const clientKey = `admin-setup:${req.ip || 'unknown'}`;
       if (!checkRateLimit(clientKey, 10, 15 * 60 * 1000)) {
@@ -836,6 +857,27 @@ async function startServer() {
     }
   });
 
+  app.get('/api/admin/viewpoints', requireAdmin, async (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      return res.json({ viewpoints: await listViewpointReviewDrafts() });
+    } catch {
+      return res.status(500).json({ error: '加载观点纠偏列表失败' });
+    }
+  });
+
+  app.get('/api/admin/viewpoints/:id', requireAdmin, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const id = z.string().uuid().safeParse(req.params.id);
+    if (!id.success) return res.status(400).json({ error: '无效的观点 ID' });
+    try {
+      const viewpoint = await getViewpoint(id.data, true);
+      return viewpoint ? res.json({ viewpoint }) : res.status(404).json({ error: '观点不存在' });
+    } catch {
+      return res.status(500).json({ error: '加载复盘草稿失败' });
+    }
+  });
+
   app.post('/api/viewpoints/:id/verify-outcome', optionalAuth, async (req: AuthRequest, res) => {
     const id = z.string().uuid().safeParse(req.params.id);
     if (!id.success) return res.status(400).json({ error: '无效的观点 ID' });
@@ -847,37 +889,22 @@ async function startServer() {
       const vp = await getViewpoint(id.data);
       if (!vp) return res.status(404).json({ error: '观点不存在' });
 
-      const target = forecastTarget(vp);
-      const origin = forecastOrigin(vp);
+      const asOf = currentForecastAsOf();
+      const input = forecastResearchInput(vp, asOf);
+      if (!input) return res.status(400).json({ error: '仅可检索已核对原话且进入目标期的预测。' });
+      if (!reserveAi(req, res, 2)) return;
       const verification = await verifyForecastOutcomeWithSearch({
         leaderName: vp.leader.name,
         leaderNameCn: vp.leader.nameCn,
         company: vp.leader.company,
         summary: vp.summary,
         evidenceQuote: vp.evidenceQuote,
-        originDate: origin?.date ?? vp.publishedAt.slice(0, 10),
-        targetLabel: target?.label ?? (vp.targetYear ? `${vp.targetYear}年` : '未明确具体截止日'),
-        asOf: currentForecastAsOf(),
+        ...input,
+        asOf,
       });
 
-      if (verification.status !== 'pending' && manualPublicSourceUrl(verification.evidenceUrl)) {
-        const updated = await updateViewpoint(vp.id, {
-          verificationStatus: verification.status,
-          verificationNote: verification.note,
-          verificationEvidenceUrl: verification.evidenceUrl,
-        });
-        return res.json({
-          viewpoint: updated ?? vp,
-          verification,
-          persisted: true,
-        });
-      }
-
-      return res.json({
-        viewpoint: vp,
-        verification,
-        persisted: false,
-      });
+      // This endpoint only previews evidence. Only the admin review action may publish an outcome.
+      return res.json({ verification, persisted: false });
     } catch (error) {
       if (error instanceof AiServiceError) {
         return res.status(error.statusCode).json({ error: error.message });
@@ -900,12 +927,12 @@ async function startServer() {
       if (!parsed.success) {
         return res.status(400).json({ error: '观点编辑参数校验失败' });
       }
+      const { confirmReview, ...fields } = parsed.data;
       const payload = {
-        ...parsed.data,
-        screenshotUrl:
-          parsed.data.screenshotUrl === '' ? null : parsed.data.screenshotUrl,
+        ...fields,
+        screenshotUrl: fields.screenshotUrl === '' ? null : fields.screenshotUrl,
       };
-      const updated = await updateViewpoint(req.params.id, payload);
+      const updated = await updateViewpoint(req.params.id, payload, confirmReview ? req.user!.uid : undefined);
       if (!updated) {
         return res.status(404).json({ error: '未找到该条观点' });
       }
@@ -964,9 +991,11 @@ async function startServer() {
       if (!parsed.success) {
         return res.status(400).json({ error: '研判参数无效' });
       }
-      const { timeHorizon, domainTag, leaderIds } = parsed.data;
+      const { timeHorizon, domainTag, leaderIds, query, viewpointIds } = parsed.data;
       const matrix = await getHorizonMatrix({ timeHorizon, domainTag, leaderIds });
-      const entries = matrix.timeline.windows.find(window => window.key === forecastWindowKey(timeHorizon))!.entries;
+      const window = matrix.timeline.windows.find(window => window.key === forecastWindowKey(timeHorizon));
+      // Only use records that still exist in the server-side window and were in the user's filtered list.
+      const entries = forecastSynthesisEntries(window?.entries ?? [], query, viewpointIds);
 
       if (entries.length === 0) {
         return res.json({
@@ -976,6 +1005,7 @@ async function startServer() {
         });
       }
 
+      if (!reserveAi(req, res)) return;
       const result = await synthesizeHorizonConsensus({
         timeHorizon,
         domainTag,
@@ -1052,16 +1082,7 @@ async function startServer() {
         return res.status(400).json({ error: '请输入至少 2 个字符的投研问题' });
       }
       const { question, domainTag, leaderIds, lang } = parsed.data;
-      const allVps = (await listViewpointsWithEmbeddings()).filter(viewpoint => viewpoint.sourceDateVerified);
-
-      let pool = allVps;
-      if (domainTag && domainTag !== 'all') {
-        pool = pool.filter((v) => v.domainTag === domainTag);
-      }
-      if (leaderIds && leaderIds.length > 0) {
-        const set = new Set(leaderIds);
-        pool = pool.filter((v) => set.has(v.leaderId));
-      }
+      const pool = await listViewpointsWithEmbeddings({ domainTag, leaderIds });
 
       if (pool.length === 0) {
         return res.json({
@@ -1069,57 +1090,16 @@ async function startServer() {
           answer:
             lang === 'en'
               ? 'No verified leader viewpoints match the current filter. Try widening your domain filter.'
-              : '当前筛选条件下暂无已入库的大佬观点可供检索，请放宽筛选范围或前往投喂中心录入新语料。',
+              : '当前筛选下没有已核对来源的观点，请尝试放宽人物或领域筛选。',
           keyTakeaways: [],
           citations: [],
         });
       }
 
-      // Only pay the embedding latency when at least one viewpoint in the pool has a stored embedding
       const hasStoredEmbeddings = pool.some((vp) => Array.isArray(vp.embedding) && vp.embedding.length > 0);
+      if (hasStoredEmbeddings && !reserveAi(req, res, 2)) return;
       const queryEmbedding = hasStoredEmbeddings ? await generateEmbedding(question) : null;
-
-      // Hybrid semantic + lexical relevance scoring
-      const tokens = question
-        .toLowerCase()
-        .replace(/[？?，,。.！!：:；;（）()\[\]"'“”‘’/\\-]/g, ' ')
-        .split(/\s+/)
-        .filter((t) => t.length >= 2);
-      const chineseBigrams: string[] = [];
-      const compactQ = question.replace(/\s+/g, '');
-      for (let i = 0; i < compactQ.length - 1; i++) {
-        const pair = compactQ.slice(i, i + 2);
-        if (/^\p{Script=Han}{2}$/u.test(pair)) chineseBigrams.push(pair);
-      }
-
-      const mentionedLeaders = extractMentionedLeaderNames(question);
-
-      const scored = pool.map((vp) => {
-        let score = 0;
-        if (queryEmbedding && vp.embedding && vp.embedding.length === queryEmbedding.length) {
-          score += cosineSimilarity(queryEmbedding, vp.embedding) * 1.4;
-        }
-        if (mentionedLeaders.has(vp.leader.name.toLowerCase())) {
-          score += 0.65;
-        }
-        const hay =
-          `${vp.leader.name} ${vp.leader.nameCn ?? ''} ${vp.leader.company} ${vp.domainTag} ${vp.targetYear ?? ''} ${vp.summary} ${vp.evidenceQuote} ${vp.reasoningPremise ?? ''}`.toLowerCase();
-
-        for (const t of tokens) {
-          if (hay.includes(t)) score += 0.35;
-        }
-        for (const bg of chineseBigrams) {
-          if (hay.includes(bg)) score += 0.12;
-        }
-        // Slight recency boost for current-year viewpoints
-        const year = new Date(vp.publishedAt).getUTCFullYear();
-        if (score > 0 && year === new Date().getUTCFullYear()) score += 0.08;
-
-        return { vp, score };
-      });
-
-      scored.sort((a, b) => b.score - a.score);
-      const top = scored.filter(item => item.score > 0).slice(0, 10);
+      const top = rankRagViewpoints(question, pool, queryEmbedding);
       const insufficient = {
         question,
         answer:
@@ -1130,6 +1110,7 @@ async function startServer() {
         citations: [],
       };
       if (!top.length) return res.json(insufficient);
+      if (!hasStoredEmbeddings && !reserveAi(req, res)) return;
 
       const ragResult = await generateRagAnswer({
         question,
@@ -1568,6 +1549,7 @@ async function startServer() {
         return res.status(404).json({ error: '未找到对应大佬' });
       }
 
+      if (!reserveAi(req, res)) return;
       const result = await chatWithLeaderSkill({
         leader: data.leader,
         skill: data.skill,
@@ -1661,6 +1643,7 @@ async function startServer() {
         return res.status(404).json({ error: '所选大佬档案不完整' });
       }
 
+      if (!reserveAi(req, res, validLeaders.length + 1)) return;
       const settled = await Promise.allSettled(
         validLeaders.map(async (item) => {
           const chatRes = await chatWithLeaderSkill({
@@ -1856,6 +1839,7 @@ async function startServer() {
         if (!checkRateLimit(digestRateKey, 10, 10 * 60 * 1000)) {
           return res.status(429).json({ error: '简报 AI 摘要生成过于频繁，请稍后再试。' });
         }
+        if (!reserveAi(req, res)) return;
         try {
           digest.aiExecutiveSummary = await generateWeeklyDigestSummary({
             scopeSummary: digest.scopeSummary,
@@ -1909,7 +1893,8 @@ async function startServer() {
           ? (req.query.domains.split(',').filter(Boolean) as DomainTag[])
           : undefined;
 
-      if (!leaderIds && !domains && req.user) {
+      // An explicitly empty selection means all topics, even with a save still in flight.
+      if (req.query.scope !== 'explicit' && !leaderIds && !domains && req.user) {
         const wl = await getUserWatchlist(req.user.uid);
         if (wl.leaderIds.length > 0) leaderIds = wl.leaderIds;
         if (wl.domains.length > 0) domains = wl.domains;
@@ -1965,6 +1950,7 @@ async function startServer() {
         domains,
       });
 
+      if (!reserveAi(req, res)) return;
       const summary = await generateDailyBriefingSummary({
         date: briefing.date,
         scopeSummary: briefing.scopeSummary,

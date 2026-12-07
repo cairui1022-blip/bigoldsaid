@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, Loader2, Scale, Search, Sparkles, X } from 'lucide-react';
-import { apiGet, apiPost, getCachedApiGet, invalidateApiCache } from '../lib/api.ts';
+import { useLanguage } from '../context/LanguageContext.tsx';
+import { apiGet, apiPost, getCachedApiGet } from '../lib/api.ts';
 import { DOMAIN_TAGS } from '../lib/constants.ts';
-import { FORECAST_METHOD, FORECAST_WINDOWS } from '../lib/forecastTimeline.ts';
-import { matchesLeaderQuery } from '../lib/leaderSearch.ts';
+import { FORECAST_METHOD, FORECAST_WINDOWS, MAX_FORECAST_QUERY_LENGTH, matchesForecastQuery, settledForecastOutcome } from '../lib/forecastTimeline.ts';
+import { forecastResearchNotice, type ForecastResearchNotice, type ForecastResearchPreview } from '../lib/format.ts';
 import type { HorizonMatrixResponse, LeaderRecord, ViewpointRecord } from '../types/research.ts';
 import { ForecastEntryCard } from './ForecastEntryCard.tsx';
 
@@ -53,10 +54,12 @@ export function HorizonMatrixView({
   onOpenLeader,
   onStartPkPair,
 }: HorizonMatrixViewProps) {
+  const { lang, t } = useLanguage();
   const [matrix, setMatrix] = useState<HorizonMatrixResponse | null>(
     () => getCachedApiGet<HorizonMatrixResponse>('/api/horizon-matrix')
   );
   const [perspective, setPerspective] = useState<PrimaryPerspective>('future');
+  const [dueOnly, setDueOnly] = useState(false);
   const [selectedWindow, setSelectedWindow] = useState<WindowKey | 'all'>('all');
   const [otherSubTab, setOtherSubTab] = useState<OtherArchiveKey>('undated');
   const [visibleCount, setVisibleCount] = useState(20);
@@ -68,10 +71,9 @@ export function HorizonMatrixView({
   const [synthesis, setSynthesis] = useState<HorizonMatrixResponse['synthesis'] | null>(null);
   const [synthesisError, setSynthesisError] = useState('');
   const [synthesizing, setSynthesizing] = useState(false);
+  const synthesisRequest = useRef(0);
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
-  const [verifyNotices, setVerifyNotices] = useState<
-    Record<string, { tone: 'error' | 'info'; message: string }>
-  >({});
+  const [verifyNotices, setVerifyNotices] = useState<Record<string, ForecastResearchNotice>>({});
 
   useEffect(() => {
     let active = true;
@@ -92,23 +94,11 @@ export function HorizonMatrixView({
     };
   }, []);
 
-  const matchesFilters = (vp: ViewpointRecord) => {
+  const matchesFilters = useCallback((vp: ViewpointRecord) => {
     if (domain !== 'all' && vp.domainTag !== domain) return false;
     if (person && vp.leaderId !== person && vp.leaderId !== comparison) return false;
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return true;
-    const hay = [
-      vp.summary,
-      vp.evidenceQuote,
-      vp.domainTag,
-      vp.leader.name,
-      vp.leader.nameCn ?? '',
-      vp.leader.company,
-    ]
-      .join(' ')
-      .toLowerCase();
-    return hay.includes(q) || matchesLeaderQuery(vp.leader, searchQuery);
-  };
+    return matchesForecastQuery(vp, searchQuery);
+  }, [domain, person, comparison, searchQuery]);
 
   const timeline = matrix?.timeline;
 
@@ -118,8 +108,7 @@ export function HorizonMatrixView({
         ...window,
         entries: window.entries.filter((entry) => matchesFilters(entry.viewpoint)),
       })) ?? [],
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [timeline, domain, person, comparison, searchQuery]
+    [timeline, matchesFilters]
   );
 
   const allFutureEntries = useMemo(
@@ -129,8 +118,7 @@ export function HorizonMatrixView({
 
   const expiredEntries = useMemo(
     () => (timeline ? timeline.expired.filter((e) => matchesFilters(e.viewpoint)) : []),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [timeline, domain, person, comparison, searchQuery]
+    [timeline, matchesFilters]
   );
 
   const otherBuckets = useMemo(() => {
@@ -140,8 +128,7 @@ export function HorizonMatrixView({
       beyond: timeline.beyond.filter((e) => matchesFilters(e.viewpoint)),
       unverified: timeline.unverified.filter((e) => matchesFilters(e.viewpoint)),
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [timeline, domain, person, comparison, searchQuery]);
+  }, [timeline, matchesFilters]);
 
   const otherTotalCount =
     otherBuckets.undated.length + otherBuckets.beyond.length + otherBuckets.unverified.length;
@@ -156,12 +143,14 @@ export function HorizonMatrixView({
       return activeWindow ? activeWindow.entries : allFutureEntries;
     }
     if (perspective === 'expired') {
-      return expiredEntries;
+      return dueOnly ? expiredEntries.filter((entry) => !settledForecastOutcome(entry.progress?.label)) : expiredEntries;
     }
     return otherBuckets[otherSubTab];
-  }, [perspective, activeWindow, allFutureEntries, expiredEntries, otherBuckets, otherSubTab]);
+  }, [perspective, activeWindow, allFutureEntries, expiredEntries, dueOnly, otherBuckets, otherSubTab]);
 
   const resetSynthesis = () => {
+    synthesisRequest.current += 1;
+    setSynthesizing(false);
     setSynthesis(null);
     setSynthesisError('');
   };
@@ -170,6 +159,7 @@ export function HorizonMatrixView({
     domain !== 'all' ||
     Boolean(person) ||
     searchQuery.trim().length > 0 ||
+    (perspective === 'expired' && dueOnly) ||
     (perspective === 'future' && selectedWindow !== 'all');
 
   const handleResetFilters = () => {
@@ -178,29 +168,36 @@ export function HorizonMatrixView({
     setComparison('');
     setSearchQuery('');
     setSelectedWindow('all');
+    setDueOnly(false);
     setVisibleCount(20);
     resetSynthesis();
   };
 
   async function generateSynthesis(windowKey: WindowKey) {
-    setSynthesizing(true);
+    if (synthesizing) return;
     resetSynthesis();
+    const request = synthesisRequest.current;
+    setSynthesizing(true);
     try {
-      setSynthesis(
-        await apiPost<HorizonMatrixResponse['synthesis']>('/api/horizon-synthesis', {
-          timeHorizon: windowKey,
-          domainTag: domain,
-          leaderIds: person ? [person, comparison].filter(Boolean) : undefined,
-        })
-      );
+      const result = await apiPost<HorizonMatrixResponse['synthesis']>('/api/horizon-synthesis', {
+        timeHorizon: windowKey,
+        domainTag: domain,
+        leaderIds: person ? [person, comparison].filter(Boolean) : undefined,
+        query: searchQuery.trim(),
+        viewpointIds: rows.map(({ viewpoint }) => viewpoint.id),
+      });
+      if (request === synthesisRequest.current) setSynthesis(result);
     } catch (error) {
-      setSynthesisError(error instanceof Error ? error.message : '综合研判生成失败');
+      if (request === synthesisRequest.current) {
+        setSynthesisError(error instanceof Error ? error.message : '综合研判生成失败');
+      }
     } finally {
-      setSynthesizing(false);
+      if (request === synthesisRequest.current) setSynthesizing(false);
     }
   }
 
   async function handleVerifyEntry(viewpointId: string) {
+    if (verifyingId) return;
     setVerifyingId(viewpointId);
     setVerifyNotices((prev) => {
       const next = { ...prev };
@@ -208,37 +205,16 @@ export function HorizonMatrixView({
       return next;
     });
     try {
-      const res = await apiPost<{
-        viewpoint: ViewpointRecord;
-        verification: { status: string; note: string; evidenceUrl: string | null };
-        persisted: boolean;
-      }>(`/api/viewpoints/${viewpointId}/verify-outcome`, {});
-      if (res.persisted) {
-        invalidateApiCache('/api/daily-briefing');
-        invalidateApiCache('/api/leaderboard/credibility');
-        invalidateApiCache('/api/leaders');
-        invalidateApiCache('/api/viewpoints');
-        const refreshed = await apiGet<HorizonMatrixResponse>('/api/horizon-matrix', { fresh: true });
-        setMatrix(refreshed);
-        setVerifyNotices((prev) => ({
-          ...prev,
-          [viewpointId]: { tone: 'info', message: '已联网完成核验并写入最新进展。' },
-        }));
-      } else {
-        setVerifyNotices((prev) => ({
-          ...prev,
-          [viewpointId]: {
-            tone: 'info',
-            message: `暂未检索到可落库的定论进展：${res.verification.note}`,
-          },
-        }));
-      }
+      const { verification } = await apiPost<{ verification: ForecastResearchPreview }>(
+        `/api/viewpoints/${viewpointId}/verify-outcome`, {}
+      );
+      setVerifyNotices((prev) => ({ ...prev, [viewpointId]: forecastResearchNotice(verification, lang) }));
     } catch (error) {
       setVerifyNotices((prev) => ({
         ...prev,
         [viewpointId]: {
           tone: 'error',
-          message: error instanceof Error ? error.message : '联网核验失败，请稍后重试',
+          message: error instanceof Error ? error.message : t('AI 检索失败，请稍后重试', 'AI search failed. Try again later.'),
         },
       }));
     } finally {
@@ -478,6 +454,7 @@ export function HorizonMatrixView({
               <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="search"
+                maxLength={MAX_FORECAST_QUERY_LENGTH}
                 value={searchQuery}
                 onChange={(e) => {
                   setSearchQuery(e.target.value);
@@ -608,8 +585,17 @@ export function HorizonMatrixView({
 
                 {perspective === 'expired' && (
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    已过目标期的预测均附核验状态；点击单条卡片的「联网核验结果」可实时检索最新公开进展并写入数据库。
+                    AI 可以检索公开进展并提供线索；结论须人工核对后才会更新。
                   </p>
+                )}
+                {perspective === 'expired' && (
+                  <label className="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+                    <input type="checkbox" checked={dueOnly} onChange={(event) => {
+                      setDueOnly(event.target.checked);
+                      setVisibleCount(20);
+                    }} />
+                    仅看待核验 · {expiredEntries.filter((entry) => !settledForecastOutcome(entry.progress?.label)).length} 条
+                  </label>
                 )}
                 {perspective === 'other' && (
                   <p className="text-xs text-slate-500 dark:text-slate-400">
@@ -694,7 +680,7 @@ export function HorizonMatrixView({
                     onClick={handleResetFilters}
                     className="px-3.5 py-1.5 text-xs font-medium rounded-md bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900"
                   >
-                    查看全部未来预测
+                    清空筛选
                   </button>
                 )}
               </div>
@@ -708,6 +694,7 @@ export function HorizonMatrixView({
                     onSelectEvidence={onSelectEvidence}
                     onOpenLeader={onOpenLeader}
                     onVerify={handleVerifyEntry}
+                    verificationBusy={verifyingId !== null}
                     verifying={verifyingId === entry.viewpoint.id}
                     verifyNotice={verifyNotices[entry.viewpoint.id]}
                   />

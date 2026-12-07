@@ -1,8 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
   CalendarClock,
-  Check,
   CheckCheck,
   ChevronDown,
   ChevronUp,
@@ -17,9 +16,11 @@ import {
 } from 'lucide-react';
 import { apiGet, apiPost, getCachedApiGet, invalidateApiCache } from '../lib/api.ts';
 import { DOMAIN_TAGS, type BridgeStage } from '../lib/constants.ts';
-import { formatDateShort } from '../lib/format.ts';
+import { currentForecastAsOf, forecastResearchInput } from '../lib/forecastTimeline.ts';
+import { forecastResearchNotice, formatDateShort, type ForecastResearchNotice, type ForecastResearchPreview } from '../lib/format.ts';
 import { matchesLeaderQuery } from '../lib/leaderSearch.ts';
 import { localizeDomain, useLanguage } from '../context/LanguageContext.tsx';
+import { useAuth } from '../context/AuthContext.tsx';
 import { useResearchWorkspace } from '../context/ResearchWorkspaceContext.tsx';
 import type {
   DailyBriefingAiSnapshot,
@@ -30,8 +31,10 @@ import type {
 import { LeaderAvatar } from './LeaderAvatar.tsx';
 
 interface DailyBriefingPanelProps {
+  active: boolean;
+  refreshVersion: number;
   leaders: LeaderRecord[];
-  onOpenEvidenceById: (id: string) => Promise<void>;
+  onOpenEvidenceById: (id: string, trigger: HTMLElement) => Promise<void>;
   onSelectEvidence: (vp: ViewpointRecord) => void;
   onOpenLeader: (leaderId: string) => void;
   onStartPkPair: (leaderAId: string, leaderBId: string, domainTag: string) => void;
@@ -63,6 +66,8 @@ function readInitialLastRead(): string | null {
 }
 
 export function DailyBriefingPanel({
+  active,
+  refreshVersion,
   leaders,
   onOpenEvidenceById,
   onSelectEvidence,
@@ -70,9 +75,12 @@ export function DailyBriefingPanel({
   onStartPkPair,
 }: DailyBriefingPanelProps) {
   const { lang, t } = useLanguage();
+  const { user } = useAuth();
   const {
     followedLeaderIds,
     followedDomains,
+    watchlistLoaded,
+    watchlistError,
     toggleLeaderFollow,
     toggleDomainFollow,
   } = useResearchWorkspace();
@@ -91,63 +99,55 @@ export function DailyBriefingPanel({
   const [editingWatchlist, setEditingWatchlist] = useState(false);
   const [watchlistSearch, setWatchlistSearch] = useState('');
 
+  const scopeKey = JSON.stringify([user?.uid, [...followedLeaderIds].sort(), [...followedDomains].sort()]);
   const briefingUrl = useMemo(() => {
-    const params = new URLSearchParams();
+    const params = new URLSearchParams({ scope: 'explicit' });
     if (selectedDate) params.set('date', selectedDate);
     if (lastReadAt && !selectedDate) params.set('since', lastReadAt);
     if (followedLeaderIds.length > 0) params.set('leaderIds', followedLeaderIds.join(','));
     if (followedDomains.length > 0) params.set('domains', followedDomains.join(','));
-    const qs = params.toString();
-    return qs ? `/api/daily-briefing?${qs}` : '/api/daily-briefing';
+    return `/api/daily-briefing?${params}`;
   }, [selectedDate, lastReadAt, followedLeaderIds, followedDomains]);
-
-  const initialCached = getCachedApiGet<DailyBriefingResponse>(briefingUrl);
-  const [data, setData] = useState<DailyBriefingResponse | null>(() => initialCached ?? null);
-  const [loading, setLoading] = useState<boolean>(() => !initialCached);
-  const [error, setError] = useState<string | null>(null);
-
-  const [aiGenerating, setAiGenerating] = useState(false);
-  const [aiError, setAiError] = useState<string | null>(null);
+  const requestKey = JSON.stringify([scopeKey, briefingUrl]);
+  const [loaded, setLoaded] = useState<{
+    key: string; result?: DailyBriefingResponse; error?: string;
+  } | null>(null);
+  const [availableDates, setAvailableDates] = useState<string[]>([]);
+  const [retryVersion, setRetryVersion] = useState(0);
+  const [aiRequest, setAiRequest] = useState<{
+    key: string; pending: boolean; snapshot?: DailyBriefingAiSnapshot; error?: string;
+  } | null>(null);
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
-  const [verifyFeedback, setVerifyFeedback] = useState<Record<string, string>>({});
+  const [verifyFeedback, setVerifyFeedback] = useState<Record<string, ForecastResearchNotice>>({});
 
-  const loadBriefing = useCallback(
-    async (force = false) => {
-      if (force) {
-        invalidateApiCache(briefingUrl);
-      } else {
-        const cached = getCachedApiGet<DailyBriefingResponse>(briefingUrl);
-        if (cached) {
-          setData(cached);
-          setLoading(false);
-          setError(null);
-          return;
-        }
-      }
-      setLoading(true);
-      setError(null);
-      try {
-        const res = await apiGet<DailyBriefingResponse>(briefingUrl);
-        setData((prev) => ({
-          ...res,
-          aiSnapshot:
-            res.aiSnapshot ??
-            (prev && prev.date === res.date && prev.scopeSummary === res.scopeSummary
-              ? prev.aiSnapshot
-              : null),
-        }));
-      } catch (err) {
-        setError(err instanceof Error ? err.message : '加载今日早报失败');
-      } finally {
-        setLoading(false);
-      }
-    },
-    [briefingUrl]
-  );
+  const current = loaded?.key === requestKey ? loaded : null;
+  const aiKey = current?.result && JSON.stringify([scopeKey, current.result.date]);
+  const currentAi = aiRequest?.key === aiKey ? aiRequest : null;
+  const data = current?.result
+    ? { ...current.result, aiSnapshot: currentAi?.snapshot ?? current.result.aiSnapshot }
+    : null;
+  const error = current?.error;
+  const aiGenerating = Boolean(aiRequest?.pending);
+  const aiError = currentAi?.error;
 
   useEffect(() => {
-    void loadBriefing(false);
-  }, [loadBriefing]);
+    if (!active) return;
+    let activeRequest = true;
+    const accept = (result: DailyBriefingResponse) => {
+      if (!activeRequest) return;
+      setLoaded({ key: requestKey, result });
+      setAvailableDates(result.availableDates);
+    };
+    const cached = getCachedApiGet<DailyBriefingResponse>(briefingUrl);
+    if (cached) {
+      accept(cached);
+    } else {
+      apiGet<DailyBriefingResponse>(briefingUrl).then(accept).catch((err) => {
+        if (activeRequest) setLoaded({ key: requestKey, error: err instanceof Error ? err.message : '加载今日早报失败' });
+      });
+    }
+    return () => { activeRequest = false; };
+  }, [active, briefingUrl, requestKey, retryVersion, refreshVersion]);
 
   const toggleExpanded = () => {
     setExpanded((prev) => {
@@ -169,31 +169,26 @@ export function DailyBriefingPanel({
       // Ignore storage errors
     }
     setLastReadAt(nowIso);
-    setData((prev) => (prev ? { ...prev, unreadCount: 0, newItems: [] } : prev));
   };
 
   const handleGenerateAiBriefing = async () => {
-    setAiGenerating(true);
-    setAiError(null);
+    if (!watchlistLoaded || !aiKey || !data || aiGenerating) return;
+    const date = data.date;
+    setAiRequest({ key: aiKey, pending: true, snapshot: currentAi?.snapshot });
     try {
       const res = await apiPost<{ snapshot: DailyBriefingAiSnapshot }>(
         '/api/daily-briefing/generate',
-        {
-          date: selectedDate || data?.date,
-          leaderIds: followedLeaderIds.length > 0 ? followedLeaderIds : undefined,
-          domains: followedDomains.length > 0 ? followedDomains : undefined,
-        }
+        { date, leaderIds: followedLeaderIds, domains: followedDomains }
       );
-      setData((prev) => (prev ? { ...prev, aiSnapshot: res.snapshot } : prev));
-      invalidateApiCache('/api/daily-briefing');
+      if (res.snapshot.date !== date) throw new Error(t('所选日期的早报已变更，请重试。', 'The briefing date changed. Please try again.'));
+      setAiRequest({ key: aiKey, pending: false, snapshot: res.snapshot });
     } catch (err) {
-      setAiError(err instanceof Error ? err.message : '生成 AI 早报失败，请稍后重试');
-    } finally {
-      setAiGenerating(false);
+      setAiRequest({ key: aiKey, pending: false, snapshot: currentAi?.snapshot, error: err instanceof Error ? err.message : '生成 AI 早报失败，请稍后重试' });
     }
   };
 
   const handleInlineVerify = async (viewpointId: string) => {
+    if (verifyingId) return;
     setVerifyingId(viewpointId);
     setVerifyFeedback((prev) => {
       const next = { ...prev };
@@ -201,40 +196,14 @@ export function DailyBriefingPanel({
       return next;
     });
     try {
-      const res = await apiPost<{
-        viewpoint: ViewpointRecord;
-        verification: { status: string; note: string; evidenceUrl: string | null };
-        persisted: boolean;
-      }>(`/api/viewpoints/${encodeURIComponent(viewpointId)}/verify-outcome`, {});
-      const statusMap: Record<string, string> = {
-        fulfilled: '已兑现',
-        partially_met: '部分兑现',
-        delayed: '已延期',
-        falsified: '已证伪',
-        pending: '待定',
-      };
-      const noteText = res.verification?.note?.trim() || '暂无更多公开核验说明';
-      if (res.persisted) {
-        setVerifyFeedback((prev) => ({
-          ...prev,
-          [viewpointId]: `${statusMap[res.verification.status] ?? res.verification.status} · ${noteText}`,
-        }));
-        invalidateApiCache('/api/daily-briefing');
-        invalidateApiCache('/api/leaderboard/credibility');
-        invalidateApiCache('/api/horizon-matrix');
-        invalidateApiCache('/api/leaders');
-        invalidateApiCache('/api/viewpoints');
-        void loadBriefing(true);
-      } else {
-        setVerifyFeedback((prev) => ({
-          ...prev,
-          [viewpointId]: `暂未检索到可落库的定论进展：${noteText}`,
-        }));
-      }
+      const { verification } = await apiPost<{ verification: ForecastResearchPreview }>(
+        `/api/viewpoints/${encodeURIComponent(viewpointId)}/verify-outcome`, {}
+      );
+      setVerifyFeedback((prev) => ({ ...prev, [viewpointId]: forecastResearchNotice(verification, lang) }));
     } catch (err) {
       setVerifyFeedback((prev) => ({
         ...prev,
-        [viewpointId]: err instanceof Error ? err.message : '联网核验失败',
+        [viewpointId]: { tone: 'error', message: err instanceof Error ? err.message : t('AI 检索失败', 'AI search failed') },
       }));
     } finally {
       setVerifyingId(null);
@@ -253,6 +222,8 @@ export function DailyBriefingPanel({
   );
 
   const hasWatchlist = followedLeaderIds.length > 0 || followedDomains.length > 0;
+  const selectableDates = selectedDate && !availableDates.includes(selectedDate)
+    ? [...availableDates, selectedDate].sort((a, b) => b.localeCompare(a)) : availableDates;
 
   return (
     <section
@@ -266,29 +237,27 @@ export function DailyBriefingPanel({
             {t('今日 3 分钟早报', 'Daily Briefing')}
           </h2>
 
-          {data && (
+          {availableDates.length > 0 && (
             <>
               <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">
                 ·
               </span>
               <select
                 aria-label={t('选择早报日期', 'Select briefing date')}
-                value={selectedDate || data.date}
+                value={selectedDate || availableDates[0]}
                 onChange={(e) => {
                   const next = e.target.value;
-                  setSelectedDate(next === data.availableDates[0] ? '' : next);
+                  setSelectedDate(next === availableDates[0] ? '' : next);
                 }}
                 className="h-7 px-2 text-xs font-mono tabular-nums rounded-md bg-white dark:bg-[#11141B] border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
               >
-                {data.availableDates.map((d, idx) => (
+                {selectableDates.map((d) => (
                   <option key={d} value={d}>
-                    {idx === 0 ? `${d} (${t('今日', 'Today')})` : d}
+                    {d === availableDates[0] ? `${d} (${t('今日', 'Today')})` : d}
                   </option>
                 ))}
               </select>
-              <span className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                {data.scopeSummary}
-              </span>
+              {data && <span className="text-xs text-slate-500 dark:text-slate-400 truncate">{data.scopeSummary}</span>}
             </>
           )}
         </div>
@@ -373,7 +342,9 @@ export function DailyBriefingPanel({
                 <button
                   key={tag}
                   type="button"
-                  onClick={() => toggleDomainFollow(tag)}
+                  aria-pressed={selected}
+                  disabled={!watchlistLoaded}
+                  onClick={() => void toggleDomainFollow(tag)}
                   className={`px-2.5 py-1 text-xs rounded-md border transition-colors ${
                     selected
                       ? 'border-slate-900 bg-slate-900 text-white dark:border-slate-100 dark:bg-slate-100 dark:text-slate-900'
@@ -404,7 +375,9 @@ export function DailyBriefingPanel({
                   <button
                     key={l.id}
                     type="button"
-                    onClick={() => toggleLeaderFollow(l.id)}
+                    aria-pressed={selected}
+                    disabled={!watchlistLoaded}
+                    onClick={() => void toggleLeaderFollow(l.id)}
                     className={`px-2 py-1 inline-flex items-center gap-1 text-xs rounded-md border transition-colors ${
                       selected
                         ? 'border-amber-500 bg-amber-500/10 text-amber-800 dark:text-amber-300'
@@ -451,12 +424,24 @@ export function DailyBriefingPanel({
       {expanded && (
         <div>
           {error && (
-            <div className="px-5 py-3 text-xs text-red-700 dark:text-red-400 bg-red-50/70 dark:bg-red-950/30 border-b border-slate-200 dark:border-slate-800">
-              {error}
+            <div role="alert" className="px-5 py-3 flex flex-wrap items-center gap-3 text-xs text-red-700 dark:text-red-400 bg-red-50/70 dark:bg-red-950/30 border-b border-slate-200 dark:border-slate-800">
+              <span>{error}</span>
+              <button type="button" className="font-semibold underline" onClick={() => {
+                invalidateApiCache(briefingUrl);
+                setLoaded(null);
+                setRetryVersion((value) => value + 1);
+              }}>{t('重试', 'Retry')}</button>
             </div>
           )}
 
-          {loading && !data ? (
+          {user && !watchlistLoaded && (
+            <p role="status" className="px-5 py-2 text-xs text-slate-500 dark:text-slate-400">
+              {watchlistError
+                ? t('关注暂不可用，下方为非个性化或上一次加载的范围。', 'Watchlist unavailable. The briefing uses all topics or your last loaded scope.')
+                : t('正在同步关注范围…', 'Syncing your watchlist…')}
+            </p>
+          )}
+          {!current ? (
             <div className="p-5 space-y-3 animate-pulse">
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                 {Array.from({ length: 4 }).map((_, i) => (
@@ -593,7 +578,7 @@ export function DailyBriefingPanel({
                 {activeTab === 'overview' && data.aiAvailable && (
                   <button
                     type="button"
-                    disabled={aiGenerating}
+                    disabled={aiGenerating || !watchlistLoaded}
                     onClick={() => void handleGenerateAiBriefing()}
                     className="h-7 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#11141B] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
                   >
@@ -669,13 +654,27 @@ export function DailyBriefingPanel({
                       <span className="text-[11px] font-mono tabular-nums text-slate-400">
                         {data.crawlSummary.enabled
                           ? t(
-                              `每日 ${String(data.crawlSummary.scheduleHourUtc8).padStart(2, '0')}:00 仅采近 1 天发布`,
+                              `每日 ${String(data.crawlSummary.scheduleHourUtc8).padStart(2, '0')}:00 抓取即更新`,
                               `Auto-crawl daily ${String(data.crawlSummary.scheduleHourUtc8).padStart(2, '0')}:00 UTC+8`
                             )
                           : t('定时巡检已暂停', 'Auto-crawl paused')}
-                        {data.crawlSummary.lastRunAt
-                          ? ` · ${t('最近巡检', 'Last')} ${formatDateShort(data.crawlSummary.lastRunAt)}`
-                          : ''}
+                        {data.crawlSummary.lastRunStatus === 'failed'
+                          ? ` · ${data.crawlSummary.enabled
+                              ? t('最近一次采集失败，正在重试', 'Last crawl failed, retrying')
+                              : t('最近一次采集失败', 'Last crawl failed')}`
+                          : (data.crawlSummary.lastRunFailedLeaders ?? 0) > 0
+                            ? ` · ${t(
+                                `${data.crawlSummary.lastRunFailedLeaders} 位人物采集失败`,
+                                `${data.crawlSummary.lastRunFailedLeaders} leaders failed`
+                              )}`
+                            : data.crawlSummary.lastPublishedAt
+                              ? ` · ${t('最近更新', 'Updated')} ${formatDateShort(data.crawlSummary.lastPublishedAt)}`
+                              : data.crawlSummary.lastRunAt
+                                ? ` · ${t('最近巡检', 'Last')} ${formatDateShort(data.crawlSummary.lastRunAt)}${t(
+                                    '（暂无新增）',
+                                    ' (no new items)'
+                                  )}`
+                                : ''}
                       </span>
                     </div>
 
@@ -764,13 +763,14 @@ export function DailyBriefingPanel({
                           )}
                         </span>
                         <span className="text-[11px] text-amber-800/80 dark:text-amber-400/80">
-                          {t('可一键联网检索最新公开进展并写入复盘', 'Run live web verification')}
+                          {t('可检索公开佐证线索，不会自动发布复盘', 'Search for public evidence without publishing a review')}
                         </span>
                       </div>
 
                       <div className="divide-y divide-amber-200/60 dark:divide-amber-900/40">
                         {data.forecastCalendar.overdueUnverified.map((item) => {
                           const isVerifying = verifyingId === item.viewpoint.id;
+                          const canFindEvidence = Boolean(forecastResearchInput(item.viewpoint, currentForecastAsOf()));
                           const feedback = verifyFeedback[item.viewpoint.id];
                           return (
                             <div
@@ -802,25 +802,28 @@ export function DailyBriefingPanel({
                                   {item.viewpoint.summary}
                                 </button>
                                 {feedback && (
-                                  <p className="text-[11px] text-slate-600 dark:text-slate-300 pt-0.5">
-                                    {feedback}
+                                  <p role={feedback.tone === 'error' ? 'alert' : 'status'} className={`text-[11px] pt-0.5 ${
+                                    feedback.tone === 'error' ? 'text-rose-700 dark:text-rose-300' : 'text-slate-600 dark:text-slate-300'
+                                  }`}>
+                                    {feedback.message}
+                                    {feedback.sourceUrl && (
+                                      <> <a href={feedback.sourceUrl} target="_blank" rel="noopener noreferrer" className="text-blue-700 underline dark:text-blue-400">{t('查看候选佐证', 'View candidate evidence')}</a></>
+                                    )}
                                   </p>
                                 )}
                               </div>
 
-                              <button
-                                type="button"
-                                disabled={isVerifying}
-                                onClick={() => void handleInlineVerify(item.viewpoint.id)}
-                                className="h-7 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#11141B] text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 shrink-0 self-start sm:self-center whitespace-nowrap"
-                              >
-                                {isVerifying ? (
-                                  <Loader2 className="w-3 h-3 animate-spin" />
-                                ) : (
-                                  <Check className="w-3 h-3" />
-                                )}
-                                {isVerifying ? t('核验中…', 'Checking…') : t('联网核验', 'Verify Now')}
-                              </button>
+                              {canFindEvidence && (
+                                <button
+                                  type="button"
+                                  disabled={verifyingId !== null}
+                                  onClick={() => void handleInlineVerify(item.viewpoint.id)}
+                                  className="h-7 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#11141B] text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 shrink-0 self-start sm:self-center whitespace-nowrap"
+                                >
+                                  {isVerifying ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
+                                  {isVerifying ? t('检索中…', 'Searching…') : t('AI 检索核验线索', 'Find evidence with AI')}
+                                </button>
+                              )}
                             </div>
                           );
                         })}
@@ -1046,7 +1049,7 @@ export function DailyBriefingPanel({
                             <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 text-slate-700 dark:text-slate-300">
                               <button
                                 type="button"
-                                onClick={() => void onOpenEvidenceById(shift.earlierViewpointId)}
+                                onClick={(event) => void onOpenEvidenceById(shift.earlierViewpointId, event.currentTarget)}
                                 className="text-left text-slate-500 dark:text-slate-400 hover:underline"
                               >
                                 [{shift.earlierYear}] {shift.earlierSummary}
@@ -1054,7 +1057,7 @@ export function DailyBriefingPanel({
                               <ArrowRight className="w-3.5 h-3.5 text-slate-400 shrink-0 hidden sm:block" />
                               <button
                                 type="button"
-                                onClick={() => void onOpenEvidenceById(shift.viewpointId)}
+                                onClick={(event) => void onOpenEvidenceById(shift.viewpointId, event.currentTarget)}
                                 className="text-left font-medium text-slate-900 dark:text-slate-100 hover:text-blue-700 dark:hover:text-blue-400"
                               >
                                 [{shift.laterYear}] {shift.laterSummary}

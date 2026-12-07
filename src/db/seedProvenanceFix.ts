@@ -327,6 +327,8 @@ export async function syncVerifiedProvenance(): Promise<void> {
         .set({
           rawContentId: existingTarget.id,
           sourceCitation: mapping.citation,
+          reviewedByUid: null,
+          verifiedAt: null,
           ...(mapping.overrideTimestampSec !== undefined
             ? { videoTimestampSec: mapping.overrideTimestampSec }
             : {}),
@@ -360,6 +362,7 @@ export async function syncVerifiedProvenance(): Promise<void> {
       .update(atomicViewpoints)
       .set({
         sourceCitation: mapping.citation,
+        ...(mapping.newUrl !== mapping.oldUrl ? { reviewedByUid: null, verifiedAt: null } : {}),
         ...(mapping.overrideTimestampSec !== undefined
           ? { videoTimestampSec: mapping.overrideTimestampSec }
           : {}),
@@ -464,7 +467,7 @@ export async function correctLegacySourceDates() {
       const day = knownLegacySourceDate(raw.url);
       if (!day) continue;
       const publishedAt = new Date(day);
-      await tx.update(atomicViewpoints).set({ publishedAt })
+      await tx.update(atomicViewpoints).set({ publishedAt, reviewedByUid: null, verifiedAt: null })
         .where(and(eq(atomicViewpoints.rawContentId, raw.id), eq(atomicViewpoints.sourceDateVerified, false),
           ne(atomicViewpoints.publishedAt, publishedAt)));
       await tx.update(rawContents).set({ publishedAt })

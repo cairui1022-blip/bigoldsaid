@@ -11,7 +11,7 @@ import type {
 } from '../types/research.ts';
 import { manualPublicSourceUrl, publicEvidenceUrl } from './sourceEvidence.ts';
 import { publicationDate } from './publicationWindow.ts';
-import { forecastProgress, forecastTarget } from './forecastTimeline.ts';
+import { forecastProgress, forecastTarget, settledForecastOutcome } from './forecastTimeline.ts';
 
 export const VIEWPOINT_TYPE_LABELS: Record<ViewpointType, string> = {
   prediction: '趋势预测',
@@ -44,30 +44,17 @@ export function predictionReviewStatus(v: ViewpointRecord, today = new Date()) {
     return { label: '原话或发言日待核', tone: waitingTone, due: false };
   }
   const target = forecastTarget(v);
-  if (!target) return { label: '期限未明确', tone: VERIFICATION_TEXT_COLORS.pending, due: false };
   const review = forecastProgress(v, asOf);
+  if (!target && !review) return { label: '期限未明确', tone: VERIFICATION_TEXT_COLORS.pending, due: false };
+  const settled = settledForecastOutcome(review?.label);
+  const due = Boolean(target && target.endsOn < asOf && !settled);
   if (review) {
-    let tone = VERIFICATION_TEXT_COLORS[v.verificationStatus];
-    if (v.verificationStatus === 'pending') {
-      const label = review.label;
-      if (label.includes('未按原计划') || label.includes('证伪')) {
-        tone = VERIFICATION_TEXT_COLORS.falsified;
-      } else if (label.includes('延期') || label.includes('推迟')) {
-        tone = VERIFICATION_TEXT_COLORS.delayed;
-      } else if (label.includes('待核')) {
-        tone = VERIFICATION_TEXT_COLORS.partially_met;
-      } else if (
-        label.includes('已确认') ||
-        label.includes('已宣布') ||
-        label.includes('已有') ||
-        label.includes('兑现')
-      ) {
-        tone = VERIFICATION_TEXT_COLORS.fulfilled;
-      }
-    }
-    return { label: review.label, tone, due: false };
+    return {
+      label: settled ? review.label : `${due ? '已到期 · ' : ''}已有进展，结果待核`,
+      tone: settled ? VERIFICATION_TEXT_COLORS[settled] : waitingTone,
+      due,
+    };
   }
-  const due = target.endsOn < asOf;
   return due
     ? { label: '已到期 · 结果待核', tone: waitingTone, due: true }
     : { label: '结果待核', tone: VERIFICATION_TEXT_COLORS.pending, due: false };
@@ -96,6 +83,27 @@ export const VERIFICATION_LABELS: Record<VerificationStatus, string> = {
   delayed: '进度延期',
   falsified: '已证伪',
 };
+
+export type ForecastResearchPreview = { status: VerificationStatus; note: string; evidenceUrl: string | null };
+export type ForecastResearchNotice = { tone: 'error' | 'info'; message: string; sourceUrl?: string };
+
+const EN_RESEARCH_OUTCOMES: Record<Exclude<VerificationStatus, 'pending'>, string> = {
+  fulfilled: 'Fulfilled', partially_met: 'Partially met', delayed: 'Delayed', falsified: 'Disproven',
+};
+
+export function forecastResearchNotice(preview: ForecastResearchPreview, lang: 'zh' | 'en' = 'zh'): ForecastResearchNotice {
+  const sourceUrl = manualPublicSourceUrl(preview.evidenceUrl)?.href;
+  const { status } = preview;
+  const summary = lang === 'en'
+    ? sourceUrl && status !== 'pending'
+      ? `AI evidence lead · Suggested outcome: ${EN_RESEARCH_OUTCOMES[status]}. Not human-reviewed or counted on the leaderboard.`
+      : 'AI evidence lead · Not enough verifiable evidence.'
+    : sourceUrl && status !== 'pending'
+      ? `AI 检索线索 · 建议为「${VERIFICATION_LABELS[status]}」，未经人工确认、不计入信用榜。`
+      : 'AI 检索线索 · 暂无足够可核对的证据。';
+  const note = preview.note.trim();
+  return { tone: 'info', message: note ? `${summary} ${note}` : summary, sourceUrl };
+}
 
 export const VERIFICATION_TEXT_COLORS: Record<VerificationStatus, string> = {
   pending: 'text-slate-500 dark:text-slate-400',
@@ -242,6 +250,9 @@ export function formatNotebookMarkdown(notebook: ResearchNotebookRecord): string
 
   notebook.items.forEach((item, idx) => {
     lines.push(`### ${String(idx + 1).padStart(2, '0')}. [${NOTEBOOK_ITEM_LABELS[item.itemType]}] ${item.title}`);
+    if (item.itemType === 'chat' || item.itemType === 'roundtable') {
+      lines.push('', '> AI 推演 · 非本人言论');
+    }
     lines.push('', item.excerpt);
     if (item.viewpoint) {
       lines.push(

@@ -1,4 +1,4 @@
-import { and, asc, count, desc, eq, gte, inArray, like, lt, lte, ne, or, sql } from 'drizzle-orm';
+import { and, asc, count, desc, eq, gt, gte, inArray, like, lt, lte, ne, or, sql } from 'drizzle-orm';
 import { db, sourceIngestionLock } from './index.ts';
 import {
   atomicViewpoints,
@@ -32,16 +32,21 @@ import {
   type VerificationStatus,
   type ViewpointType,
 } from '../lib/constants.ts';
-import { publicEvidenceUrl, sourceKey } from '../lib/sourceEvidence.ts';
-import { dateDetailsError, type DateDetails } from '../lib/viewpointDates.ts';
+import { publicEvidenceUrl, manualPublicSourceUrl, sourceKey } from '../lib/sourceEvidence.ts';
+import { compareCredibilityRates, credibilityRates } from '../lib/credibility.ts';
+import { dateDetailsError, sameDateDetails, type DateDetails } from '../lib/viewpointDates.ts';
+import { rememberSeedQuoteKey } from '../lib/viewpointSeedIdentity.ts';
 import { publicationDate, publicationWindow } from '../lib/publicationWindow.ts';
 import { hasReviewEvidence } from '../lib/format.ts';
 import {
   buildForecastTimeline,
   currentForecastAsOf,
   forecastProgress,
+  forecastReviewWrite,
   forecastWindowKey,
-  verifiedForecastProgress,
+  matchesForecastReviewFilter,
+  publicForecastReview,
+  settledForecastOutcome,
 } from '../lib/forecastTimeline.ts';
 import { resolveLeaderAliasTargets } from '../lib/leaderSearch.ts';
 import { cachedPublicRead, invalidatePublicReadCache } from '../lib/serverCache.ts';
@@ -90,6 +95,8 @@ const VIEWPOINT_LIST_SELECT = {
   verificationNote: atomicViewpoints.verificationNote,
   verificationEvidenceUrl: atomicViewpoints.verificationEvidenceUrl,
   verifiedAt: atomicViewpoints.verifiedAt,
+  reviewedByUid: atomicViewpoints.reviewedByUid,
+  archivedReviewSuppressed: atomicViewpoints.archivedReviewSuppressed,
   sourceDateVerified: atomicViewpoints.sourceDateVerified,
   dateDetails: atomicViewpoints.dateDetails,
   publishedAt: atomicViewpoints.publishedAt,
@@ -121,7 +128,7 @@ const RAW_DETAIL_SELECT = {
 };
 
 type ViewpointRowInput = {
-  vp: Omit<typeof atomicViewpoints.$inferSelect, 'embedding'>;
+  vp: Omit<typeof atomicViewpoints.$inferSelect, 'embedding' | 'originalQuoteFingerprint'>;
   leader: Pick<
     typeof leaders.$inferSelect,
     'id' | 'name' | 'nameCn' | 'title' | 'company' | 'avatarInitials' | 'avatarTone' | 'avatarUrl' | 'xHandle'
@@ -135,7 +142,7 @@ type ViewpointRowInput = {
   } | null;
 };
 
-function toViewpointRecord(row: ViewpointRowInput): ViewpointRecord {
+function serializeViewpointRow(row: ViewpointRowInput): ViewpointRecord {
   return {
     id: row.vp.id,
     leaderId: row.vp.leaderId,
@@ -156,6 +163,8 @@ function toViewpointRecord(row: ViewpointRowInput): ViewpointRecord {
     verificationEvidenceUrl: row.vp.verificationEvidenceUrl ?? null,
     createdAt: row.vp.createdAt.toISOString(),
     verifiedAt: row.vp.verifiedAt ? row.vp.verifiedAt.toISOString() : null,
+    humanReviewed: Boolean(row.vp.reviewedByUid),
+    archivedReviewSuppressed: row.vp.archivedReviewSuppressed,
     publishedAt: row.vp.publishedAt.toISOString(),
     sourceDateVerified: Boolean(row.raw && row.vp.sourceDateVerified),
     dateDetails: row.vp.dateDetails,
@@ -183,6 +192,10 @@ function toViewpointRecord(row: ViewpointRowInput): ViewpointRecord {
         }
       : null,
   };
+}
+
+function toViewpointRecord(row: ViewpointRowInput): ViewpointRecord {
+  return publicForecastReview(serializeViewpointRow(row));
 }
 
 export async function listLeaders(): Promise<LeaderRecord[]> {
@@ -423,10 +436,6 @@ function viewpointQuery(filters: ViewpointFilters) {
   if (filters.timeHorizons?.length) conditions.push(inArray(atomicViewpoints.timeHorizon, filters.timeHorizons));
   else if (filters.timeHorizon && filters.timeHorizon !== 'all') conditions.push(eq(atomicViewpoints.timeHorizon, filters.timeHorizon));
   if (filters.platform && filters.platform !== 'all') conditions.push(eq(rawContents.platform, filters.platform));
-  if (filters.verification === 'reviewed') conditions.push(
-    ne(atomicViewpoints.verificationStatus, 'pending'), eq(atomicViewpoints.viewpointType, 'prediction')
-  );
-  if (filters.verification === 'pending') conditions.push(eq(atomicViewpoints.verificationStatus, 'pending'), eq(atomicViewpoints.viewpointType, 'prediction'));
   if (filters.watchLeaderIds || filters.watchDomains) {
     conditions.push(or(
       filters.watchLeaderIds?.length ? inArray(atomicViewpoints.leaderId, filters.watchLeaderIds) : undefined,
@@ -478,10 +487,23 @@ function viewpointsCacheKey(
   });
 }
 
-async function readViewpoints(filters: ViewpointFilters, pagination?: { limit: number; offset: number }) {
+async function readViewpoints(filters: ViewpointFilters, pagination?: { limit: number; offset: number }): Promise<{ viewpoints: ViewpointRecord[]; total: number }> {
   await ensureDatabaseSeeded();
-  const key = `vps:${viewpointsCacheKey(filters, pagination)}`;
+  const { verification, ...scope } = filters;
+  const asOf = verification ? currentForecastAsOf() : '';
+  const key = `vps:${asOf}:${viewpointsCacheKey(filters, pagination)}`;
   return cachedPublicRead(key, async () => {
+    if (verification) {
+      if (scope.viewpointType && !['all', 'prediction'].includes(scope.viewpointType)) return { viewpoints: [], total: 0 };
+      // The effective outcome can be from an archived, editorially verified review.
+      // Filter the cached prediction scope before slicing so totals and pages agree with the cards.
+      const { viewpoints } = await readViewpoints({ ...scope, viewpointType: 'prediction' });
+      const matches = viewpoints.filter(v => matchesForecastReviewFilter(v, verification, asOf));
+      return {
+        viewpoints: pagination ? matches.slice(pagination.offset, pagination.offset + pagination.limit) : matches,
+        total: matches.length,
+      };
+    }
     const condition = viewpointQuery(filters);
     const order = filters.dateBasis === 'recorded'
       ? [desc(atomicViewpoints.createdAt), desc(atomicViewpoints.id)]
@@ -520,9 +542,19 @@ export function listViewpointPage(filters: ViewpointFilters, limit: number, offs
   return readViewpoints(filters, { limit, offset });
 }
 
-export async function getViewpoint(id: string) {
+export async function listViewpointReviewDrafts(): Promise<ViewpointRecord[]> {
   await ensureDatabaseSeeded();
-  return cachedPublicRead(`vp:${id}`, async () => {
+  const rows = await db.select({ vp: VIEWPOINT_LIST_SELECT, leader: LEADER_BRIEF_SELECT, raw: RAW_BRIEF_SELECT })
+    .from(atomicViewpoints)
+    .innerJoin(leaders, eq(atomicViewpoints.leaderId, leaders.id))
+    .leftJoin(rawContents, eq(atomicViewpoints.rawContentId, rawContents.id))
+    .orderBy(desc(atomicViewpoints.sourceDateVerified), desc(atomicViewpoints.publishedAt));
+  return rows.map(serializeViewpointRow);
+}
+
+export async function getViewpoint(id: string, includeReviewDraft = false) {
+  await ensureDatabaseSeeded();
+  const load = async () => {
     const [row] = await db.select({
       vp: VIEWPOINT_LIST_SELECT,
       leader: LEADER_BRIEF_SELECT,
@@ -531,16 +563,18 @@ export async function getViewpoint(id: string) {
       .from(atomicViewpoints).innerJoin(leaders, eq(atomicViewpoints.leaderId, leaders.id))
       .leftJoin(rawContents, eq(atomicViewpoints.rawContentId, rawContents.id))
       .where(eq(atomicViewpoints.id, id)).limit(1);
-    return row ? toViewpointRecord(row) : null;
-  });
+    return row ? (includeReviewDraft ? serializeViewpointRow(row) : toViewpointRecord(row)) : null;
+  };
+  return includeReviewDraft ? load() : cachedPublicRead(`vp:${id}`, load);
 }
 
-export async function listViewpointsWithEmbeddings(): Promise<
+export async function listViewpointsWithEmbeddings(filters: Pick<ViewpointFilters, 'domainTag' | 'leaderIds'> = {}): Promise<
   Array<ViewpointRecord & { embedding: number[] | null }>
 > {
   try {
     await ensureDatabaseSeeded();
-    return await cachedPublicRead('vps:embeddings', async () => {
+    // Cache the broad corpus once; scoped reads filter in SQL without storing a separate copy per query.
+    const load = async () => {
       const rows = await db
         .select({
           vp: VIEWPOINT_LIST_SELECT,
@@ -551,13 +585,17 @@ export async function listViewpointsWithEmbeddings(): Promise<
         .from(atomicViewpoints)
         .innerJoin(leaders, eq(atomicViewpoints.leaderId, leaders.id))
         .leftJoin(rawContents, eq(atomicViewpoints.rawContentId, rawContents.id))
+        .where(and(eq(atomicViewpoints.sourceDateVerified, true), viewpointQuery(filters)))
         .orderBy(desc(atomicViewpoints.publishedAt));
 
       return rows.map((row) => ({
         ...toViewpointRecord(row),
         embedding: (row.embedding as number[] | null) ?? null,
       }));
-    });
+    };
+    return (filters.domainTag && filters.domainTag !== 'all') || filters.leaderIds?.length
+      ? await load()
+      : await cachedPublicRead('vps:embeddings:verified', load);
   } catch (error) {
     console.error('listViewpointsWithEmbeddings failed:', error);
     throw new Error('检索知识库失败。', { cause: error });
@@ -616,20 +654,28 @@ export async function getLeaderProfile(leaderId: string): Promise<LeaderProfileR
         .map(([year, vps]) => ({ year, viewpoints: vps }));
     }
 
-    const calibratedViewpoints = allViewpoints.filter(
-      (v) => v.sourceDateVerified && v.viewpointType === 'prediction' && v.verificationStatus !== 'pending'
-    );
-    const evidencedReviews = calibratedViewpoints.filter(v => v.sourceDateVerified && verifiedForecastProgress(v, currentForecastAsOf()));
+    const asOf = currentForecastAsOf();
+    const outcomeCounts = { fulfilled: 0, partially_met: 0, delayed: 0, falsified: 0 };
+    const evidencedReviews: ViewpointRecord[] = [];
+    let pending = 0;
+    for (const v of allViewpoints) {
+      const review = forecastProgress(v, asOf);
+      const outcome = settledForecastOutcome(review?.label);
+      if (review && outcome) {
+        outcomeCounts[outcome] += 1;
+        evidencedReviews.push({ ...v, verificationStatus: outcome, verificationNote: review.note, verificationEvidenceUrl: review.url });
+      } else if (v.viewpointType === 'prediction') {
+        pending += 1;
+      }
+    }
     const trackRecord: TrackRecordSummary = {
       totalCalibrated: evidencedReviews.length,
-      fulfilled: evidencedReviews.filter((v) => v.verificationStatus === 'fulfilled').length,
-      partiallyMet: evidencedReviews.filter((v) => v.verificationStatus === 'partially_met').length,
-      delayed: evidencedReviews.filter((v) => v.verificationStatus === 'delayed').length,
-      falsified: evidencedReviews.filter((v) => v.verificationStatus === 'falsified').length,
-      pending: allViewpoints.filter(
-        (v) => v.verificationStatus === 'pending' && v.viewpointType === 'prediction'
-      ).length,
-      calibratedViewpoints,
+      fulfilled: outcomeCounts.fulfilled,
+      partiallyMet: outcomeCounts.partially_met,
+      delayed: outcomeCounts.delayed,
+      falsified: outcomeCounts.falsified,
+      pending,
+      calibratedViewpoints: evidencedReviews,
     };
 
     const portrait = resolveLeaderPortrait(leader.name, leader.avatarUrl);
@@ -761,11 +807,12 @@ export async function updateViewpoint(
     verificationStatus?: VerificationStatus;
     verificationNote?: string | null;
     verificationEvidenceUrl?: string | null;
-  }
+  },
+  reviewerUid?: string,
 ): Promise<ViewpointRecord | null> {
   try {
     await ensureDatabaseSeeded();
-    return await db.transaction(async tx => {
+    const updated = await db.transaction(async tx => {
       if (patch.sourceUrl) await tx.execute(sourceIngestionLock);
       const [existing] = await tx.select().from(atomicViewpoints)
         .where(eq(atomicViewpoints.id, id)).for('update').limit(1);
@@ -779,9 +826,9 @@ export async function updateViewpoint(
         || (note?.trim() || null) !== (existing.verificationNote?.trim() || null)
         || (evidenceUrl?.trim() || null) !== (existing.verificationEvidenceUrl?.trim() || null)
         || (patch.viewpointType === 'prediction' && existing.viewpointType !== 'prediction');
-      if ((patch.viewpointType ?? existing.viewpointType) === 'prediction' && status !== 'pending'
-          && resultChanged && !hasReviewEvidence({ verificationNote: note, verificationEvidenceUrl: evidenceUrl })) {
-        throw new PredictionReviewValidationError('保存预测复盘结果需要填写核验说明和公开的 HTTP(S) 佐证链接。');
+      const confirming = Boolean(reviewerUid && (patch.viewpointType ?? existing.viewpointType) === 'prediction' && status !== 'pending');
+      if (confirming && (!hasReviewEvidence({ verificationNote: note, verificationEvidenceUrl: evidenceUrl }) || !manualPublicSourceUrl(evidenceUrl))) {
+        throw new PredictionReviewValidationError('确认预测复盘需要填写核验说明和公开佐证链接。');
       }
 
       const { sourceUrl, sourceEditScope, publishedAt, ...fields } = patch;
@@ -791,31 +838,29 @@ export async function updateViewpoint(
         verificationEvidenceUrl: patch.verificationEvidenceUrl === undefined ? undefined : evidenceUrl,
       };
       if (publishedAt !== undefined && publishedAt !== publicationDate(existing.publishedAt)) updatePayload.publishedAt = new Date(`${publishedAt}T00:00:00+08:00`);
-      if (fields.dateDetails === undefined && (updatePayload.publishedAt || sourceUrl)) {
+      if (fields.dateDetails === undefined && updatePayload.publishedAt) {
         updatePayload.dateDetails = {};
       }
       if (updatePayload.dateDetails !== undefined) {
         const problem = dateDetailsError(updatePayload.dateDetails, publishedAt ?? publicationDate(existing.publishedAt));
         if (problem) throw new SourceEditValidationError(problem);
       }
-      if (patch.sourceDateVerified === undefined && (fields.dateDetails !== undefined || sourceUrl !== undefined
-          || (patch.evidenceQuote !== undefined && patch.evidenceQuote !== existing.evidenceQuote)
-          || (publishedAt !== undefined && publishedAt !== publicationDate(existing.publishedAt)))) {
-        updatePayload.sourceDateVerified = false;
-      }
-      if (resultChanged) updatePayload.verifiedAt = status === 'pending' ? null : new Date();
+      const originalQuoteFingerprint = rememberSeedQuoteKey(existing, patch.evidenceQuote);
+      if (originalQuoteFingerprint) updatePayload.originalQuoteFingerprint = originalQuoteFingerprint;
       let revisedSourceId = existing.rawContentId;
+      let sourceChanged = false;
       if (sourceUrl) {
         const [old] = existing.rawContentId
           ? await tx.select().from(rawContents).where(eq(rawContents.id, existing.rawContentId)).limit(1)
           : [];
         if (sourceUrl !== old?.sourceUrl) {
+          sourceChanged = true;
           const [destination] = await tx.select({ id: rawContents.id }).from(rawContents)
             .where(eq(rawContents.sourceUrl, sourceUrl)).limit(1);
           if (sourceEditScope === 'shared' && old) {
             if (destination) throw new SourceEditValidationError('该链接已在来源库。可选择只修改当前引文。');
             await tx.update(rawContents).set({ sourceUrl }).where(eq(rawContents.id, old.id));
-            await tx.update(atomicViewpoints).set({ sourceDateVerified: false, dateDetails: {} })
+            await tx.update(atomicViewpoints).set({ sourceDateVerified: false, dateDetails: {}, ...forecastReviewWrite({ invalidated: true }) })
               .where(and(eq(atomicViewpoints.rawContentId, old.id), ne(atomicViewpoints.id, id)));
           } else if (destination) {
             revisedSourceId = destination.id;
@@ -823,7 +868,7 @@ export async function updateViewpoint(
             const [newSource] = await tx.insert(rawContents).values({
               leaderId: existing.leaderId,
               sourceUrl, platform: old?.platform ?? 'manual',
-              title: fields.sourceCitation ?? null,
+              title: fields.sourceCitation === undefined ? existing.sourceCitation : fields.sourceCitation,
               rawText: fields.evidenceQuote ?? existing.evidenceQuote,
               publishedAt: updatePayload.publishedAt ?? existing.publishedAt,
             }).returning({ id: rawContents.id });
@@ -831,6 +876,12 @@ export async function updateViewpoint(
           }
           updatePayload.rawContentId = revisedSourceId;
         }
+      }
+      if (sourceChanged && fields.dateDetails === undefined) updatePayload.dateDetails = {};
+      const datesChanged = Boolean(updatePayload.publishedAt)
+        || (updatePayload.dateDetails !== undefined && !sameDateDetails(updatePayload.dateDetails, existing.dateDetails));
+      if (patch.sourceDateVerified === undefined && (datesChanged || sourceChanged || originalQuoteFingerprint)) {
+        updatePayload.sourceDateVerified = false;
       }
       if (patch.sourceDateVerified === true) {
         const [source] = revisedSourceId ? await tx.select({ url: rawContents.sourceUrl }).from(rawContents)
@@ -843,6 +894,26 @@ export async function updateViewpoint(
         }
       }
       if (!revisedSourceId) updatePayload.sourceDateVerified = false;
+      const claimChanged = [
+        [patch.evidenceQuote, existing.evidenceQuote], [patch.summary, existing.summary],
+        [patch.viewpointType, existing.viewpointType], [patch.targetYear, existing.targetYear],
+        [patch.timeHorizon, existing.timeHorizon],
+      ].some(([next, prior]) => next !== undefined && next !== prior)
+        || (patch.reasoningPremise !== undefined && (patch.reasoningPremise?.trim() || null) !== (existing.reasoningPremise?.trim() || null))
+        || (existing.sourceDateVerified && updatePayload.sourceDateVerified === false)
+        || datesChanged || sourceChanged;
+      if (confirming) {
+        const [source] = revisedSourceId ? await tx.select({ url: rawContents.sourceUrl }).from(rawContents)
+          .where(eq(rawContents.id, revisedSourceId)).limit(1) : [];
+        if (!source || !(updatePayload.sourceDateVerified ?? existing.sourceDateVerified) || !manualPublicSourceUrl(source.url)) {
+          throw new PredictionReviewValidationError('请先核对预测原话及其公开出处，再确认复盘。');
+        }
+      }
+      Object.assign(updatePayload, forecastReviewWrite({
+        reviewerUid: confirming ? reviewerUid : undefined,
+        requestedStatus: patch.verificationStatus,
+        invalidated: resultChanged || claimChanged,
+      }));
       if (Object.values(updatePayload).some(value => value !== undefined)) {
         await tx.update(atomicViewpoints).set(updatePayload).where(eq(atomicViewpoints.id, id));
       }
@@ -856,9 +927,10 @@ export async function updateViewpoint(
         .innerJoin(leaders, eq(atomicViewpoints.leaderId, leaders.id))
         .leftJoin(rawContents, eq(atomicViewpoints.rawContentId, rawContents.id))
         .where(eq(atomicViewpoints.id, id)).limit(1);
-      invalidatePublicReadCache();
       return row ? toViewpointRecord(row) : null;
     });
+    if (updated) invalidatePublicReadCache();
+    return updated;
   } catch (error) {
     if (error instanceof PredictionReviewValidationError || error instanceof SourceEditValidationError) throw error;
     console.error('updateViewpoint failed:', error);
@@ -1844,19 +1916,6 @@ function effectiveDateKey(vp: ViewpointRecord): string {
   return vp.sourcePublishedDate || publicationDate(new Date(vp.publishedAt));
 }
 
-function classifyProgressOutcome(
-  label: string
-): 'fulfilled' | 'partially_met' | 'delayed' | 'falsified' | 'interim' {
-  if (label.includes('待核')) return 'interim';
-  if (label === '已兑现' || label.includes('已宣布达成')) return 'fulfilled';
-  if (label === '部分兑现' || label.includes('已确认') || label.includes('已有公开案例')) {
-    return 'partially_met';
-  }
-  if (label === '已延期') return 'delayed';
-  if (label === '已证伪') return 'falsified';
-  return 'interim';
-}
-
 export async function getSavedDailyBriefingSnapshot(
   date: string
 ): Promise<DailyBriefingAiSnapshot | null> {
@@ -2042,7 +2101,7 @@ export async function buildDailyBriefing(params: {
     })}`;
 
     const core = await cachedPublicRead(cacheKey, async () => {
-      const [allVps, bridges, savedSnapshot, savedDates, crawlConfigRow, latestRunRow] =
+      const [allVps, bridges, savedSnapshot, savedDates, crawlConfigRow, latestRunRow, latestPublishedRow] =
         await Promise.all([
           listViewpoints({}),
           listPaperProductBridges({}),
@@ -2057,12 +2116,24 @@ export async function buildDailyBriefing(params: {
             .catch(() => null),
           db
             .select({
+              status: autoCrawlRuns.status,
               finishedAt: autoCrawlRuns.finishedAt,
               startedAt: autoCrawlRuns.startedAt,
               itemsPublished: autoCrawlRuns.itemsPublished,
+              leadersFailed: autoCrawlRuns.leadersFailed,
             })
             .from(autoCrawlRuns)
-            .where(eq(autoCrawlRuns.status, 'completed'))
+            .orderBy(desc(autoCrawlRuns.startedAt))
+            .limit(1)
+            .then((r) => r[0] ?? null)
+            .catch(() => null),
+          db
+            .select({
+              finishedAt: autoCrawlRuns.finishedAt,
+              startedAt: autoCrawlRuns.startedAt,
+            })
+            .from(autoCrawlRuns)
+            .where(and(eq(autoCrawlRuns.status, 'completed'), gt(autoCrawlRuns.itemsPublished, 0)))
             .orderBy(desc(autoCrawlRuns.startedAt))
             .limit(1)
             .then((r) => r[0] ?? null)
@@ -2103,7 +2174,7 @@ export async function buildDailyBriefing(params: {
       // Forecast verification calendar
       const timeline = buildForecastTimeline(scopedVps, targetDate);
       const isFinalOutcome = (label?: string) =>
-        Boolean(label && classifyProgressOutcome(label) !== 'interim');
+        Boolean(settledForecastOutcome(label));
 
       const window1m = timeline.windows[0]?.entries ?? [];
       const upcoming30dAll: DailyForecastDeadlineItem[] = window1m
@@ -2134,6 +2205,7 @@ export async function buildDailyBriefing(params: {
         ...timeline.expired,
         ...timeline.windows.flatMap((w) => w.entries),
         ...timeline.beyond,
+        ...timeline.undated,
       ]
         .filter((e) => Boolean(e.progress) && isFinalOutcome(e.progress?.label))
         .sort((a, b) => b.progress!.date.localeCompare(a.progress!.date))
@@ -2322,6 +2394,13 @@ export async function buildDailyBriefing(params: {
                 ? latestRunRow.startedAt.toISOString()
                 : null,
             lastRunPublished: latestRunRow?.itemsPublished ?? 0,
+            lastRunStatus: latestRunRow?.status ?? null,
+            lastRunFailedLeaders: latestRunRow?.leadersFailed ?? 0,
+            lastPublishedAt: latestPublishedRow?.finishedAt
+              ? latestPublishedRow.finishedAt.toISOString()
+              : latestPublishedRow?.startedAt
+                ? latestPublishedRow.startedAt.toISOString()
+                : null,
           },
         } satisfies DailyBriefingResponse,
       };
@@ -2406,8 +2485,8 @@ export async function getLeaderCredibilityLeaderboard(): Promise<CredibilityLead
         note: string,
         url: string
       ): boolean => {
-        const outcome = classifyProgressOutcome(statusLabel);
-        if (outcome === 'interim') return false;
+        const outcome = settledForecastOutcome(statusLabel);
+        if (!outcome) return false;
         if (bucket.reviewedIds.has(vp.id)) return true;
         bucket.reviewedIds.add(vp.id);
         if (outcome === 'fulfilled') bucket.fulfilled += 1;
@@ -2454,11 +2533,11 @@ export async function getLeaderCredibilityLeaderboard(): Promise<CredibilityLead
         }
       }
 
-      // Also include undated / unverified predictions that still carry verified DB review outcomes
+      // Undated predictions can have published outcomes, but cannot be pending by deadline.
       for (const entry of [...timeline.undated, ...timeline.unverified]) {
         const b = getBucket(entry.viewpoint.leaderId);
         b.totalPredictions += 1;
-        const progress = forecastProgress(entry.viewpoint, asOf);
+        const progress = entry.progress;
         if (progress) {
           recordOutcome(
             b,
@@ -2482,12 +2561,7 @@ export async function getLeaderCredibilityLeaderboard(): Promise<CredibilityLead
       const entries: LeaderCredibilityEntry[] = allLeaders.map((l) => {
         const b = getBucket(l.id);
         const totalReviewed = b.fulfilled + b.partiallyMet + b.delayed + b.falsified;
-        const accuracyRate =
-          totalReviewed > 0
-            ? Math.round(((b.fulfilled + 0.5 * b.partiallyMet) / totalReviewed) * 100)
-            : null;
-        const delayRate =
-          totalReviewed > 0 ? Math.round((b.delayed / totalReviewed) * 100) : null;
+        const { accuracyRate, delayRate } = credibilityRates(b);
 
         if (totalReviewed > 0) leadersWithTrackRecord += 1;
         totalReviewedPredictions += totalReviewed;
@@ -2525,20 +2599,7 @@ export async function getLeaderCredibilityLeaderboard(): Promise<CredibilityLead
         };
       });
 
-      // Default sort: leaders with verified track record first (accuracy desc, then sample size),
-      // followed by remaining leaders sorted by upcoming active forecasts desc
-      entries.sort((a, b) => {
-        const aHas = a.totalReviewed > 0 ? 1 : 0;
-        const bHas = b.totalReviewed > 0 ? 1 : 0;
-        if (aHas !== bHas) return bHas - aHas;
-        if (aHas === 1 && bHas === 1) {
-          if ((b.accuracyRate ?? -1) !== (a.accuracyRate ?? -1)) {
-            return (b.accuracyRate ?? -1) - (a.accuracyRate ?? -1);
-          }
-          if (b.totalReviewed !== a.totalReviewed) return b.totalReviewed - a.totalReviewed;
-        }
-        return b.upcomingCount - a.upcomingCount || b.totalPredictions - a.totalPredictions;
-      });
+      entries.sort((a, b) => compareCredibilityRates(a, b, 'accuracyRate'));
 
       return {
         asOf,
@@ -2560,4 +2621,3 @@ export async function getLeaderCredibilityLeaderboard(): Promise<CredibilityLead
     throw new Error('加载大佬预测信用榜失败。', { cause: error });
   }
 }
-

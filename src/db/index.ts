@@ -32,8 +32,10 @@ function isTransientIdleDisconnect(err: unknown): boolean {
 
 export const createPool = () => {
   if (!global._postgresPool) {
+    const configuredPort = process.env.SQL_PORT?.trim() || process.env.PGPORT?.trim();
     global._postgresPool = new Pool({
       host: process.env.SQL_HOST,
+      port: configuredPort ? Number(configuredPort) : 5432,
       user: process.env.SQL_USER,
       password: process.env.SQL_PASSWORD,
       database: process.env.SQL_DB_NAME,

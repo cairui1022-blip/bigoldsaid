@@ -15,6 +15,14 @@ export type DateDetails = {
   republishedOn?: string;
 };
 
+export function sameDateDetails(a?: DateDetails | null, b?: DateDetails | null) {
+  return a?.kind === b?.kind && a?.firstPublishedOn === b?.firstPublishedOn && a?.republishedOn === b?.republishedOn;
+}
+
+export function sourceVerificationForEdit(wasVerified: boolean, provenanceChanged: boolean, override: boolean | null) {
+  return override ?? (wasVerified && !provenanceChanged);
+}
+
 export function dateDetailsError(details: DateDetails | null | undefined, primary: string, now = new Date()) {
   if (!details?.kind && !details?.firstPublishedOn && !details?.republishedOn) return null;
   if (!primary) return '请先填写观点日期。';

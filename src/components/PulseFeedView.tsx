@@ -1,5 +1,5 @@
 import { forecastTarget } from '../lib/forecastTimeline.ts';
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookmarkPlus,
   Check,
@@ -12,7 +12,7 @@ import {
   Star,
   X,
 } from 'lucide-react';
-import { apiGet, getCachedApiGet } from '../lib/api.ts';
+import { apiGet, getCachedApiGet, invalidateApiCache } from '../lib/api.ts';
 import { DOMAIN_TAGS } from '../lib/constants.ts';
 import {
   formatMarkdownCitation,
@@ -31,10 +31,13 @@ import { ViewpointDates } from './ViewpointDates.tsx';
 import { DailyBriefingPanel } from './DailyBriefingPanel.tsx';
 
 interface PulseFeedViewProps {
+  active: boolean;
+  refreshVersion: number;
   leaders: LeaderRecord[];
-  onOpenEvidenceById: (id: string) => Promise<void>;
+  onOpenEvidenceById: (id: string, trigger: HTMLElement) => Promise<void>;
   onSelectEvidence: (vp: ViewpointRecord) => void;
   onOpenLeader: (leaderId: string) => void;
+  onOpenForecastTimeline: () => void;
   onStartPk: (leaderId: string, domainTag: string) => void;
   onStartPkPair: (leaderAId: string, leaderBId: string, domainTag: string) => void;
 }
@@ -51,10 +54,13 @@ function relativeDateHint(isoDate: string, todayIso: string, lang: 'zh' | 'en'):
 }
 
 export function PulseFeedView({
+  active,
+  refreshVersion,
   leaders,
   onOpenEvidenceById,
   onSelectEvidence,
   onOpenLeader,
+  onOpenForecastTimeline,
   onStartPk,
   onStartPkPair,
 }: PulseFeedViewProps) {
@@ -84,6 +90,8 @@ export function PulseFeedView({
   const [showWatchlistHelp, setShowWatchlistHelp] = useState(false);
   const pageSize = 20;
   const hasWatchlist = followedLeaderIds.length > 0 || followedDomains.length > 0;
+  const watchFilterKey = watchlistOnly && hasWatchlist
+    ? JSON.stringify([[...followedLeaderIds].sort(), [...followedDomains].sort()]) : '';
 
   const feedUrl = useMemo(() => {
     const params = new URLSearchParams({ page: String(page), limit: String(pageSize) });
@@ -123,44 +131,57 @@ export function PulseFeedView({
   const [total, setTotal] = useState<number>(() => initialCachedFeed?.total ?? 0);
   const [loading, setLoading] = useState<boolean>(() => !initialCachedFeed);
   const [error, setError] = useState<string | null>(null);
+  const [retryVersion, setRetryVersion] = useState(0);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const loadedFeedUrl = useRef(initialCachedFeed ? feedUrl : null);
+  const previousWatchFilter = useRef(watchFilterKey);
 
-  const todayIso = useMemo(() => publicationDate(new Date()), []);
+  const todayIso = publicationDate(new Date());
 
   useEffect(() => {
-    if (!hasWatchlist && watchlistOnly) {
-      setWatchlistOnly(false);
+    if (previousWatchFilter.current !== watchFilterKey) {
+      previousWatchFilter.current = watchFilterKey;
+      setPage(1);
     }
-  }, [hasWatchlist, watchlistOnly]);
+    if (!hasWatchlist && watchlistOnly) setWatchlistOnly(false);
+  }, [hasWatchlist, watchFilterKey, watchlistOnly]);
 
   useEffect(() => {
+    if (!active) return;
     let cancelled = false;
-    const cached = getCachedApiGet<{ viewpoints: ViewpointRecord[]; total: number }>(feedUrl);
-    if (cached) {
-      setViewpoints(cached.viewpoints);
-      setTotal(cached.total);
+    const accept = (res: { viewpoints: ViewpointRecord[]; total: number }) => {
+      if (cancelled) return;
+      const lastPage = Math.max(1, Math.ceil(res.total / pageSize));
+      if (page > lastPage) {
+        invalidateApiCache('/api/viewpoints?');
+        setPage(lastPage);
+        return;
+      }
+      loadedFeedUrl.current = feedUrl;
+      setViewpoints(res.viewpoints);
+      setTotal(res.total);
       setLoading(false);
       setError(null);
+    };
+    const cached = getCachedApiGet<{ viewpoints: ViewpointRecord[]; total: number }>(feedUrl);
+    if (cached) {
+      accept(cached);
       return;
     }
 
-    setLoading(true);
+    // Returning to the same list can revalidate without collapsing it and losing scroll.
+    setLoading(loadedFeedUrl.current !== feedUrl);
     setError(null);
 
     const timer = window.setTimeout(
       () => {
         apiGet<{ viewpoints: ViewpointRecord[]; total: number }>(feedUrl)
-          .then((res) => {
-            if (!cancelled) {
-              setViewpoints(res.viewpoints);
-              setTotal(res.total);
-            }
-          })
+          .then(accept)
           .catch((err) => {
-            if (!cancelled) setError(err instanceof Error ? err.message : '加载观点流失败');
-          })
-          .finally(() => {
-            if (!cancelled) setLoading(false);
+            if (!cancelled) {
+              setError(err instanceof Error ? err.message : '加载观点流失败');
+              setLoading(false);
+            }
           });
       },
       search.trim() ? 220 : 0
@@ -169,15 +190,11 @@ export function PulseFeedView({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [feedUrl, search]);
+  }, [active, feedUrl, page, search, retryVersion, refreshVersion]);
 
   const toggleLeader = (id: string) => {
     setPage(1);
-    setSelectedLeaderIds((prev) => {
-      const adding = !prev.includes(id);
-      if (adding && dateBasis === 'source' && !day && (days === 2 || days === 7)) setDays(null);
-      return adding ? [...prev, id] : prev.filter((item) => item !== id);
-    });
+    setSelectedLeaderIds((prev) => prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]);
   };
 
   const handleCopy = async (vp: ViewpointRecord) => {
@@ -258,10 +275,13 @@ export function PulseFeedView({
                   'Browse viewpoints by ingestion date; confirmed source dates remain on each entry.'
                 )
               : t(
-                  `追踪 ${leaders.length || 80} 位国内外核心人物的公开表态、预测与前沿论文，按来源日期倒序归档。`,
-                  `Track ${leaders.length || 80} public figures across speeches, social posts, and papers.`
+                  '查看公开发言、预测和论文。每条观点可回看原话与出处，预测可按目标期限追踪。',
+                  'Browse public statements, forecasts, and papers. Check each original source and track forecasts by deadline.'
                 )}
           </p>
+          <button type="button" onClick={onOpenForecastTimeline} className="text-xs font-medium text-blue-700 hover:underline dark:text-blue-400">
+            {t('查看预测时间线', 'View Forecast Timeline')}
+          </button>
         </div>
 
         {/* Single primary time-range segmented switcher */}
@@ -302,6 +322,8 @@ export function PulseFeedView({
 
       {/* Daily 3-Minute Research Briefing (Unread + Forecast Deadlines + Conflicts + Domain Heat) */}
       <DailyBriefingPanel
+        active={active}
+        refreshVersion={refreshVersion}
         leaders={leaders}
         onOpenEvidenceById={onOpenEvidenceById}
         onSelectEvidence={onSelectEvidence}
@@ -320,10 +342,8 @@ export function PulseFeedView({
               aria-label="搜索观点"
               value={search}
               onChange={(e) => {
-                const query = e.target.value;
-                if (dateBasis === 'source' && !day && !search.trim() && query.trim()) setDays(null);
                 setPage(1);
-                setSearch(query);
+                setSearch(e.target.value);
               }}
               placeholder={t(
                 '检索观点摘要、原声证据、关键词或大佬姓名…',
@@ -665,12 +685,15 @@ export function PulseFeedView({
       {/* Error State */}
       {error && (
         <div className="p-4 rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/40 text-xs text-red-700 dark:text-red-300">
-          {error}
+          <p role="alert">{error}</p>
+          <button type="button" onClick={() => setRetryVersion((version) => version + 1)} className="mt-2 font-semibold underline">
+            {t('重试', 'Retry')}
+          </button>
         </div>
       )}
 
       {/* Date-Grouped Editorial Stream */}
-      {loading ? (
+      {error ? null : loading ? (
         <div className="rounded-lg bg-white dark:bg-[#11141B] border border-slate-200 dark:border-slate-800 divide-y divide-slate-200 dark:divide-slate-800">
           {Array.from({ length: 5 }).map((_, idx) => (
             <div key={idx} className="p-5 space-y-3 animate-pulse">
@@ -691,7 +714,16 @@ export function PulseFeedView({
               'Try broadening the time range to Last 30 Days / All Time or clearing filters.'
             )}
           </p>
-          <div className="pt-2">
+          <div className="pt-2 flex flex-wrap justify-center gap-2">
+            {(day || days !== 30) && (
+              <button
+                type="button"
+                onClick={() => { setDay(''); setDays(30); setPage(1); }}
+                className="px-3.5 py-2 text-xs font-medium rounded-md bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900"
+              >
+                {t('查看近 30 天', 'View Last 30 Days')}
+              </button>
+            )}
             <button
               type="button"
               onClick={resetAllFilters}
@@ -909,7 +941,7 @@ export function PulseFeedView({
       )}
 
       {/* Clean Pagination */}
-      {total > pageSize && (
+      {!error && total > pageSize && (
         <nav
           aria-label="观点分页"
           className="flex items-center justify-center gap-4 pt-2 text-xs text-slate-600 dark:text-slate-400"
@@ -917,7 +949,7 @@ export function PulseFeedView({
           <button
             type="button"
             disabled={page === 1 || loading}
-            onClick={() => setPage((value) => value - 1)}
+            onClick={() => { setLoading(true); setPage((value) => value - 1); }}
             className="rounded-md border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#11141B] px-3.5 py-2 font-medium hover:bg-slate-50 dark:hover:bg-slate-900 disabled:opacity-40"
           >
             {t('上一页', 'Previous')}
@@ -928,7 +960,7 @@ export function PulseFeedView({
           <button
             type="button"
             disabled={page * pageSize >= total || loading}
-            onClick={() => setPage((value) => value + 1)}
+            onClick={() => { setLoading(true); setPage((value) => value + 1); }}
             className="rounded-md border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#11141B] px-3.5 py-2 font-medium hover:bg-slate-50 dark:hover:bg-slate-900 disabled:opacity-40"
           >
             {t('下一页', 'Next')}

@@ -1,4 +1,4 @@
-import { and, eq, isNull, ne } from 'drizzle-orm';
+import { and, eq, isNull } from 'drizzle-orm';
 import { db } from './index.ts';
 import {
   atomicViewpoints,
@@ -489,25 +489,7 @@ export async function syncUpgradesData(): Promise<void> {
     .from(atomicViewpoints)
     .leftJoin(rawContents, eq(atomicViewpoints.rawContentId, rawContents.id));
 
-  // 0. Heal legacy un-evidenced calibration stamps that lacked a public evidenceUrl
-  await db
-    .update(atomicViewpoints)
-    .set({
-      verificationStatus: 'pending',
-      verificationNote: null,
-      verifiedAt: null,
-    })
-    .where(and(ne(atomicViewpoints.verificationStatus, 'pending'), isNull(atomicViewpoints.verificationEvidenceUrl)));
-
-  for (const item of allVps) {
-    if (item.vp.verificationStatus !== 'pending' && !item.vp.verificationEvidenceUrl) {
-      item.vp.verificationStatus = 'pending';
-      item.vp.verificationNote = null;
-      item.vp.verifiedAt = null;
-    }
-  }
-
-  // 1. Backfill Track Record calibrations idempotently (only evidenced seeds, once per leader, predictions only)
+  // Backfill historical review drafts without publishing them or overwriting editor work.
   for (const seed of TRACK_RECORD_CALIBRATION_SEEDS) {
     if (!seed.evidenceUrl) continue;
     const lid = leaderIdByName.get(seed.leaderName);
@@ -524,6 +506,8 @@ export async function syncUpgradesData(): Promise<void> {
         vp.leaderId === lid &&
         vp.viewpointType === 'prediction' &&
         vp.verificationStatus === 'pending' &&
+        !vp.archivedReviewSuppressed &&
+        !vp.verificationNote && !vp.verificationEvidenceUrl &&
         (vp.summary.toLowerCase().includes(seed.matchSubstring.toLowerCase()) ||
           vp.evidenceQuote.toLowerCase().includes(seed.matchSubstring.toLowerCase()))
     );
@@ -536,7 +520,9 @@ export async function syncUpgradesData(): Promise<void> {
           verificationEvidenceUrl: seed.evidenceUrl,
           verifiedAt: new Date(seed.verifiedAt),
         })
-        .where(eq(atomicViewpoints.id, match.vp.id));
+        .where(and(eq(atomicViewpoints.id, match.vp.id), eq(atomicViewpoints.verificationStatus, 'pending'),
+          eq(atomicViewpoints.archivedReviewSuppressed, false), isNull(atomicViewpoints.reviewedByUid),
+          isNull(atomicViewpoints.verificationNote), isNull(atomicViewpoints.verificationEvidenceUrl)));
       match.vp.verificationStatus = seed.status;
       match.vp.verificationNote = seed.note;
       match.vp.verificationEvidenceUrl = seed.evidenceUrl;

@@ -70,8 +70,15 @@ export function EvidenceDrawer({
   const [showUrlEditor, setShowUrlEditor] = useState(false);
   const [shotUrlInput, setShotUrlInput] = useState('');
 
-  const [hydratedRawText, setHydratedRawText] = useState<string | null>(null);
-  const [loadingRawText, setLoadingRawText] = useState(false);
+  const [rawContext, setRawContext] = useState<{ key: string; text?: string; failed?: boolean; changed?: boolean } | null>(null);
+  const [rawRetry, setRawRetry] = useState(0);
+  const sourceId = viewpoint?.source?.id;
+  const sourceUrl = viewpoint?.source?.sourceUrl;
+  const contextUrl = viewpoint?.id && viewpoint.source && !viewpoint.source.rawText?.trim()
+    ? `/api/viewpoints/${encodeURIComponent(viewpoint.id)}` : null;
+  const contextKey = contextUrl ? JSON.stringify([contextUrl, sourceId, sourceUrl]) : null;
+  const currentContext = rawContext?.key === contextKey ? rawContext : null;
+  const loadingRawText = Boolean(contextKey && !currentContext);
 
   useEffect(() => {
     setCopied(false);
@@ -82,38 +89,35 @@ export function EvidenceDrawer({
     setShowUrlEditor(false);
     setShotUrlInput('');
     setMediaMode('snapshot');
-    setHydratedRawText(null);
-    setLoadingRawText(false);
   }, [viewpoint?.id]);
 
-  // Lazily fetch full original rawText only when the drawer is opened for a lean list record
+  // Lazily fetch the source context for records coming from a lean list response.
   useEffect(() => {
-    if (!viewpoint?.id || !viewpoint.source || viewpoint.source.rawText) return;
+    setRawContext(null);
+    if (!contextUrl || !contextKey) return;
     let cancelled = false;
-    setLoadingRawText(true);
-    apiGet<{ viewpoint: ViewpointRecord }>(`/api/viewpoints/${encodeURIComponent(viewpoint.id)}`)
-      .then((res) => {
-        if (!cancelled) {
-          setHydratedRawText(res.viewpoint?.source?.rawText ?? '');
+    apiGet<{ viewpoint: ViewpointRecord }>(contextUrl)
+      .then(({ viewpoint: loaded }) => {
+        if (cancelled) return;
+        const source = loaded?.source;
+        if (!loaded || !source || source.id !== sourceId || source.sourceUrl !== sourceUrl) {
+          setRawContext({ key: contextKey, changed: true });
+          return;
         }
+        setRawContext({ key: contextKey, text: source.rawText?.trim() ?? '' });
       })
       .catch(() => {
-        if (!cancelled) setHydratedRawText('');
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingRawText(false);
+        if (!cancelled) setRawContext({ key: contextKey, failed: true });
       });
-    return () => {
-      cancelled = true;
-    };
-  }, [viewpoint?.id, viewpoint?.source?.id, viewpoint?.source?.rawText]);
+    return () => { cancelled = true; };
+  }, [contextUrl, contextKey, sourceId, sourceUrl, rawRetry]);
 
   if (!viewpoint) return null;
 
-  const effectiveRawText = viewpoint.source?.rawText || hydratedRawText || '';
+  const effectiveRawText = viewpoint.source?.rawText?.trim() || currentContext?.text || '';
 
   const predictionTarget = forecastTarget(viewpoint);
-  const progress = predictionTarget ? forecastProgress(viewpoint, currentForecastAsOf()) : undefined;
+  const progress = forecastProgress(viewpoint, currentForecastAsOf());
   const videoId =
     viewpoint.source?.platform === 'youtube'
       ? extractYouTubeVideoId(viewpoint.source.sourceUrl)
@@ -703,9 +707,21 @@ export function EvidenceDrawer({
                   ) : effectiveRawText ? (
                     renderHighlightedRaw(effectiveRawText, viewpoint.evidenceQuote)
                   ) : (
-                    <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-                      {viewpoint.evidenceQuote}
-                    </p>
+                    <>
+                      {currentContext?.changed ? (
+                        <p role="status" className="mb-2 text-xs text-amber-800 dark:text-amber-300">信源已变更。以下为旧版摘录，请稍后从列表重新打开查看最新信源。</p>
+                      ) : currentContext?.failed ? (
+                        <div role="alert" className="mb-2 flex flex-wrap items-center gap-2 text-xs text-red-700 dark:text-red-400">
+                          <span>原始上下文加载失败，以下为已存档摘录。</span>
+                          <button type="button" className="font-semibold underline" onClick={() => setRawRetry(value => value + 1)}>重试</button>
+                        </div>
+                      ) : (
+                        <p className="mb-2 text-xs text-slate-500 dark:text-slate-400">未收录原始上下文，仅提供已存档摘录。</p>
+                      )}
+                      <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+                        {viewpoint.evidenceQuote}
+                      </p>
+                    </>
                   )}
                 </div>
 

@@ -8,6 +8,7 @@ import {
   UserRound,
 } from 'lucide-react';
 import { apiGet, getCachedApiGet } from '../lib/api.ts';
+import { compareCredibilityRates, MIN_CREDIBILITY_SAMPLE } from '../lib/credibility.ts';
 import { matchesLeaderQuery } from '../lib/leaderSearch.ts';
 import { localizeDomain, useLanguage } from '../context/LanguageContext.tsx';
 import type {
@@ -90,15 +91,7 @@ export function CredibilityLeaderboardView({
 
     const sorted = [...list];
     sorted.sort((a, b) => {
-      if (sortBy === 'accuracy') {
-        const aHas = a.accuracyRate !== null ? 1 : 0;
-        const bHas = b.accuracyRate !== null ? 1 : 0;
-        if (aHas !== bHas) return bHas - aHas;
-        if ((b.accuracyRate ?? -1) !== (a.accuracyRate ?? -1)) {
-          return (b.accuracyRate ?? -1) - (a.accuracyRate ?? -1);
-        }
-        return b.totalReviewed - a.totalReviewed || b.upcomingCount - a.upcomingCount;
-      }
+      if (sortBy === 'accuracy') return compareCredibilityRates(a, b, 'accuracyRate');
       if (sortBy === 'reviewed') {
         return (
           b.totalReviewed - a.totalReviewed ||
@@ -106,16 +99,7 @@ export function CredibilityLeaderboardView({
           b.totalPredictions - a.totalPredictions
         );
       }
-      if (sortBy === 'delay') {
-        const aHas = a.delayRate !== null ? 1 : 0;
-        const bHas = b.delayRate !== null ? 1 : 0;
-        if (aHas !== bHas) return bHas - aHas;
-        return (
-          (b.delayRate ?? -1) - (a.delayRate ?? -1) ||
-          b.delayed - a.delayed ||
-          b.totalReviewed - a.totalReviewed
-        );
-      }
+      if (sortBy === 'delay') return compareCredibilityRates(a, b, 'delayRate');
       return b.upcomingCount - a.upcomingCount || b.totalPredictions - a.totalPredictions;
     });
     return sorted;
@@ -310,13 +294,14 @@ export function CredibilityLeaderboardView({
               </thead>
               <tbody className="divide-y divide-slate-200/80 dark:divide-slate-800">
                 {filteredEntries.map((entry: LeaderCredibilityEntry, idx: number) => {
+                  const eligibleForRanking = entry.totalReviewed >= MIN_CREDIBILITY_SAMPLE;
                   const isExpanded = expandedIds.has(entry.leader.id);
                   const hasEvidence = entry.reviewedItems.length > 0;
                   return (
                     <React.Fragment key={entry.leader.id}>
                       <tr className="hover:bg-slate-50/60 dark:hover:bg-slate-900/35 transition-colors">
                         <td className="py-3 pl-4 pr-3 font-mono tabular-nums text-slate-400">
-                          {idx + 1}
+                          {eligibleForRanking && (sortBy === 'accuracy' || sortBy === 'delay') ? idx + 1 : '—'}
                         </td>
                         <td className="py-3 px-3">
                           <div className="flex items-center gap-2.5 min-w-[200px]">
@@ -379,7 +364,7 @@ export function CredibilityLeaderboardView({
                               {entry.accuracyRate}%
                             </span>
                           ) : (
-                            <span className="text-slate-400">—</span>
+                            <span className="text-slate-500 dark:text-slate-400">{entry.totalReviewed ? t('样本不足', 'Small sample') : '—'}</span>
                           )}
                         </td>
 
@@ -529,8 +514,8 @@ export function CredibilityLeaderboardView({
 
           <div className="px-5 py-2.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900/30 text-[11px] text-slate-500 dark:text-slate-400">
             {t(
-              '计算口径：兑现率 = (已兑现 + 0.5 × 部分兑现) / 已复盘总数；延期率 = 已延期 / 已复盘总数。仅统计附带公开核验链接的条目，尚无复盘记录者显示 "—"。',
-              'Formula: Accuracy = (Fulfilled + 0.5 × Partial) / Reviewed. Only predictions with public verification sources are counted.'
+              `兑现率 =（已兑现 + 0.5 × 部分兑现）÷ 已复盘总数；延期率 = 已延期 ÷ 已复盘总数。仅统计附公开佐证的确认结论，阶段性进展不计。已复盘不足 ${MIN_CREDIBILITY_SAMPLE} 条只展示明细，不展示比例或排名。`,
+              `Accuracy = (Fulfilled + 0.5 × Partial) / Reviewed. Only confirmed outcomes with public evidence count. Fewer than ${MIN_CREDIBILITY_SAMPLE} reviews: details only, no rates or rank.`
             )}
           </div>
         </div>

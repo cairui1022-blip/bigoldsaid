@@ -1,6 +1,7 @@
 import { DateDetailsFields } from './DateDetailsFields.tsx';
-import type { DateDetails } from '../lib/viewpointDates.ts';
+import { sameDateDetails, sourceVerificationForEdit, type DateDetails } from '../lib/viewpointDates.ts';
 import { hasReviewEvidence, isReviewDue } from '../lib/format.ts';
+import { currentForecastAsOf, forecastProgress, forecastTarget } from '../lib/forecastTimeline.ts';
 import React, { useEffect, useState } from 'react';
 import {
   Check,
@@ -61,6 +62,9 @@ interface AdminClipperViewProps {
   onOpenChatWithLeader: (leaderId: string) => void;
 }
 
+const changedText = (next: string, previous?: string | null) => next.trim() !== (previous ?? '').trim();
+type SourceDateDraft = { publishedAt: string; details: DateDetails };
+
 const SAMPLE_CLIPPER_TEXT = `Interviewer: How do you view the software and energy landscape between now and 2029?
 Speaker: Over the next 3 years, the bottleneck for deploying enterprise AI agents won't be model intelligence—it will be enterprise data governance and low-latency power infrastructure near metro regions. By 2029, more than 60% of routine ERP workflows will run autonomously with human exception handling. In five years, by 2031, on-site small gas turbines paired with battery buffers will become standard equipment for regional inference clusters.`;
 
@@ -90,9 +94,6 @@ export function AdminClipperView({
   const [clipperScreenshotUrl, setClipperScreenshotUrl] = useState('');
   const [publishedAt, setPublishedAt] = useState('');
   const [sourceDateVerified, setSourceDateVerified] = useState(false);
-  const [editDateDetails, setEditDateDetails] = useState<DateDetails>({});
-  const [editPublishedAt, setEditPublishedAt] = useState('');
-  const [editSourceDateVerified, setEditSourceDateVerified] = useState(false);
   const [rawText, setRawText] = useState('');
   const [ingesting, setIngesting] = useState(false);
   const [ingestError, setIngestError] = useState<string | null>(null);
@@ -108,6 +109,9 @@ export function AdminClipperView({
   const [vpsLoading, setVpsLoading] = useState(false);
   const [curateSearch, setCurateSearch] = useState('');
   const [editingVp, setEditingVp] = useState<ViewpointRecord | null>(null);
+  const [originalSourceDate, setOriginalSourceDate] = useState<SourceDateDraft>({ publishedAt: '', details: {} });
+  const [replacementSourceDate, setReplacementSourceDate] = useState<SourceDateDraft>({ publishedAt: '', details: {} });
+  const [sourceVerificationOverride, setSourceVerificationOverride] = useState<boolean | null>(null);
   const [editSummary, setEditSummary] = useState('');
   const [editEvidenceQuote, setEditEvidenceQuote] = useState('');
   const [editEvidenceTranslation, setEditEvidenceTranslation] = useState('');
@@ -121,12 +125,35 @@ export function AdminClipperView({
   const [editType, setEditType] = useState<ViewpointType>('prediction');
   const [editHorizon, setEditHorizon] = useState<TimeHorizon>('3y');
   const [editTargetYear, setEditTargetYear] = useState('');
+  const [confirmReview, setConfirmReview] = useState(false);
+  const [withdrawReview, setWithdrawReview] = useState(false);
+  const hasPublishedReview = Boolean(editingVp && forecastProgress(editingVp, currentForecastAsOf()));
   const [editVerificationStatus, setEditVerificationStatus] =
     useState<VerificationStatus>('pending');
   const [editVerificationNote, setEditVerificationNote] = useState('');
   const [editVerificationEvidenceUrl, setEditVerificationEvidenceUrl] = useState('');
   const [savingEdit, setSavingEdit] = useState(false);
   const [curateError, setCurateError] = useState<string | null>(null);
+
+  const originalSourceUrl = editingVp?.source?.sourceUrl?.trim() ?? '';
+  const trimmedSourceUrl = editSourceUrl.trim();
+  const sourceUrlChanged = Boolean(trimmedSourceUrl && trimmedSourceUrl !== originalSourceUrl);
+  const { publishedAt: editPublishedAt, details: editDateDetails } = sourceUrlChanged ? replacementSourceDate : originalSourceDate;
+  const setSourceDate = sourceUrlChanged ? setReplacementSourceDate : setOriginalSourceDate;
+  const dateChanged = Boolean(editingVp && editPublishedAt !== (editingVp.sourcePublishedDate ?? formatDateShort(editingVp.publishedAt)));
+  const detailsChanged = Boolean(editingVp && !sameDateDetails(editDateDetails, editingVp.dateDetails));
+  const quoteChanged = Boolean(editingVp && changedText(editEvidenceQuote, editingVp.evidenceQuote));
+  const provenanceChanged = sourceUrlChanged || dateChanged || detailsChanged || quoteChanged;
+  const editSourceDateVerified = sourceVerificationForEdit(editingVp?.sourceDateVerified ?? false, provenanceChanged, sourceVerificationOverride);
+  const invalidateSourceConfirmation = () => {
+    setSourceVerificationOverride(previous => previous === true ? null : previous);
+    setConfirmReview(false);
+  };
+  // A publication confirmation applies only to the claim and result the editor saw.
+  const changeReviewField = <T extends string,>(next: T, previous: T, setValue: (value: T) => void) => {
+    if (changedText(next, previous)) setConfirmReview(false);
+    setValue(next);
+  };
 
   // Leader source management state
   const [newName, setNewName] = useState('');
@@ -153,7 +180,7 @@ export function AdminClipperView({
   const loadAllViewpoints = async () => {
     setVpsLoading(true);
     try {
-      const res = await apiGet<{ viewpoints: ViewpointRecord[] }>('/api/viewpoints', { fresh: true });
+      const res = await apiGet<{ viewpoints: ViewpointRecord[] }>('/api/admin/viewpoints', { fresh: true });
       setAllVps(res.viewpoints);
     } catch (err) {
       setCurateError(err instanceof Error ? err.message : '加载观点列表失败');
@@ -212,9 +239,10 @@ export function AdminClipperView({
 
   const openEditModal = (vp: ViewpointRecord) => {
     setEditingVp(vp);
-    setEditDateDetails(vp.dateDetails ?? {});
-    setEditPublishedAt(vp.sourcePublishedDate ?? formatDateShort(vp.publishedAt));
-    setEditSourceDateVerified(vp.sourceDateVerified);
+    const publishedAt = vp.sourcePublishedDate ?? formatDateShort(vp.publishedAt);
+    setOriginalSourceDate({ publishedAt, details: vp.dateDetails ?? {} });
+    setReplacementSourceDate({ publishedAt, details: {} });
+    setSourceVerificationOverride(null);
     setEditSummary(vp.summary);
     setEditEvidenceQuote(vp.evidenceQuote);
     setEditEvidenceTranslation(vp.evidenceTranslation ?? '');
@@ -232,6 +260,8 @@ export function AdminClipperView({
     setEditType(vp.viewpointType);
     setEditHorizon(vp.timeHorizon);
     setEditTargetYear(vp.targetYear ? String(vp.targetYear) : '');
+    setConfirmReview(false);
+    setWithdrawReview(false);
     setEditVerificationStatus(vp.verificationStatus ?? 'pending');
     setEditVerificationNote(vp.verificationNote ?? '');
     setEditVerificationEvidenceUrl(vp.verificationEvidenceUrl ?? '');
@@ -240,7 +270,7 @@ export function AdminClipperView({
 
   const openExistingViewpoint = async (id: string) => {
     try {
-      const { viewpoint } = await apiGet<{ viewpoint: ViewpointRecord }>(`/api/viewpoints/${id}`);
+      const { viewpoint } = await apiGet<{ viewpoint: ViewpointRecord }>(`/api/admin/viewpoints/${id}`, { fresh: true });
       setActiveTab('curate');
       openEditModal(viewpoint);
     } catch (err) {
@@ -258,34 +288,31 @@ export function AdminClipperView({
       const rawYear = editTargetYear.trim() ? Number(editTargetYear.trim()) : null;
       const parsedYear = rawYear !== null && Number.isInteger(rawYear) ? rawYear : null;
       const parsedTs = editTimestampSec.trim() ? Number(editTimestampSec.trim()) : null;
-      const trimmedSourceUrl = editSourceUrl.trim();
-      const sourceUrlChanged =
-        trimmedSourceUrl &&
-        trimmedSourceUrl !== (editingVp.source?.sourceUrl ?? '') &&
-        /^https?:\/\//i.test(trimmedSourceUrl);
-
-      const initialDateStr = editingVp.sourcePublishedDate ?? formatDateShort(editingVp.publishedAt);
-      const dateChanged = editPublishedAt !== initialDateStr;
-      const detailsChanged = JSON.stringify(editDateDetails) !== JSON.stringify(editingVp.dateDetails ?? {});
+      const publishing = !withdrawReview && confirmReview && editSourceDateVerified
+        && editType === 'prediction' && editVerificationStatus !== 'pending';
       await apiPatch(`/api/viewpoints/${editingVp.id}`, {
-        summary: editSummary.trim(),
+        ...(changedText(editSummary, editingVp.summary) ? { summary: editSummary.trim() } : {}),
         ...(dateChanged || detailsChanged || sourceUrlChanged ? { dateDetails: editDateDetails } : {}),
         ...(dateChanged ? { publishedAt: editPublishedAt } : {}),
-        sourceDateVerified: editSourceDateVerified,
-        evidenceQuote: editEvidenceQuote.trim(),
-        evidenceTranslation: editEvidenceTranslation.trim() || null,
-        sourceCitation: editSourceCitation.trim() || null,
-        videoTimestampSec: parsedTs !== null && !Number.isNaN(parsedTs) ? parsedTs : null,
-        screenshotUrl: editScreenshotUrl.trim() || null,
+        ...(provenanceChanged || editSourceDateVerified !== editingVp.sourceDateVerified
+          ? { sourceDateVerified: editSourceDateVerified } : {}),
+        ...(quoteChanged ? { evidenceQuote: editEvidenceQuote.trim() } : {}),
+        ...(changedText(editEvidenceTranslation, editingVp.evidenceTranslation) ? { evidenceTranslation: editEvidenceTranslation.trim() || null } : {}),
+        ...(changedText(editSourceCitation, editingVp.sourceCitation) ? { sourceCitation: editSourceCitation.trim() || null } : {}),
+        ...(parsedTs !== (editingVp.videoTimestampSec ?? null) ? { videoTimestampSec: parsedTs !== null && !Number.isNaN(parsedTs) ? parsedTs : null } : {}),
+        ...(changedText(editScreenshotUrl, editingVp.screenshotUrl) ? { screenshotUrl: editScreenshotUrl.trim() || null } : {}),
         ...(sourceUrlChanged ? { sourceUrl: trimmedSourceUrl, sourceEditScope: editSharedSource ? 'shared' : 'viewpoint' } : {}),
-        reasoningPremise: editPremise.trim() || null,
-        domainTag: editDomain,
-        viewpointType: editType,
-        timeHorizon: editHorizon,
-        targetYear: parsedYear,
-        verificationStatus: editVerificationStatus,
-        verificationNote: editVerificationNote.trim() || null,
-        verificationEvidenceUrl: editVerificationEvidenceUrl.trim() || null,
+        ...(changedText(editPremise, editingVp.reasoningPremise) ? { reasoningPremise: editPremise.trim() || null } : {}),
+        ...(editDomain !== editingVp.domainTag ? { domainTag: editDomain } : {}),
+        ...(editType !== editingVp.viewpointType ? { viewpointType: editType } : {}),
+        ...(editHorizon !== editingVp.timeHorizon ? { timeHorizon: editHorizon } : {}),
+        ...(parsedYear !== editingVp.targetYear ? { targetYear: parsedYear } : {}),
+        ...(publishing ? { confirmReview: true } : {}),
+        ...(withdrawReview ? { verificationStatus: 'pending' as const } : {
+          ...(publishing || editVerificationStatus !== editingVp.verificationStatus ? { verificationStatus: editVerificationStatus } : {}),
+          ...(publishing || changedText(editVerificationNote, editingVp.verificationNote) ? { verificationNote: editVerificationNote.trim() || null } : {}),
+          ...(publishing || changedText(editVerificationEvidenceUrl, editingVp.verificationEvidenceUrl) ? { verificationEvidenceUrl: editVerificationEvidenceUrl.trim() || null } : {}),
+        }),
       });
       setEditingVp(null);
       await loadAllViewpoints();
@@ -369,6 +396,10 @@ export function AdminClipperView({
       v.domainTag.toLowerCase().includes(q)
     );
   });
+  if (reviewFilter === 'due') {
+    const deadlines = new Map(filteredCurate.map((v) => [v.id, forecastTarget(v)?.endsOn ?? '']));
+    filteredCurate.sort((a, b) => deadlines.get(a.id)!.localeCompare(deadlines.get(b.id)!));
+  }
 
   return (
     <div className="space-y-6">
@@ -800,7 +831,7 @@ export function AdminClipperView({
                               <span
                                 className={`font-medium ${VERIFICATION_TEXT_COLORS[vp.verificationStatus]}`}
                               >
-                                {VERIFICATION_LABELS[vp.verificationStatus]}
+                                {vp.humanReviewed ? '' : '草稿 · '}{VERIFICATION_LABELS[vp.verificationStatus]}
                               </span>
                             </>
                           )}
@@ -1027,12 +1058,20 @@ export function AdminClipperView({
             <label className="flex flex-wrap gap-2 items-center text-xs">
               观点日期
               <input type="date" required value={editPublishedAt} onChange={(event) => {
-                setEditPublishedAt(event.target.value); setEditSourceDateVerified(false);
+                if (event.target.value !== editPublishedAt) invalidateSourceConfirmation();
+                const publishedAt = event.target.value;
+                setSourceDate(previous => ({ ...previous, publishedAt }));
               }} />
             </label>
-            <DateDetailsFields details={editDateDetails} onChange={next => { setEditDateDetails(next); setEditSourceDateVerified(false); }} />
+            <DateDetailsFields details={editDateDetails} onChange={next => {
+              if (!sameDateDetails(next, editDateDetails)) invalidateSourceConfirmation();
+              setSourceDate(previous => ({ ...previous, details: next }));
+            }} />
             <label className="block text-xs"><input type="checkbox" checked={editSourceDateVerified}
-              onChange={(event) => setEditSourceDateVerified(event.target.checked)} /> 已核对出处、原话和日期</label>
+              onChange={(event) => {
+                setSourceVerificationOverride(event.target.checked);
+                setConfirmReview(false);
+              }} /> 已核对出处、原话和日期</label>
             <label className="block space-y-1">
               <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
                 核心观点摘要（50字以内）
@@ -1040,7 +1079,7 @@ export function AdminClipperView({
               <textarea
                 rows={2}
                 value={editSummary}
-                onChange={(e) => setEditSummary(e.target.value)}
+                onChange={(e) => changeReviewField(e.target.value, editSummary, setEditSummary)}
                 className="w-full p-2.5 text-xs rounded-md bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100"
                 required
               />
@@ -1053,7 +1092,10 @@ export function AdminClipperView({
               <textarea
                 rows={3}
                 value={editEvidenceQuote}
-                onChange={(e) => { setEditSourceDateVerified(false); setEditEvidenceQuote(e.target.value); }}
+                onChange={(e) => {
+                  if (changedText(e.target.value, editEvidenceQuote)) invalidateSourceConfirmation();
+                  setEditEvidenceQuote(e.target.value);
+                }}
                 className="w-full p-2.5 text-xs leading-relaxed rounded-md bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100"
                 required
               />
@@ -1106,13 +1148,21 @@ export function AdminClipperView({
               <input
                 type="url"
                 value={editSourceUrl}
-                onChange={(e) => { setEditDateDetails({}); setEditSourceDateVerified(false); setEditSourceUrl(e.target.value); }}
+                onChange={(e) => {
+                  const nextUrl = e.target.value;
+                  if ((nextUrl.trim() || originalSourceUrl) !== (trimmedSourceUrl || originalSourceUrl)) {
+                    setReplacementSourceDate({ publishedAt: originalSourceDate.publishedAt, details: {} });
+                    setEditSharedSource(false);
+                    invalidateSourceConfirmation();
+                  }
+                  setEditSourceUrl(nextUrl);
+                }}
                 placeholder="https://..."
                 className="w-full h-9 px-2.5 text-xs font-mono rounded-md bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100"
               />
             </label>
 
-            {editingVp.source && editSourceUrl.trim() && editSourceUrl.trim() !== editingVp.source.sourceUrl && (
+            {editingVp.source && sourceUrlChanged && (
               <label className="flex items-center gap-2 text-xs">
                 <input type="checkbox" checked={editSharedSource} onChange={event => setEditSharedSource(event.target.checked)} />
                 同时修改共用该出处的其他引文，并将其标记为待核对
@@ -1184,7 +1234,7 @@ export function AdminClipperView({
               <input
                 type="text"
                 value={editPremise}
-                onChange={(e) => setEditPremise(e.target.value)}
+                onChange={(e) => changeReviewField(e.target.value, editPremise, setEditPremise)}
                 className="w-full h-9 px-2.5 text-xs rounded-md bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100"
               />
             </label>
@@ -1209,7 +1259,7 @@ export function AdminClipperView({
                 <span className="text-xs font-medium text-slate-700 dark:text-slate-300">性质</span>
                 <select
                   value={editType}
-                  onChange={(e) => setEditType(e.target.value as ViewpointType)}
+                  onChange={(e) => changeReviewField(e.target.value as ViewpointType, editType, setEditType)}
                   className="w-full h-9 px-2.5 text-xs rounded-md bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100"
                 >
                   {VIEWPOINT_TYPES.map((t) => (
@@ -1224,7 +1274,7 @@ export function AdminClipperView({
                 <span className="text-xs font-medium text-slate-700 dark:text-slate-300">年限维度</span>
                 <select
                   value={editHorizon}
-                  onChange={(e) => setEditHorizon(e.target.value as TimeHorizon)}
+                  onChange={(e) => changeReviewField(e.target.value as TimeHorizon, editHorizon, setEditHorizon)}
                   className="w-full h-9 px-2.5 text-xs rounded-md bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100"
                 >
                   {TIME_HORIZONS.map((h) => (
@@ -1240,7 +1290,7 @@ export function AdminClipperView({
                 <input
                   type="number"
                   value={editTargetYear}
-                  onChange={(e) => setEditTargetYear(e.target.value)}
+                  onChange={(e) => changeReviewField(e.target.value, editTargetYear, setEditTargetYear)}
                   disabled={editType !== 'prediction' && editHorizon === 'none'}
                   placeholder="2029"
                   className="w-full h-9 px-2.5 text-xs font-mono rounded-md bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 disabled:opacity-40"
@@ -1249,7 +1299,7 @@ export function AdminClipperView({
             </div>
 
             {/* Prediction Track Record Calibration Section */}
-            {editType === 'prediction' && <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-3">
+            {editType === 'prediction' && <fieldset disabled={withdrawReview} className="min-w-0 pt-3 border-t border-slate-200 dark:border-slate-800 space-y-3 disabled:opacity-50">
               <p className="text-xs font-semibold text-slate-800 dark:text-slate-200">
                 预测结果复盘
               </p>
@@ -1261,9 +1311,7 @@ export function AdminClipperView({
                   </span>
                   <select
                     value={editVerificationStatus}
-                    onChange={(e) =>
-                      setEditVerificationStatus(e.target.value as VerificationStatus)
-                    }
+                    onChange={(e) => changeReviewField(e.target.value as VerificationStatus, editVerificationStatus, setEditVerificationStatus)}
                     className="w-full h-9 px-2.5 text-xs rounded-md bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100"
                   >
                     {VERIFICATION_STATUSES.map((st) => (
@@ -1281,7 +1329,7 @@ export function AdminClipperView({
                   <input
                     type="url"
                     value={editVerificationEvidenceUrl}
-                    onChange={(e) => setEditVerificationEvidenceUrl(e.target.value)}
+                    onChange={(e) => changeReviewField(e.target.value, editVerificationEvidenceUrl, setEditVerificationEvidenceUrl)}
                     placeholder="https://..."
                     className="w-full h-9 px-2.5 text-xs font-mono rounded-md bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100"
                   />
@@ -1295,13 +1343,29 @@ export function AdminClipperView({
                 <textarea
                   rows={2}
                   value={editVerificationNote}
-                  onChange={(e) => setEditVerificationNote(e.target.value)}
+                  onChange={(e) => changeReviewField(e.target.value, editVerificationNote, setEditVerificationNote)}
                   placeholder="例如：截至 2026 Q3，公开财报与供应链数据显示..."
                   className="w-full p-2.5 text-xs rounded-md bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100"
                 />
               </label>
-              <p className="text-xs text-slate-500 dark:text-slate-400">新增或修改复盘结果时需填写核验说明和公开佐证链接。</p>
-            </div>}
+              {editType === 'prediction' && editVerificationStatus !== 'pending' && (
+                <label className="flex items-start gap-2 text-xs text-slate-700 dark:text-slate-200">
+                  <input type="checkbox" checked={confirmReview} disabled={!editSourceDateVerified}
+                    onChange={(event) => setConfirmReview(event.target.checked)} />
+                  我已核对原话与结果佐证，确认发布此次复盘结论。
+                </label>
+              )}
+              <p className="text-xs text-slate-500 dark:text-slate-400">先核对出处，再确认发布。修改预测内容、结论或佐证后，未重新确认的复盘仅保存为草稿。</p>
+            </fieldset>}
+            {hasPublishedReview && (
+              <label className="flex items-start gap-2 text-xs text-slate-700 dark:text-slate-200">
+                <input type="checkbox" checked={withdrawReview} onChange={(event) => {
+                  setWithdrawReview(event.target.checked);
+                  if (event.target.checked) setConfirmReview(false);
+                }} />
+                保存时撤回公开复盘。结论将从公开页面和信用榜移除，已有后台核验说明与链接不变。
+              </label>
+            )}
 
             {curateError && <p role="alert" className="text-xs text-red-700 dark:text-red-400">{curateError}</p>}
             <div className="flex justify-end gap-2 pt-2">

@@ -20,6 +20,7 @@ import { syncUpgradesData } from './seedUpgrades.ts';
 import { correctLegacySourceDates, syncVerifiedProvenance } from './seedProvenanceFix.ts';
 import { syncGlobalLeaders } from './seedGlobalLeaders.ts';
 import { syncLeaderCoreValuesAndSkills } from './leaderCoreValuesEnrichment.ts';
+import { existingSeedQuoteKeys, seedQuoteKey } from '../lib/viewpointSeedIdentity.ts';
 
 let seedPromise: Promise<void> | null = null;
 let seedCompleted = false;
@@ -118,17 +119,19 @@ async function syncResearchAndExtensions(): Promise<void> {
       id: atomicViewpoints.id,
       leaderId: atomicViewpoints.leaderId,
       evidenceQuote: atomicViewpoints.evidenceQuote,
+      originalQuoteFingerprint: atomicViewpoints.originalQuoteFingerprint,
       timeHorizon: atomicViewpoints.timeHorizon,
     })
     .from(atomicViewpoints);
 
-  const existingVpKeys = new Set(existingVps.map((v) => `${v.leaderId}::${v.evidenceQuote}`));
+  const existingVpKeys = existingSeedQuoteKeys(existingVps);
 
   const newVpRows = EXTENDED_VIEWPOINTS.map((v) => {
     const leaderRow = leaderByName.get(v.leaderName);
     if (!leaderRow) return null;
-    const dedupKey = `${leaderRow.id}::${v.evidenceQuote}`;
+    const dedupKey = seedQuoteKey(leaderRow.id, v.evidenceQuote);
     if (existingVpKeys.has(dedupKey)) return null;
+    existingVpKeys.add(dedupKey);
     return {
       leaderId: leaderRow.id,
       rawContentId: rawIdByKey.get(v.rawKey) ?? null,
@@ -243,6 +246,15 @@ export async function ensureDatabaseSeeded(): Promise<void> {
             ) then
               alter table atomic_viewpoints add column date_details jsonb;
             end if;
+            alter table atomic_viewpoints add column if not exists reviewed_by_uid text;
+            alter table atomic_viewpoints add column if not exists archived_review_suppressed boolean not null default false;
+            alter table atomic_viewpoints add column if not exists original_quote_fingerprint text;
+            alter table auto_crawl_runs add column if not exists leaders_failed integer not null default 0;
+            alter table auto_crawl_runs add column if not exists lookback_days integer not null default 1;
+            alter table auto_crawl_candidates add column if not exists content_verified boolean not null default false;
+            alter table auto_crawl_candidates add column if not exists hold_reason text;
+            update atomic_viewpoints set archived_review_suppressed = true
+              where reviewed_by_uid is not null and not archived_review_suppressed;
             if exists (
               select 1 from pg_constraint
               where conrelid = 'raw_contents'::regclass
@@ -262,7 +274,7 @@ export async function ensureDatabaseSeeded(): Promise<void> {
             end if;
           end $$;
         `);
-        await tx.update(atomicViewpoints).set({ sourceDateVerified: false })
+        await tx.update(atomicViewpoints).set({ sourceDateVerified: false, reviewedByUid: null, verifiedAt: null })
           .where(sql`${atomicViewpoints.rawContentId} is null and ${atomicViewpoints.sourceDateVerified}`);
       });
       const existing = await db.select({ id: leaders.id }).from(leaders).limit(1);

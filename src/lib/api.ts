@@ -152,15 +152,20 @@ export async function apiGet<T>(url: string, options?: ApiGetOptions): Promise<T
     if (!res.ok) {
       throw new Error((data as { error?: string }).error || `Request failed (${res.status})`);
     }
-    const doneAt = Date.now();
-    getCache.set(cacheKey, {
-      data,
-      cachedAt: doneAt,
-      expiresAt: doneAt + ttlMs,
-    });
-    trimClientCache();
     return data as T;
-  })().finally(() => {
+  })().then((data) => {
+    // An invalidated or superseded request must not repopulate the cache.
+    if (inflightGets.get(cacheKey) === requestPromise) {
+      const doneAt = Date.now();
+      getCache.set(cacheKey, {
+        data,
+        cachedAt: doneAt,
+        expiresAt: doneAt + ttlMs,
+      });
+      trimClientCache();
+    }
+    return data;
+  }).finally(() => {
     if (inflightGets.get(cacheKey) === requestPromise) {
       inflightGets.delete(cacheKey);
     }
@@ -174,6 +179,7 @@ function isReadOnlyPost(url: string): boolean {
   return (
     url.startsWith('/api/rag/') ||
     url.startsWith('/api/horizon-synthesis') ||
+    /^\/api\/viewpoints\/[^/]+\/verify-outcome$/.test(url) ||
     url.startsWith('/api/clipper/source/analyze') ||
     url.startsWith('/api/clipper/source/preview') ||
     url.startsWith('/api/clipper/source/transcribe') ||

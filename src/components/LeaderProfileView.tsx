@@ -13,14 +13,17 @@ import {
   Search,
   Star,
 } from 'lucide-react';
-import { apiGet, apiPost, getCachedApiGet, invalidateApiCache } from '../lib/api.ts';
+import { apiGet, apiPost, getCachedApiGet } from '../lib/api.ts';
 import { LEADER_CATEGORIES } from '../lib/constants.ts';
 import { matchesLeaderQuery } from '../lib/leaderSearch.ts';
 import {
+  forecastResearchNotice,
   formatDateShort,
   PLATFORM_LABELS,
   predictionReviewStatus,
   VIEWPOINT_TYPE_LABELS,
+  type ForecastResearchNotice,
+  type ForecastResearchPreview,
 } from '../lib/format.ts';
 import { localizeCategory, localizeDomain, useLanguage } from '../context/LanguageContext.tsx';
 import { useResearchWorkspace } from '../context/ResearchWorkspaceContext.tsx';
@@ -52,7 +55,7 @@ export function LeaderProfileView({
   onStartPk,
   onChatWithLeader,
 }: LeaderProfileViewProps) {
-  const { isLeaderFollowed, toggleLeaderFollow, openSaveToNotebook } = useResearchWorkspace();
+  const { isLeaderFollowed, watchlistLoaded, toggleLeaderFollow, openSaveToNotebook } = useResearchWorkspace();
   const { lang, t } = useLanguage();
   const [category, setCategory] = useState<string>('全部人物');
   const [search, setSearch] = useState('');
@@ -67,7 +70,7 @@ export function LeaderProfileView({
   const [evolutionDomain, setEvolutionDomain] = useState<string>('');
   const [roadmapMode, setRoadmapMode] = useState<'future' | 'archive'>('future');
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
-  const [verifyNotices, setVerifyNotices] = useState<Record<string, { tone: 'error' | 'info'; message: string }>>({});
+  const [verifyNotices, setVerifyNotices] = useState<Record<string, ForecastResearchNotice>>({});
 
   useEffect(() => {
     setRoadmapMode('future');
@@ -113,7 +116,7 @@ export function LeaderProfileView({
   }, [selectedLeaderId]);
 
   async function handleVerifyEntry(viewpointId: string) {
-    if (!selectedLeaderId) return;
+    if (!selectedLeaderId || verifyingId) return;
     setVerifyingId(viewpointId);
     setVerifyNotices((prev) => {
       const next = { ...prev };
@@ -121,37 +124,16 @@ export function LeaderProfileView({
       return next;
     });
     try {
-      const res = await apiPost<{
-        viewpoint: ViewpointRecord;
-        verification: { status: string; note: string; evidenceUrl: string | null };
-        persisted: boolean;
-      }>(`/api/viewpoints/${viewpointId}/verify-outcome`, {});
-      if (res.persisted) {
-        invalidateApiCache('/api/daily-briefing');
-        invalidateApiCache('/api/leaderboard/credibility');
-        invalidateApiCache('/api/horizon-matrix');
-        invalidateApiCache('/api/viewpoints');
-        const refreshed = await apiGet<LeaderProfileResponse>(
-          `/api/leaders/${encodeURIComponent(selectedLeaderId)}`,
-          { fresh: true }
-        );
-        setProfile(refreshed);
-        setVerifyNotices((prev) => ({
-          ...prev,
-          [viewpointId]: { tone: 'info', message: '已联网完成核验并写入最新进展。' },
-        }));
-      } else {
-        setVerifyNotices((prev) => ({
-          ...prev,
-          [viewpointId]: { tone: 'info', message: `暂未检索到可落库的定论进展：${res.verification.note}` },
-        }));
-      }
+      const { verification } = await apiPost<{ verification: ForecastResearchPreview }>(
+        `/api/viewpoints/${viewpointId}/verify-outcome`, {}
+      );
+      setVerifyNotices((prev) => ({ ...prev, [viewpointId]: forecastResearchNotice(verification, lang) }));
     } catch (err) {
       setVerifyNotices((prev) => ({
         ...prev,
         [viewpointId]: {
           tone: 'error',
-          message: err instanceof Error ? err.message : '联网核验失败，请稍后重试',
+          message: err instanceof Error ? err.message : t('AI 检索失败，请稍后重试', 'AI search failed. Try again later.'),
         },
       }));
     } finally {
@@ -244,7 +226,7 @@ export function LeaderProfileView({
                 role="button"
                 tabIndex={0}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
+                  if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
                     e.preventDefault();
                     onSelectLeader(leader.id);
                   }
@@ -274,6 +256,8 @@ export function LeaderProfileView({
 
                     <button
                       type="button"
+                      disabled={!watchlistLoaded}
+                      aria-pressed={followed}
                       onClick={(e) => {
                         e.stopPropagation();
                         void toggleLeaderFollow(leader.id);
@@ -410,6 +394,9 @@ export function LeaderProfileView({
 
             <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto shrink-0">
               <button
+                type="button"
+                disabled={!watchlistLoaded}
+                aria-pressed={isLeaderFollowed(profile.leader.id)}
                 onClick={() => void toggleLeaderFollow(profile.leader.id)}
                 className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
                   isLeaderFollowed(profile.leader.id)
@@ -519,6 +506,7 @@ export function LeaderProfileView({
                           onSelectEvidence={onSelectEvidence}
                           asOf={profile.forecastTimeline.asOf}
                           onVerify={handleVerifyEntry}
+                          verificationBusy={verifyingId !== null}
                           verifying={verifyingId === entry.viewpoint.id}
                           verifyNotice={verifyNotices[entry.viewpoint.id]}
                         />
@@ -543,6 +531,7 @@ export function LeaderProfileView({
                           onSelectEvidence={onSelectEvidence}
                           asOf={profile.forecastTimeline.asOf}
                           onVerify={handleVerifyEntry}
+                          verificationBusy={verifyingId !== null}
                           verifying={verifyingId === entry.viewpoint.id}
                           verifyNotice={verifyNotices[entry.viewpoint.id]}
                         />
@@ -566,7 +555,7 @@ export function LeaderProfileView({
                 </p>
               </div>
               <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                有佐证 {profile.trackRecord.totalCalibrated} 条 · 待补证据 {profile.trackRecord.calibratedViewpoints.length - profile.trackRecord.totalCalibrated} 条
+                已复盘 {profile.trackRecord.totalCalibrated} 条 · 尚无复盘结论 {profile.trackRecord.pending} 条
               </span>
             </div>
 

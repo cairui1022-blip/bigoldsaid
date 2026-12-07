@@ -22,8 +22,10 @@ interface AdminPortalShellProps {
   onNavigateUserApp: (chatLeaderId?: string) => void;
 }
 
+type AdminMode = 'env' | 'claimed' | 'unclaimed' | 'disabled';
+
 interface AdminAuthStatus {
-  mode: 'env' | 'claimed' | 'unclaimed';
+  mode: AdminMode;
   authenticatedAsAdmin: boolean;
 }
 
@@ -46,7 +48,7 @@ export function AdminPortalShell({
   const { lang, toggleLang, t } = useLanguage();
 
   const [statusLoading, setStatusLoading] = useState(true);
-  const [adminMode, setAdminMode] = useState<'env' | 'claimed' | 'unclaimed'>('claimed');
+  const [adminMode, setAdminMode] = useState<AdminMode>('claimed');
   const [passcode, setPasscode] = useState('');
   const [confirmPasscode, setConfirmPasscode] = useState('');
   const [localError, setLocalError] = useState<string | null>(null);
@@ -215,14 +217,20 @@ export function AdminPortalShell({
               </p>
             </div>
 
+            {adminMode === 'disabled' ? (
+              <p role="status" className="text-xs text-amber-700 dark:text-amber-300">
+                {t('未启用口令登录。请联系部署者配置管理员口令，或使用已获授权的 Google 账号。', 'Passcode sign-in is disabled. Ask your deployer to configure it, or use an authorized Google account.')}
+              </p>
+            ) : (
             <form onSubmit={handlePasscodeSubmit} className="space-y-3.5">
               <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                <label htmlFor="admin-passcode" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                   {adminMode === 'unclaimed'
                     ? t('设置管理员密码（至少 8 位）', 'New Admin Password (8+ chars)')
                     : t('管理员口令 / 密码', 'Admin Passcode')}
                 </label>
                 <input
+                  id="admin-passcode"
                   type="password"
                   required
                   minLength={adminMode === 'unclaimed' ? 8 : 1}
@@ -235,10 +243,11 @@ export function AdminPortalShell({
 
               {adminMode === 'unclaimed' && (
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  <label htmlFor="admin-passcode-confirm" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                     {t('确认管理员密码', 'Confirm Password')}
                   </label>
                   <input
+                    id="admin-passcode-confirm"
                     type="password"
                     required
                     minLength={8}
@@ -248,12 +257,6 @@ export function AdminPortalShell({
                     className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-slate-900/20 dark:focus:ring-slate-100/20"
                   />
                 </div>
-              )}
-
-              {(localError || authError) && (
-                <p className="text-xs text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 rounded-md px-3 py-2">
-                  {localError || authError}
-                </p>
               )}
 
               <button
@@ -267,6 +270,11 @@ export function AdminPortalShell({
                   : t('验证并进入管理端', 'Unlock Admin Console')}
               </button>
             </form>
+            )}
+
+            {(localError || authError) && (
+              <p role="alert" className="text-xs text-red-600 dark:text-red-400">{localError || authError}</p>
+            )}
 
             <div className="relative flex items-center">
               <div className="flex-1 border-t border-slate-200 dark:border-slate-800" />

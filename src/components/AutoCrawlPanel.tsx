@@ -41,6 +41,7 @@ interface AutoCrawlConfig {
   roundRobinOffset: number;
   lastScheduledDate: string | null;
   focusLeaderIds: string[];
+  defaultsVersion?: number;
 }
 
 interface AutoCrawlLeaderLog {
@@ -61,6 +62,8 @@ interface AutoCrawlRunRecord {
   mode: PublishMode | string;
   status: 'running' | 'completed' | 'failed' | string;
   leadersScanned: number;
+  leadersFailed?: number;
+  lookbackDays?: number;
   itemsDiscovered: number;
   itemsPublished: number;
   itemsQueued: number;
@@ -87,6 +90,8 @@ interface AutoCrawlCandidateRecord {
   sourceTitle: string;
   sourceUrl: string;
   urlVerified: boolean;
+  contentVerified?: boolean;
+  holdReason?: string | null;
   publishedAt: string;
   summary: string;
   evidenceQuote: string;
@@ -123,6 +128,17 @@ function formatDateTimeBeijing(iso: string | null | undefined): string {
   return `${utc8.toISOString().slice(0, 10)} ${utc8.toISOString().slice(11, 16)}`;
 }
 
+const HOLD_REASON_LABELS: Record<string, string> = {
+  source_unreadable: '原文打不开（登录墙 / 反爬 / 死链）',
+  quote_not_found: '页面里找不到这段原话',
+  date_mismatch: '原文日期不在采集窗口内',
+};
+
+function holdReasonLabel(reason: string | null | undefined): string {
+  if (!reason) return '等待人工确认';
+  return HOLD_REASON_LABELS[reason] ?? reason;
+}
+
 export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) {
   const [state, setState] = useState<AutoCrawlDashboardState | null>(null);
   const [loading, setLoading] = useState(true);
@@ -131,7 +147,7 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
 
   // Config draft fields
   const [enabled, setEnabled] = useState(true);
-  const [publishMode, setPublishMode] = useState<PublishMode>('review_queue');
+  const [publishMode, setPublishMode] = useState<PublishMode>('auto_publish');
   const [scheduleHourUtc8, setScheduleHourUtc8] = useState(8);
   const [leadersPerRun, setLeadersPerRun] = useState(6);
   const [lookbackDays, setLookbackDays] = useState(1);
@@ -180,8 +196,10 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
           }
           setNotice(
             latestRun
-              ? `本轮抓取已完成：扫描 ${latestRun.leadersScanned} 位大佬，发现 ${latestRun.itemsDiscovered} 条，直出 ${latestRun.itemsPublished} 条，入待审队列 ${latestRun.itemsQueued} 条，去重 ${latestRun.itemsDeduplicated} 条。`
-              : '本轮自动抓取已完成。'
+              ? `本轮抓取结束：成功检索 ${latestRun.leadersScanned} 位大佬${
+                  (latestRun.leadersFailed ?? 0) > 0 ? `，${latestRun.leadersFailed} 位检索失败` : ''
+                }，发现 ${latestRun.itemsDiscovered} 条，已更新 ${latestRun.itemsPublished} 条，待核验 ${latestRun.itemsQueued} 条，去重 ${latestRun.itemsDeduplicated} 条。`
+              : '本轮自动抓取已结束。'
           );
         }
         wasRunningRef.current = res.isRunning;
@@ -252,8 +270,8 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
       wasRunningRef.current = true;
       setNotice(
         `已启动即时联网采集（目标 ${res.targetLeaderCount} 位大佬，模式：${
-          res.mode === 'auto_publish' ? '自动直出' : '先审后发'
-        }），正在实时检索并校验来源链接…`
+          res.mode === 'auto_publish' ? '抓取即更新' : '先审后发'
+        }），正在实时检索并打开原文核对原话与日期…`
       );
       await loadStatus(true);
     } catch (err) {
@@ -273,7 +291,7 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
         {}
       );
       if (res.status === 'published') {
-        setNotice('已审核通过并正式写入核心观点库。');
+        setNotice('已人工确认上线，正式写入核心观点库。');
         onDataChanged();
       } else {
         setNotice('该条观点与库内已有原声高度重复，已自动去重归档。');
@@ -295,7 +313,7 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
         `/api/admin/auto-crawl/candidates/${candidateId}/reject`,
         {}
       );
-      setNotice('已驳回并移出待审核队列。');
+      setNotice('已驳回并移出待核验队列。');
       await loadStatus(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : '驳回条目失败');
@@ -401,23 +419,23 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
             当前默认入库模式
           </div>
           <div className="mt-1.5 text-sm font-semibold text-slate-900 dark:text-slate-100">
-            {state?.config.publishMode === 'auto_publish' ? '自动直出上线' : '先审后发（审核队列）'}
+            {state?.config.publishMode === 'review_queue' ? '先审后发（人工确认）' : '抓取即更新（原文核对通过）'}
           </div>
           <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-            每轮轮询 {state?.config.leadersPerRun ?? 6} 位 · 回溯近 {state?.config.lookbackDays ?? 7} 天
+            每轮轮询 {state?.config.leadersPerRun ?? 10} 位 · 回溯近 {state?.config.lookbackDays ?? 1} 天起（按轮询周期自动加长）
           </div>
         </div>
 
         <div className="p-4 rounded-lg bg-white dark:bg-[#11141B] border border-slate-200 dark:border-slate-800">
           <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-            待人工审核队列
+            待核验队列
           </div>
           <div className="mt-1.5 text-xl font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100">
             {state?.pendingCandidates.length ?? 0}
             <span className="text-xs font-normal text-slate-500 dark:text-slate-400 ml-1">条</span>
           </div>
           <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-            均已完成链接可达性校验与去重
+            原文没核对上的条目留在这里，不会自动上线
           </div>
         </div>
 
@@ -474,10 +492,10 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-xs font-semibold text-blue-900 dark:text-blue-200">
               <Loader2 className="w-4 h-4 animate-spin text-blue-600 dark:text-blue-400" />
-              正在联网检索各大新闻、官方博客与社媒原声并校验链接…
+              正在联网检索各大新闻、官方博客与社媒原声，并逐条打开原文核对原话与日期…
             </div>
             <span className="text-[11px] font-mono text-blue-700 dark:text-blue-300">
-              模式：{activeRun.mode === 'auto_publish' ? '自动直出' : '先审后发'}
+              模式：{activeRun.mode === 'auto_publish' ? '抓取即更新' : '先审后发'}
             </span>
           </div>
           <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 text-xs font-mono">
@@ -490,11 +508,11 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
               <span className="font-semibold text-slate-900 dark:text-slate-100">{activeRun.itemsDiscovered}</span>
             </div>
             <div className="px-2.5 py-1.5 rounded bg-white/80 dark:bg-slate-900/70 border border-blue-100 dark:border-blue-900/40">
-              <span className="text-[10px] text-slate-500 block">直出上线</span>
+              <span className="text-[10px] text-slate-500 block">核对通过直发</span>
               <span className="font-semibold text-emerald-700 dark:text-emerald-400">{activeRun.itemsPublished}</span>
             </div>
             <div className="px-2.5 py-1.5 rounded bg-white/80 dark:bg-slate-900/70 border border-blue-100 dark:border-blue-900/40">
-              <span className="text-[10px] text-slate-500 block">进入待审</span>
+              <span className="text-[10px] text-slate-500 block">进入待核验</span>
               <span className="font-semibold text-blue-700 dark:text-blue-400">{activeRun.itemsQueued}</span>
             </div>
             <div className="px-2.5 py-1.5 rounded bg-white/80 dark:bg-slate-900/70 border border-blue-100 dark:border-blue-900/40">
@@ -502,7 +520,7 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
               <span className="font-semibold text-slate-600 dark:text-slate-300">{activeRun.itemsDeduplicated}</span>
             </div>
             <div className="px-2.5 py-1.5 rounded bg-white/80 dark:bg-slate-900/70 border border-blue-100 dark:border-blue-900/40">
-              <span className="text-[10px] text-slate-500 block">链接失效拦截</span>
+              <span className="text-[10px] text-slate-500 block">过期/死链拦截</span>
               <span className="font-semibold text-amber-700 dark:text-amber-400">{activeRun.itemsRejected}</span>
             </div>
           </div>
@@ -523,7 +541,7 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
                 每日定时联网采集配置
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                按北京时间每日自动联网巡检公开新闻、官方博客、X/微博、访谈与论文，自动解析原声、校验链接并去重。
+                按北京时间每日自动联网巡检公开新闻、官方博客、X/微博、访谈与论文，自动解析原声、打开原文核对原话与日期并去重；核对通过即直接更新首页。
               </p>
             </div>
 
@@ -553,28 +571,6 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <button
                 type="button"
-                onClick={() => setPublishMode('review_queue')}
-                className={`text-left p-3.5 rounded-lg border transition-colors ${
-                  publishMode === 'review_queue'
-                    ? 'border-slate-900 dark:border-blue-500 bg-slate-50 dark:bg-blue-950/20'
-                    : 'border-slate-200 dark:border-slate-800 hover:bg-slate-50/70 dark:hover:bg-slate-900/50'
-                }`}
-              >
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                    先审后发（推荐）
-                  </span>
-                  {publishMode === 'review_queue' && (
-                    <Check className="w-3.5 h-3.5 text-slate-900 dark:text-blue-400" />
-                  )}
-                </div>
-                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
-                  抓取结果进入下方待审核队列，管理员核对原声与链接后一键通过上线。
-                </p>
-              </button>
-
-              <button
-                type="button"
                 onClick={() => setPublishMode('auto_publish')}
                 className={`text-left p-3.5 rounded-lg border transition-colors ${
                   publishMode === 'auto_publish'
@@ -584,14 +580,36 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
               >
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                    自动直出上线
+                    抓取即更新（默认）
                   </span>
                   {publishMode === 'auto_publish' && (
                     <Check className="w-3.5 h-3.5 text-slate-900 dark:text-blue-400" />
                   )}
                 </div>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
-                  通过链接可达性校验与语义去重后，自动写入主库并在首页实时生效。
+                  抓到就写入主库、首页即时生效，无需人工点通过。仍会打开原文核对原话与日期，核对不上的转入下方待核验队列。
+                </p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setPublishMode('review_queue')}
+                className={`text-left p-3.5 rounded-lg border transition-colors ${
+                  publishMode === 'review_queue'
+                    ? 'border-slate-900 dark:border-blue-500 bg-slate-50 dark:bg-blue-950/20'
+                    : 'border-slate-200 dark:border-slate-800 hover:bg-slate-50/70 dark:hover:bg-slate-900/50'
+                }`}
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                    先审后发（临时回退用）
+                  </span>
+                  {publishMode === 'review_queue' && (
+                    <Check className="w-3.5 h-3.5 text-slate-900 dark:text-blue-400" />
+                  )}
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
+                  全部抓取结果都先留在队列里，管理员逐条确认后才上线。适合需要人工把关的一段时间。
                 </p>
               </button>
             </div>
@@ -765,10 +783,10 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
               className="w-full h-9 px-2.5 text-xs rounded-md bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100"
             >
               <option value="default">
-                跟随默认设置（{publishMode === 'auto_publish' ? '自动直出上线' : '先审后发'}）
+                跟随默认设置（{publishMode === 'auto_publish' ? '抓取即更新' : '先审后发'}）
               </option>
-              <option value="review_queue">仅本次：先审后发（入待审核队列）</option>
-              <option value="auto_publish">仅本次：自动直出（校验通过直接上线）</option>
+              <option value="review_queue">仅本次：先审后发（全部进待核验队列）</option>
+              <option value="auto_publish">仅本次：抓取即更新（原文核对通过直接上线）</option>
             </select>
           </label>
 
@@ -861,7 +879,11 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
           <div className="text-[11px] text-slate-500 dark:text-slate-400 space-y-1 pt-1">
             <div className="flex items-center gap-1.5">
               <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
-              自动解析真实落地链接并拦截死链/无效跳转
+              逐条打开原文核对原话与日期，核对通过才自动上线
+            </div>
+            <div className="flex items-center gap-1.5">
+              <Globe className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+              自动解析真实落地链接，拦截死链与窗口外过期内容
             </div>
             <div className="flex items-center gap-1.5">
               <Sparkles className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
@@ -871,18 +893,18 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
         </div>
       </div>
 
-      {/* Pending Review Queue */}
+      {/* Pending Verification Queue */}
       <div className="rounded-lg bg-white dark:bg-[#11141B] border border-slate-200 dark:border-slate-800 overflow-hidden">
         <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              待审核自动采集队列
+              待核验队列（人工确认）
               <span className="ml-2 text-xs font-mono font-normal text-slate-500 dark:text-slate-400">
                 ({state?.pendingCandidates.length ?? 0} 条待处理)
               </span>
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              「先审后发」模式下抓取到的新动态会先暂存于此，核验原声与外链无误后可单条或批量写入主库。
+              默认「抓取即更新」：原文核对通过的已自动上线，无需人工点通过。这里只留核对不上的条目（原文打不开 / 找不到原话 / 日期不符）以及「先审后发」模式的抓取结果，请打开来源人工确认后再上线。
             </p>
           </div>
 
@@ -892,20 +914,21 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
               disabled={approvingAll}
               onClick={() => void handleApproveAll()}
               className="inline-flex items-center gap-1.5 px-3.5 h-8 text-xs font-medium rounded-md bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-50 transition-colors"
+              title="以人工判断为准，跳过自动核验结果，全部写入主库"
             >
               {approvingAll ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
               ) : (
                 <CheckCheck className="w-3.5 h-3.5" />
               )}
-              全部通过上线 ({state?.pendingCandidates.length})
+              人工确认全部上线 ({state?.pendingCandidates.length})
             </button>
           )}
         </div>
 
         {!state || state.pendingCandidates.length === 0 ? (
           <div className="px-5 py-10 text-center text-xs text-slate-500 dark:text-slate-400">
-            当前暂无待审核条目。点击上方「一键立即抓取」或等待每日定时任务运行，新采集到的动态将在此呈现。
+            当前没有待核验条目：原文核对通过的新动态已直接更新到首页，只有核对不上的才会留在这里等人工确认。
           </div>
         ) : (
           <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
@@ -979,7 +1002,7 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
                         ) : (
                           <Check className="w-3.5 h-3.5" />
                         )}
-                        通过并上线
+                        人工确认上线
                       </button>
                     </div>
                   </div>
@@ -1023,12 +1046,17 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
 
                     <span
                       className={`font-mono ${
-                        cand.urlVerified
+                        cand.contentVerified
                           ? 'text-emerald-700 dark:text-emerald-400'
                           : 'text-amber-700 dark:text-amber-400'
                       }`}
+                      title={
+                        cand.contentVerified
+                          ? '已打开原文逐字核对到这段原话与日期'
+                          : '自动核验未通过，请打开左侧来源链接人工确认'
+                      }
                     >
-                      {cand.urlVerified ? '链接已验证可达' : '来源检索链接'}
+                      {cand.contentVerified ? '原文核对通过' : holdReasonLabel(cand.holdReason)}
                     </span>
                   </div>
                 </div>
@@ -1056,15 +1084,23 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
         ) : (
           <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
             {state.runs.map((run) => {
+              const failedLeaders = run.leadersFailed ?? 0;
+              const partialFailure = run.status === 'completed' && failedLeaders > 0;
               const statusText =
                 run.status === 'completed'
-                  ? '已完成'
+                  ? partialFailure
+                    ? '部分失败'
+                    : '已完成'
                   : run.status === 'running'
                     ? '执行中'
-                    : '异常中止';
+                    : run.status === 'failed'
+                      ? '采集失败'
+                      : '异常中止';
               const statusColor =
                 run.status === 'completed'
-                  ? 'text-emerald-700 dark:text-emerald-400'
+                  ? partialFailure
+                    ? 'text-amber-700 dark:text-amber-400'
+                    : 'text-emerald-700 dark:text-emerald-400'
                   : run.status === 'running'
                     ? 'text-blue-700 dark:text-blue-400'
                     : 'text-rose-700 dark:text-rose-400';
@@ -1081,19 +1117,27 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
                         {run.trigger === 'scheduled' ? '每日定时' : '手动触发'}
                       </span>
                       <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                        · {run.mode === 'auto_publish' ? '自动直出' : '先审后发'}
+                        · {run.mode === 'auto_publish' ? '抓取即更新' : '先审后发'}
                       </span>
+                      {typeof run.lookbackDays === 'number' && run.lookbackDays > 0 && (
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                          · 回溯 {run.lookbackDays} 天
+                        </span>
+                      )}
                       <span className={`text-[11px] font-medium ${statusColor}`}>{statusText}</span>
                     </div>
 
                     <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-400">
-                      <span>人物 {run.leadersScanned}</span>
+                      <span>成功检索 {run.leadersScanned}</span>
+                      {failedLeaders > 0 && (
+                        <span className="text-rose-700 dark:text-rose-400">失败 {failedLeaders}</span>
+                      )}
                       <span>发现 {run.itemsDiscovered}</span>
                       <span className="text-emerald-700 dark:text-emerald-400">
-                        直出 {run.itemsPublished}
+                        已更新 {run.itemsPublished}
                       </span>
                       <span className="text-blue-700 dark:text-blue-400">
-                        待审 {run.itemsQueued}
+                        待核验 {run.itemsQueued}
                       </span>
                       <span>去重 {run.itemsDeduplicated}</span>
                       <span>拦截 {run.itemsRejected}</span>
@@ -1123,8 +1167,8 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
                             ) : (
                               <div className="font-mono text-slate-500 dark:text-slate-400 flex flex-wrap gap-2">
                                 <span>发现 {d.discovered}</span>
-                                <span>直出 {d.published}</span>
-                                <span>待审 {d.queued}</span>
+                                <span>已更新 {d.published}</span>
+                                <span>待核验 {d.queued}</span>
                                 <span>去重 {d.deduplicated}</span>
                                 <span>拦截 {d.rejected}</span>
                               </div>

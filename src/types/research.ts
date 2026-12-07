@@ -111,6 +111,8 @@ export interface ViewpointRecord {
   verificationNote: string | null;
   verificationEvidenceUrl: string | null;
   verifiedAt: string | null;
+  humanReviewed?: boolean;
+  archivedReviewSuppressed?: boolean;
   createdAt: string;
   publishedAt: string;
   sourceDateVerified: boolean;
@@ -404,6 +406,9 @@ export interface DailyBriefingResponse {
     scheduleHourUtc8: number;
     lastRunAt: string | null;
     lastRunPublished: number;
+    lastRunStatus: string | null;
+    lastRunFailedLeaders: number;
+    lastPublishedAt: string | null;
   };
 }
 
@@ -452,4 +457,3 @@ export interface CredibilityLeaderboardResponse {
   };
   entries: LeaderCredibilityEntry[];
 }
-

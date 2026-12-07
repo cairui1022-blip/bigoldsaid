@@ -1,10 +1,13 @@
 import { ExternalLink, Loader2, RefreshCw } from 'lucide-react';
+import { useLanguage } from '../context/LanguageContext.tsx';
 import { manualPublicSourceUrl, publicEvidenceUrl } from '../lib/sourceEvidence.ts';
 import {
   FORECAST_CLAIM_LABELS,
   forecastOrigin,
+  forecastResearchInput,
   type ForecastEntry,
 } from '../lib/forecastTimeline.ts';
+import type { ForecastResearchNotice } from '../lib/format.ts';
 import type { ViewpointRecord } from '../types/research.ts';
 import { LeaderAvatar } from './LeaderAvatar.tsx';
 
@@ -36,6 +39,7 @@ export function ForecastEntryCard({
   onSelectEvidence,
   onOpenLeader,
   onVerify,
+  verificationBusy,
   verifying,
   verifyNotice,
 }: {
@@ -44,9 +48,11 @@ export function ForecastEntryCard({
   onSelectEvidence: (viewpoint: ViewpointRecord) => void;
   onOpenLeader?: (id: string) => void;
   onVerify?: (viewpointId: string) => Promise<void>;
+  verificationBusy?: boolean;
   verifying?: boolean;
-  verifyNotice?: { tone: 'error' | 'info'; message: string };
+  verifyNotice?: ForecastResearchNotice;
 }) {
+  const { t } = useLanguage();
   const { viewpoint, target, claimType, scope, progress } = entry;
   const origin = !manualPublicSourceUrl(viewpoint.source?.sourceUrl)
     ? null
@@ -63,9 +69,7 @@ export function ForecastEntryCard({
         ? '目标期进行中'
         : '目标期未开始';
 
-  const canVerifyOutcome = Boolean(
-    onVerify && target && (timeState === '目标期已过' || timeState === '目标期进行中')
-  );
+  const canVerifyOutcome = Boolean(onVerify && forecastResearchInput(viewpoint, asOf));
   const safeProgressUrl = progress ? publicEvidenceUrl(progress.url)?.toString() ?? null : null;
 
   return (
@@ -148,7 +152,7 @@ export function ForecastEntryCard({
         )}
 
         {/* Verification Result Strip (unboxed, hairline-separated when present) */}
-        {target && (progress || timeState === '目标期已过') && (
+        {(progress || timeState === '目标期已过') && (
           <div className="pt-2 border-t border-slate-100 dark:border-slate-800/80 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
             <span className={`font-semibold ${progressTextTone(progress?.label)}`}>
               {progress?.label ?? '结果待核'}
@@ -198,19 +202,19 @@ export function ForecastEntryCard({
           {canVerifyOutcome && (
             <button
               type="button"
-              disabled={verifying}
+              disabled={verificationBusy || verifying}
               onClick={() => void onVerify?.(viewpoint.id)}
               className="inline-flex items-center gap-1 font-medium text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 disabled:cursor-wait disabled:opacity-60"
             >
               {verifying ? (
                 <>
                   <Loader2 className="w-3 h-3 animate-spin" />
-                  全网检索核验中…
+                  {t('检索线索中…', 'Searching for evidence…')}
                 </>
               ) : (
                 <>
                   <RefreshCw className="w-3 h-3" />
-                  {progress ? '重新联网核验' : '联网核验结果'}
+                  {progress ? t('重新检索线索', 'Search for more evidence') : t('AI 检索核验线索', 'Find evidence with AI')}
                 </>
               )}
             </button>
@@ -227,6 +231,9 @@ export function ForecastEntryCard({
             }`}
           >
             {verifyNotice.message}
+            {verifyNotice.sourceUrl && (
+              <> <a href={verifyNotice.sourceUrl} target="_blank" rel="noopener noreferrer" className="text-blue-700 underline dark:text-blue-400">{t('查看候选佐证', 'View candidate evidence')}</a></>
+            )}
           </p>
         )}
       </div>

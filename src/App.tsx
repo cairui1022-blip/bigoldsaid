@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Activity,
   Award,
@@ -63,7 +63,7 @@ const NAV_GROUPS: Array<{
     groupZh: '推演与沉淀',
     groupEn: 'Synthesis',
     items: [
-      { id: 'chat', labelZh: '对话与圆桌', labelEn: 'Leader Chat', icon: MessageSquare },
+      { id: 'chat', labelZh: 'AI 推演与圆桌', labelEn: 'AI Analysis & Roundtable', icon: MessageSquare },
       { id: 'notebooks', labelZh: '个人研报本', labelEn: 'Notebooks', icon: BookMarked },
       { id: 'rag', labelZh: '跨大佬问答', labelEn: 'Ask Leaders', icon: Search },
     ],
@@ -71,6 +71,11 @@ const NAV_GROUPS: Array<{
 ];
 
 const NAV_ITEMS = NAV_GROUPS.flatMap((g) => g.items);
+
+function tabFromLocation(): NavTab {
+  const param = new URLSearchParams(window.location.search).get('tab');
+  return NAV_ITEMS.find(item => item.id === param)?.id ?? 'pulse';
+}
 
 function RootRouter() {
   const [pathname, setPathname] = useState<string>(() =>
@@ -144,22 +149,82 @@ function WorkspaceShell({
 }: WorkspaceShellProps) {
   const { user, openAuthModal, signOutUser, authError } = useAuth();
   const { lang, toggleLang, t } = useLanguage();
-  const { notebooks } = useResearchWorkspace();
-  const [activeTab, setActiveTab] = useState<NavTab>(() => {
-    const param = new URLSearchParams(window.location.search).get('tab');
-    return NAV_ITEMS.some((item) => item.id === param) ? (param as NavTab) : 'pulse';
-  });
+  const { notebooks, watchlistLoaded, watchlistError, dismissWatchlistError, refreshWorkspace } = useResearchWorkspace();
+  const [activeTab, setActiveTab] = useState<NavTab>(tabFromLocation);
+  const tabRef = useRef(activeTab);
+  const [visitedPulse, setVisitedPulse] = useState(activeTab === 'pulse');
+  const pulseScroll = useRef(0);
   const [selectedLeaderId, setSelectedLeaderId] = useState<string | null>(null);
   const [chatLeaderId, setChatLeaderId] = useState<string | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
+  const evidenceRequest = useRef(0);
+  const evidenceTrigger = useRef<HTMLElement | null>(null);
+  const [evidenceVp, setEvidenceVp] = useState<ViewpointRecord | null>(null);
+  const [evidenceErrorId, setEvidenceErrorId] = useState<string | null>(null);
+  const selectEvidence = useCallback((viewpoint: ViewpointRecord | null) => {
+    evidenceRequest.current += 1;
+    evidenceTrigger.current = null;
+    setEvidenceErrorId(null);
+    setEvidenceVp(viewpoint);
+  }, []);
+
+  const closeEvidence = () => {
+    const trigger = evidenceTrigger.current;
+    selectEvidence(null);
+    const change = evidenceRequest.current;
+    if (trigger) window.requestAnimationFrame(() => {
+      if (change === evidenceRequest.current && trigger.isConnected && trigger.getClientRects().length) {
+        trigger.focus({ preventScroll: true });
+      }
+    });
+  };
+
+  const applyTab = useCallback((tab: NavTab) => {
+    if (tab === tabRef.current) return;
+    if (tabRef.current === 'pulse') pulseScroll.current = window.scrollY;
+    tabRef.current = tab;
+    selectEvidence(null);
+    if (tab === 'pulse') setVisitedPulse(true);
+    setActiveTab(tab);
+  }, [selectEvidence]);
+
+  const navigateTab = useCallback((tab: NavTab) => {
+    const url = new URL(window.location.href);
+    if (tab === 'pulse') url.searchParams.delete('tab');
+    else url.searchParams.set('tab', tab);
+    if (url.href !== window.location.href) window.history.pushState(null, '', url);
+    applyTab(tab);
+    setMobileMenuOpen(false);
+  }, [applyTab]);
+
+  useEffect(() => {
+    const scrollRestoration = window.history.scrollRestoration;
+    window.history.scrollRestoration = 'manual';
+    const onPopState = () => {
+      applyTab(tabFromLocation());
+      setSelectedLeaderId(null);
+      setMobileMenuOpen(false);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => {
+      window.history.scrollRestoration = scrollRestoration;
+      window.removeEventListener('popstate', onPopState);
+      evidenceRequest.current += 1;
+    };
+  }, [applyTab]);
+
+  useLayoutEffect(() => {
+    window.scrollTo({ top: activeTab === 'pulse' ? pulseScroll.current : 0, behavior: 'instant' });
+  }, [activeTab]);
+
   useEffect(() => {
     if (initialPendingChatLeaderId) {
       setChatLeaderId(initialPendingChatLeaderId);
-      setActiveTab('chat');
+      navigateTab('chat');
       onClearPendingChatLeader();
     }
-  }, [initialPendingChatLeaderId, onClearPendingChatLeader]);
+  }, [initialPendingChatLeaderId, navigateTab, onClearPendingChatLeader]);
 
   // Global Research Data (seeded from client cache when available)
   const [leaders, setLeaders] = useState<LeaderRecord[]>(
@@ -170,8 +235,7 @@ function WorkspaceShell({
   );
   const [refreshTick, setRefreshTick] = useState(0);
 
-  // Global Evidence Drawer & Dual PK Modal
-  const [evidenceVp, setEvidenceVp] = useState<ViewpointRecord | null>(null);
+  // Global Dual PK Modal
   const [pkOpen, setPkOpen] = useState(false);
   const [pkLeaderA, setPkLeaderA] = useState<string | undefined>(undefined);
   const [pkLeaderB, setPkLeaderB] = useState<string | undefined>(undefined);
@@ -212,27 +276,33 @@ function WorkspaceShell({
     };
   }, [activeTab, hasNotebookTracking]);
 
-  const openEvidenceById = async (id: string) => {
+  const openEvidenceById = async (id: string, trigger = evidenceTrigger.current) => {
+    const canApply = () => !trigger || (trigger.isConnected && trigger.getClientRects().length > 0);
+    if (!canApply()) {
+      setEvidenceErrorId(null);
+      return;
+    }
+    evidenceTrigger.current = trigger;
+    const request = ++evidenceRequest.current;
+    setEvidenceErrorId(null);
     try {
       const { viewpoint } = await apiGet<{ viewpoint: ViewpointRecord }>(
         `/api/viewpoints/${encodeURIComponent(id)}`
       );
-      setEvidenceVp(viewpoint);
-    } catch (err) {
-      console.error('Failed to load viewpoint evidence:', err);
+      if (request === evidenceRequest.current && canApply()) setEvidenceVp(viewpoint);
+    } catch {
+      if (request === evidenceRequest.current && canApply()) setEvidenceErrorId(id);
     }
   };
 
   const handleOpenLeader = (leaderId: string) => {
     setSelectedLeaderId(leaderId);
-    setActiveTab('leaders');
-    setMobileMenuOpen(false);
+    navigateTab('leaders');
   };
 
   const handleOpenChatWithLeader = (leaderId: string) => {
     setChatLeaderId(leaderId);
-    setActiveTab('chat');
-    setMobileMenuOpen(false);
+    navigateTab('chat');
   };
 
   const handleStartPk = (leaderAId?: string, domainTag = 'all') => {
@@ -265,9 +335,8 @@ function WorkspaceShell({
         <div className="flex items-center justify-between px-2 pt-1">
           <button
             onClick={() => {
-              setActiveTab('pulse');
+              navigateTab('pulse');
               setSelectedLeaderId(null);
-              setMobileMenuOpen(false);
             }}
             className="text-base font-bold tracking-tight text-slate-900 dark:text-slate-50 whitespace-nowrap shrink-0"
           >
@@ -295,10 +364,10 @@ function WorkspaceShell({
                 return (
                   <button
                     key={item.id}
+                    aria-current={active ? 'page' : undefined}
                     onClick={() => {
-                      setActiveTab(item.id);
+                      navigateTab(item.id);
                       if (item.id !== 'leaders') setSelectedLeaderId(null);
-                      setMobileMenuOpen(false);
                     }}
                     className={`w-full flex items-center gap-2.5 px-2.5 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
                       active
@@ -464,23 +533,27 @@ function WorkspaceShell({
 
         {/* Active View Viewport */}
         <main className="flex-1 w-full max-w-[1280px] mx-auto px-4 sm:px-8 py-6 sm:py-8">
-          {activeTab === 'pulse' && (
-            <PulseFeedView
-              key={`pulse-${refreshTick}`}
-              leaders={leaders}
-              onOpenEvidenceById={openEvidenceById}
-              onSelectEvidence={setEvidenceVp}
-              onOpenLeader={handleOpenLeader}
-              onStartPk={(leaderId, domainTag) => handleStartPk(leaderId, domainTag)}
-              onStartPkPair={handleStartPkPair}
-            />
+          {visitedPulse && (
+            <div hidden={activeTab !== 'pulse'}>
+              <PulseFeedView
+                active={activeTab === 'pulse'}
+                refreshVersion={refreshTick}
+                leaders={leaders}
+                onOpenEvidenceById={openEvidenceById}
+                onSelectEvidence={selectEvidence}
+                onOpenLeader={handleOpenLeader}
+                onOpenForecastTimeline={() => navigateTab('matrix')}
+                onStartPk={(leaderId, domainTag) => handleStartPk(leaderId, domainTag)}
+                onStartPkPair={handleStartPkPair}
+              />
+            </div>
           )}
 
           {activeTab === 'matrix' && (
             <HorizonMatrixView
               key={`matrix-${refreshTick}`}
               leaders={leaders}
-              onSelectEvidence={setEvidenceVp}
+              onSelectEvidence={selectEvidence}
               onOpenLeader={handleOpenLeader}
               onStartPkPair={handleStartPkPair}
             />
@@ -489,7 +562,7 @@ function WorkspaceShell({
           {activeTab === 'credibility' && (
             <CredibilityLeaderboardView
               key={`credibility-${refreshTick}`}
-              onSelectEvidence={setEvidenceVp}
+              onSelectEvidence={selectEvidence}
               onOpenLeader={handleOpenLeader}
             />
           )}
@@ -497,7 +570,7 @@ function WorkspaceShell({
           {activeTab === 'bridge' && (
             <PaperProductBridgeView
               key={`bridge-${refreshTick}`}
-              onSelectEvidence={setEvidenceVp}
+              onSelectEvidence={selectEvidence}
               onOpenLeader={handleOpenLeader}
               onStartPkPair={handleStartPkPair}
             />
@@ -508,7 +581,7 @@ function WorkspaceShell({
               leaders={leaders}
               selectedLeaderId={selectedLeaderId}
               onSelectLeader={setSelectedLeaderId}
-              onSelectEvidence={setEvidenceVp}
+              onSelectEvidence={selectEvidence}
               onStartPk={(leaderId, domainTag) => handleStartPk(leaderId, domainTag)}
               onChatWithLeader={handleOpenChatWithLeader}
             />
@@ -518,7 +591,7 @@ function WorkspaceShell({
             <LeaderChatView
               leaders={leaders}
               initialLeaderId={chatLeaderId}
-              onSelectEvidence={setEvidenceVp}
+              onSelectEvidence={selectEvidence}
               onOpenLeader={handleOpenLeader}
             />
           )}
@@ -527,29 +600,49 @@ function WorkspaceShell({
             <ThesisNotebookView
               viewpoints={notebookViewpoints}
               leaders={leaders}
-              onSelectEvidence={setEvidenceVp}
+              onSelectEvidence={selectEvidence}
               onOpenLeader={handleOpenLeader}
             />
           )}
 
           {activeTab === 'rag' && (
             <RagSearchView
-              onSelectEvidence={setEvidenceVp}
+              onSelectEvidence={selectEvidence}
               onOpenLeader={handleOpenLeader}
             />
           )}
         </main>
       </div>
 
+      {(watchlistError || evidenceErrorId) && (
+        <div className="fixed top-16 right-4 left-4 sm:left-auto sm:max-w-sm z-30 space-y-2">
+          {watchlistError && (
+            <div role="alert" className="p-3 rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-slate-900 shadow-md text-xs text-red-800 dark:text-red-200">
+              <p>{watchlistError}</p>
+              {!watchlistLoaded
+                ? <button type="button" className="mt-2 font-semibold underline" onClick={() => void refreshWorkspace().catch(() => {})}>{t('重试加载', 'Retry loading')}</button>
+                : <button type="button" className="mt-2 underline" onClick={dismissWatchlistError}>{t('关闭提示', 'Dismiss')}</button>}
+            </div>
+          )}
+          {evidenceErrorId && (
+            <div role="alert" className="p-3 rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-slate-900 shadow-md text-xs text-red-800 dark:text-red-200">
+              <p>{t('无法打开原声溯源。请检查网络后重试。', 'Could not open the source evidence. Check your connection and try again.')}</p>
+              <button type="button" className="mt-2 mr-3 font-semibold underline" onClick={() => void openEvidenceById(evidenceErrorId)}>{t('重试', 'Retry')}</button>
+              <button type="button" className="mt-2 underline" onClick={() => setEvidenceErrorId(null)}>{t('关闭提示', 'Dismiss')}</button>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Global Slide-Over Evidence Drawer */}
       <EvidenceDrawer
         viewpoint={evidenceVp}
-        onClose={() => setEvidenceVp(null)}
+        onClose={closeEvidence}
         onOpenLeader={handleOpenLeader}
         onStartPk={(leaderId, domainTag) => handleStartPk(leaderId, domainTag)}
         onChatWithLeader={handleOpenChatWithLeader}
         onViewpointUpdated={(updated) => {
-          setEvidenceVp(updated);
+          setEvidenceVp(previous => previous?.id === updated.id ? updated : previous);
           setNotebookViewpoints((prev) => prev.map((v) => (v.id === updated.id ? updated : v)));
           invalidateApiCache();
           setRefreshTick((tick) => tick + 1);
@@ -564,7 +657,7 @@ function WorkspaceShell({
         initialLeaderBId={pkLeaderB}
         initialDomain={pkDomain}
         onClose={() => setPkOpen(false)}
-        onSelectEvidence={(vp) => setEvidenceVp(vp)}
+        onSelectEvidence={selectEvidence}
       />
 
       {/* Global Phone / Google Auth Modal */}

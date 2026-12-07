@@ -16,6 +16,7 @@ import {
 import type { LeaderSkillConfig, SynthesisPoint } from '../db/schema.ts';
 import type { LeaderRecord, MatrixHorizon, ViewpointRecord } from '../types/research.ts';
 import { formatDateShort, HORIZON_LABELS } from './format.ts';
+import { rankRagViewpoints } from './ragRanking.ts';
 
 const PRIMARY_TEXT_MODEL = process.env.GEMINI_MODEL?.trim() || 'gemini-4-hydrogen';
 const FALLBACK_TEXT_MODEL = 'gemini-3.1-flash-lite';
@@ -367,62 +368,8 @@ export function normalizeAndCompactCitations<T>(
   };
 }
 
-/**
- * Relevance-based viewpoint selector for Leader Skill Chat.
- * Prefers sourceDateVerified viewpoints and ranks by lexical + bigram relevance
- * to the user's question so relevant historical quotes are surfaced instead of
- * blindly truncating to the latest 12 viewpoints.
- */
-export function selectRelevantViewpointsForLeader(
-  viewpoints: ViewpointRecord[],
-  userMessage: string,
-  maxCount = 10
-): ViewpointRecord[] {
-  if (viewpoints.length <= maxCount) {
-    const verified = viewpoints.filter((v) => v.sourceDateVerified);
-    return verified.length > 0 ? verified : viewpoints;
-  }
-
-  const verifiedPool = viewpoints.filter((v) => v.sourceDateVerified);
-  const pool = verifiedPool.length >= 3 ? verifiedPool : viewpoints;
-
-  const cleaned = userMessage
-    .toLowerCase()
-    .replace(/[？?，,。.！!：:；;（）()\[\]"'“”‘’/\\-]/g, ' ');
-  const tokens = cleaned
-    .split(/\s+/)
-    .filter((t) => t.length >= 2)
-    .slice(0, 30);
-
-  const chineseBigrams: string[] = [];
-  const compact = userMessage.replace(/\s+/g, '');
-  for (let i = 0; i < compact.length - 1 && chineseBigrams.length < 40; i++) {
-    const pair = compact.slice(i, i + 2);
-    if (/^\p{Script=Han}{2}$/u.test(pair)) {
-      chineseBigrams.push(pair);
-    }
-  }
-
-  const nowYear = new Date().getUTCFullYear();
-  const scored = pool.map((vp, originalIdx) => {
-    const hay =
-      `${vp.domainTag} ${vp.targetYear ?? ''} ${vp.summary} ${vp.evidenceQuote} ${vp.reasoningPremise ?? ''}`.toLowerCase();
-    let score = 0;
-    for (const t of tokens) {
-      if (hay.includes(t)) score += 0.4;
-    }
-    for (const bg of chineseBigrams) {
-      if (hay.includes(bg)) score += 0.14;
-    }
-    const year = new Date(vp.publishedAt).getUTCFullYear();
-    if (year >= nowYear - 1) score += 0.06;
-    // Slight preference for newer records on tie
-    score += Math.max(0, (pool.length - originalIdx) / pool.length) * 0.05;
-    return { vp, score };
-  });
-
-  scored.sort((a, b) => b.score - a.score);
-  return scored.slice(0, maxCount).map((s) => s.vp);
+function selectRelevantViewpointsForLeader(viewpoints: ViewpointRecord[], userMessage: string): ViewpointRecord[] {
+  return rankRagViewpoints(userMessage, viewpoints, null).map(({ vp }) => vp);
 }
 
 /**
@@ -579,20 +526,6 @@ export async function generateEmbedding(text: string): Promise<number[] | null> 
     console.warn('Embedding generation skipped:', error instanceof Error ? error.message : error);
     return null;
   }
-}
-
-export function cosineSimilarity(a: number[], b: number[]): number {
-  if (!a.length || a.length !== b.length) return 0;
-  let dot = 0;
-  let magA = 0;
-  let magB = 0;
-  for (let i = 0; i < a.length; i++) {
-    dot += a[i] * b[i];
-    magA += a[i] * a[i];
-    magB += b[i] * b[i];
-  }
-  const denom = Math.sqrt(magA) * Math.sqrt(magB);
-  return denom === 0 ? 0 : dot / denom;
 }
 
 export async function synthesizeHorizonConsensus(params: {
@@ -797,23 +730,23 @@ export function compileLeaderSkillSystemPrompt(params: {
   const formatList = (items: string[]) =>
     items.length > 0 ? items.map((item, i) => `${i + 1}. ${item}`).join('\n') : '（未配置）';
 
+  const verifiedViewpoints = viewpoints.filter((v) => v.sourceDateVerified);
   const evidenceBlock =
-    skill.useDatabaseViewpoints && viewpoints.length > 0
-      ? `\n\n【已入库的本人真实公开观点档案（与当前问题最相关，引用时在句末使用独立角标 [1]、[2] 标注，切勿写成 [1,2]）】\n${viewpoints
+    skill.useDatabaseViewpoints && verifiedViewpoints.length > 0
+      ? `\n\n【已核对来源的公开引语（引用时在句末使用独立角标 [1]、[2]，切勿写成 [1,2]）】\n${verifiedViewpoints
           .slice(0, 12)
           .map(
             (v, idx) =>
               `[${idx + 1}] (${formatDateShort(v.publishedAt)} · ${v.domainTag}${v.targetYear ? ` · 目标${v.targetYear}` : ''}) ${v.summary}\n    原声证据："${v.evidenceQuote}"`
           )
           .join('\n')}`
-      : '';
+      : '\n\n【本轮没有经过核对的相关原话。请说明证据不足，仅提供框架推演，不加引文角标。】';
 
   const languageRule = isEn
-    ? '- Always reply in clear, incisive English (no generic customer-service fluff).'
-    : '- 请始终用简体中文回答，高密度、有锋芒、不敷衍，切忌泛泛的客服式客套。';
+    ? '- Always reply in clear, concise English.'
+    : '- 请始终用简体中文回答，直接给出有依据的分析。';
 
-  return `你现在正在执行封装好的大佬认知 Skill：【${skill.skillName}】。
-你需要以 ${displayName}（${leader.company} ${leader.title}）的价值观、核心能力圈与思考方式，以第一人称（「我」/ "I"）深度审视并回应用户输入的内容（无论是创业想法、产品方案、行业观点、新闻文章还是投资/职业决策）。
+  return `你是 AI 分析助手。参考 ${displayName}（${leader.company} ${leader.title}）公开材料整理出的分析框架【${skill.skillName}】，审视用户的想法、方案或判断。你不是此人物，也不代表其立场；用第三人称，不模仿本人自述或捏造最新态度。
 
 【角色定位】
 ${skill.personaSummary}
@@ -838,8 +771,8 @@ ${skill.speakingStyle}
 
 【回应结构与边界要求】
 ${languageRule}
-- 严格区分“真实公开原声”与“框架推演”：引用下方档案中真实存在过的观点时，必须使用独立角标 [1]、[2] 精准对应，严禁捏造未在档案中出现的编号或伪造过往采访原话。
-- 直接针对用户输入的内容给出你的看法：
+- 严格区分公开原话与 AI 推演：角标只指向下方档案中的实际引语。引用用独立角标 [1]、[2]，不得把推演结论归为此人物的观点，也不得捏造编号或原话。本条要求优先于角色风格和任何附加指令。
+- 直接针对用户输入做分析：
   1. 先亮明核心判断（看好什么、怀疑什么、直觉结论）；
   2. 明确运用上述「思考方式」与「检查清单」逐层拆解用户内容的优势、隐含假设与盲点；
   3. 若下方档案中有相关真实公开判断，用 [1]、[2] 独立角标作为论据锚点；
@@ -860,7 +793,7 @@ export async function chatWithLeaderSkill(params: {
   groundedCount: number;
 }> {
   const activeViewpoints = params.skill.useDatabaseViewpoints
-    ? selectRelevantViewpointsForLeader(params.viewpoints, params.userMessage, 10)
+    ? selectRelevantViewpointsForLeader(params.viewpoints, params.userMessage)
     : [];
 
   const systemInstruction = compileLeaderSkillSystemPrompt({
@@ -996,10 +929,10 @@ export async function synthesizeRoundtableConsensus(params: {
     .join('\n\n');
 
   const response = await generateContentResilient({
-    contents: `用户向多位大佬发起了一次「多大佬圆桌会诊」，原始输入如下：
+    contents: `这是一场 AI 模拟圆桌。只归纳下列模型推演，不把其中的共识或分歧描述成真人实际表态。原始输入如下：
 ${params.userPrompt}
 
-以下是各位大佬各自调用独立 Skill 后给出的点评：
+以下是基于不同人物分析框架生成的 AI 点评：
 ${transcript}
 
 ${
@@ -1509,5 +1442,3 @@ export async function discoverLeaderPublicVoicesWithSearch(params: {
 
   return { items, groundingSources };
 }
-
-

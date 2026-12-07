@@ -165,8 +165,9 @@ export async function reviewCandidates(rows: unknown[], adminUid?: string, mode:
 
       const publishedAt = new Date(`${candidate.publishedAt || today}T00:00:00+08:00`);
       if (canUpgrade && existingQuote?.id) {
-        await tx.update(atomicViewpoints).set({ publishedAt, sourceDateVerified: true, dateDetails: candidate.dateDetails })
-          .where(eq(atomicViewpoints.id, existingQuote.id));
+        await tx.update(atomicViewpoints).set({
+          publishedAt, sourceDateVerified: true, dateDetails: candidate.dateDetails, reviewedByUid: null, verifiedAt: null,
+        }).where(eq(atomicViewpoints.id, existingQuote.id));
         seen.set(fingerprint, { id: existingQuote.id, verified: true });
         results.push({ index, status: 'updated', viewpointId: existingQuote.id });
         continue;

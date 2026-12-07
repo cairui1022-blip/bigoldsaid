@@ -167,7 +167,7 @@ export function AuthModal() {
             )}
 
             <div>
-              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+              <label htmlFor="auth-phone" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                 {t('手机号码', 'Phone Number')}
               </label>
               <div className="flex gap-2">
@@ -185,7 +185,10 @@ export function AuthModal() {
                 <div className="relative flex-1">
                   <Phone className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
+                    id="auth-phone"
                     type="tel"
+                    autoComplete="tel-national"
+                    aria-describedby="auth-phone-note"
                     required
                     value={phone}
                     onChange={(e) => setPhone(e.target.value)}
@@ -194,16 +197,21 @@ export function AuthModal() {
                   />
                 </div>
               </div>
+              <p id="auth-phone-note" className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
+                {t('手机号仅用作账号，使用密码登录。系统不发送验证码，也不验证号码归属。', 'Your phone number is a username. Sign in with a password; we do not send codes or verify ownership.')}
+              </p>
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+              <label htmlFor="auth-password" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                 {t('登录密码', 'Password')}
               </label>
               <div className="relative">
                 <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
+                  id="auth-password"
                   type="password"
+                  autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
                   required
                   minLength={mode === 'register' ? 8 : 1}
                   value={password}

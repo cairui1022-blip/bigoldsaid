@@ -1,0 +1,110 @@
+import { publicationDate } from './publicationWindow.ts';
+
+export const AUTO_CRAWL_DEFAULTS_VERSION = 2;
+export const MAX_LOOKBACK_DAYS = 30;
+export const MAX_BATCH_SIZE = 20;
+export const SCHEDULE_RETRY_COOLDOWN_MS = 5 * 60_000;
+// A scheduled pass can legitimately run for a long time: every leader needs a live search plus
+// source reads. Only a run older than this is treated as abandoned by a previous process.
+export const STALE_RUN_CUTOFF_MS = 90 * 60_000;
+
+const hourFormatter = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Asia/Shanghai',
+  hour: '2-digit',
+  hourCycle: 'h23',
+});
+
+export function beijingHour(now: Date): number {
+  return Number(hourFormatter.format(now)) % 24;
+}
+
+export interface RotationCoverage {
+  batchSize: number;
+  lookbackDays: number;
+  cycleDays: number;
+}
+
+export function planRotationCoverage(input: {
+  scopeCount: number;
+  configuredBatch: number;
+  configuredLookback: number;
+}): RotationCoverage {
+  const configuredBatch = Math.min(MAX_BATCH_SIZE, Math.max(1, Math.round(input.configuredBatch) || 1));
+  const configuredLookback = Math.min(MAX_LOOKBACK_DAYS, Math.max(1, Math.round(input.configuredLookback) || 1));
+  const scopeCount = Math.max(0, Math.floor(input.scopeCount));
+  if (scopeCount === 0) {
+    return { batchSize: configuredBatch, lookbackDays: configuredLookback, cycleDays: 0 };
+  }
+
+  // Everybody must be visited again before their statements fall out of the lookback window.
+  // Keep one spare day so a statement published after the previous visit is still covered.
+  const minBatchForWindow = Math.ceil(scopeCount / (MAX_LOOKBACK_DAYS - 1));
+  const batchSize = Math.min(scopeCount, Math.max(configuredBatch, minBatchForWindow));
+  const cycleDays = Math.ceil(scopeCount / batchSize);
+  const lookbackDays = Math.min(MAX_LOOKBACK_DAYS, Math.max(configuredLookback, cycleDays + 1));
+  return { batchSize, lookbackDays, cycleDays };
+}
+
+export type ScheduleDecision =
+  | { action: 'start' }
+  | { action: 'skip'; reason: 'disabled' | 'no_api_key' | 'running' | 'already_ran' | 'before_hour' | 'cooldown' };
+
+export function decideScheduledRun(input: {
+  enabled: boolean;
+  hasApiKey: boolean;
+  activeRunId: string | null;
+  scheduleHourUtc8: number;
+  lastScheduledDate: string | null;
+  now: Date;
+  lastAttemptAt: number | null;
+  retryCooldownMs?: number;
+}): ScheduleDecision {
+  if (!input.enabled) return { action: 'skip', reason: 'disabled' };
+  if (!input.hasApiKey) return { action: 'skip', reason: 'no_api_key' };
+  if (input.activeRunId) return { action: 'skip', reason: 'running' };
+  const today = publicationDate(input.now);
+  if (input.lastScheduledDate === today) return { action: 'skip', reason: 'already_ran' };
+  if (beijingHour(input.now) < input.scheduleHourUtc8) return { action: 'skip', reason: 'before_hour' };
+  const cooldown = input.retryCooldownMs ?? SCHEDULE_RETRY_COOLDOWN_MS;
+  if (input.lastAttemptAt !== null && input.now.getTime() - input.lastAttemptAt < cooldown) {
+    return { action: 'skip', reason: 'cooldown' };
+  }
+  return { action: 'start' };
+}
+
+export function summarizeRunOutcome(input: {
+  targeted: number;
+  scanned: number;
+  failed: number;
+}): { status: 'completed' | 'failed'; errorMessage: string | null } {
+  if (input.targeted <= 0) {
+    return { status: 'failed', errorMessage: '本轮没有可采集的人物，请检查人物库或指定的采集范围。' };
+  }
+  if (input.scanned <= 0) {
+    return {
+      status: 'failed',
+      errorMessage: `全部 ${input.failed || input.targeted} 位人物检索失败，本轮没有取到任何数据，请查看下方人物明细。`,
+    };
+  }
+  if (input.failed > 0) {
+    return {
+      status: 'completed',
+      errorMessage: `${input.failed}/${input.targeted} 位人物检索失败，本轮结果不完整，失败人物会在下一轮重新采集。`,
+    };
+  }
+  return { status: 'completed', errorMessage: null };
+}
+
+export function resolveStoredPublishMode(parsed: {
+  publishMode?: unknown;
+  defaultsVersion?: unknown;
+}): 'auto_publish' | 'review_queue' {
+  // Settings written before the default change carried no version: they get the new default once.
+  // An explicit choice saved afterwards is stamped with the version and always respected.
+  if (parsed.defaultsVersion !== AUTO_CRAWL_DEFAULTS_VERSION) return 'auto_publish';
+  return parsed.publishMode === 'review_queue' ? 'review_queue' : 'auto_publish';
+}
+
+export function staleRunCutoff(now: Date): Date {
+  return new Date(now.getTime() - STALE_RUN_CUTOFF_MS);
+}
