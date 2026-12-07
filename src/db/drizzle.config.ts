@@ -28,6 +28,7 @@ export default defineConfig({
   schemaFilter: ['public'],
   dbCredentials: {
     host: sqlHost,
+    port: Number(process.env.SQL_PORT?.trim() || process.env.PGPORT?.trim() || 5432),
     user: user,
     password: password,
     database: sqlDbName,
