@@ -18,7 +18,7 @@ import type { LeaderRecord, MatrixHorizon, ViewpointRecord } from '../types/rese
 import { formatDateShort, HORIZON_LABELS } from './format.ts';
 import { rankRagViewpoints } from './ragRanking.ts';
 import { AiServiceError } from './aiServiceError.ts';
-import { generateDeepSeekContent, getDeepSeekApiKey, type TextGenerationRequest, type TextGenerationResponse } from './deepseek.ts';
+import { generateDeepSeekContent, getDeepSeekApiKey, getDeepSeekCredential, type TextGenerationRequest, type TextGenerationResponse } from './deepseek.ts';
 import { publicEvidenceUrl, sourceKey } from './sourceEvidence.ts';
 
 export { AiServiceError } from './aiServiceError.ts';
@@ -244,23 +244,26 @@ function parseModelJson<T>(rawText: string | undefined, contextLabel: string): T
   }
 }
 
+type ValidateTextResponse = (response: TextGenerationResponse) => void;
+
 /** One deadline covers settings lookup, provider attempts, and backoff. */
 async function generateContentResilient(
   params: TextGenerationRequest,
-  options?: { timeoutMs?: number; allowFallbackModel?: boolean }
+  options?: { timeoutMs?: number; allowFallbackModel?: boolean; validateResponse?: ValidateTextResponse },
 ): Promise<TextGenerationResponse> {
   const deadline = performance.now() + (options?.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   const timeLeft = (until: number) => Math.max(0, Math.floor(until - performance.now()));
   const geminiConfigured = hasGeminiApiKey();
-  let deepSeekKey: string | null = null;
+  const loadDeepSeek = (until: number) => withTimeout(getDeepSeekCredential(), Math.min(timeLeft(until), DEEPSEEK_LOOKUP_TIMEOUT_MS));
+  let deepSeek: Awaited<ReturnType<typeof getDeepSeekCredential>> | undefined;
   let deepSeekError: unknown;
   try {
-    deepSeekKey = await withTimeout(getDeepSeekApiKey(), Math.min(timeLeft(deadline), DEEPSEEK_LOOKUP_TIMEOUT_MS));
+    deepSeek = await loadDeepSeek(deadline);
   } catch (error) {
     deepSeekError = error;
   }
 
-  if (deepSeekKey) {
+  if (deepSeek?.key) {
     // Leave ~40% of the remaining time for Gemini instead of retrying into its budget.
     const deepSeekDeadline = deadline - (geminiConfigured ? Math.floor(timeLeft(deadline) * 0.4) : 0);
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -269,11 +272,15 @@ async function generateContentResilient(
         if (timeLeft(deepSeekDeadline) <= backoff) break;
         await sleep(backoff);
       }
-      const available = timeLeft(deepSeekDeadline);
-      if (!available) break;
       try {
+        if (!timeLeft(deepSeekDeadline)) break;
+        if (!deepSeek.isCurrent()) deepSeek = await loadDeepSeek(deepSeekDeadline);
+        const available = timeLeft(deepSeekDeadline);
+        if (!available || !deepSeek.key || !deepSeek.isCurrent()) break;
         const attemptTimeout = attempt === 0 ? Math.max(1, Math.floor(available * 0.6)) : available;
-        return await generateDeepSeekContent(deepSeekKey, params, attemptTimeout);
+        const response = await generateDeepSeekContent(deepSeek.key, params, attemptTimeout);
+        options?.validateResponse?.(response);
+        return response;
       } catch (error) {
         deepSeekError = error;
         if (!isTransientAiError(error)) break;
@@ -283,17 +290,17 @@ async function generateContentResilient(
 
   if (!geminiConfigured) {
     if (deepSeekError) throw deepSeekError;
-    if (deepSeekKey) throw new AiServiceError('AI 思考响应超时，请点击重试再试一次。', 504, 'TIMEOUT');
+    if (deepSeek?.key) throw new AiServiceError('AI 思考响应超时，请点击重试再试一次。', 504, 'TIMEOUT');
     throw new AiServiceError('AI 服务尚未配置。管理员可在「AI 设置」中配置 DeepSeek API Key。', 503, 'NO_API_KEY');
   }
   if (deepSeekError) {
     console.warn('[Text AI] Falling back to Gemini:', deepSeekError instanceof AiServiceError ? deepSeekError.code : 'MODEL_ERROR');
   }
-  return generateGeminiContent(params, options?.allowFallbackModel ?? true, () => timeLeft(deadline));
+  return generateGeminiContent(params, options?.allowFallbackModel ?? true, () => timeLeft(deadline), options?.validateResponse);
 }
 
 async function generateGeminiContent(
-  params: TextGenerationRequest, allowFallback: boolean, remainingMs: () => number,
+  params: TextGenerationRequest, allowFallback: boolean, remainingMs: () => number, validateResponse?: ValidateTextResponse,
 ): Promise<TextGenerationResponse> {
   const ai = getGeminiClient();
   const modelsToTry =
@@ -328,7 +335,7 @@ async function generateGeminiContent(
         // Strip thinkingConfig on retry/fallback so model-specific thinking constraints never block recovery
         delete nextConfig.thinkingConfig;
       }
-      return await withTimeout(
+      const response = await withTimeout(
         ai.models.generateContent({
           ...params,
           config: nextConfig,
@@ -336,6 +343,8 @@ async function generateGeminiContent(
         }),
         attemptTimeoutMs
       );
+      validateResponse?.(response);
+      return response;
     } catch (error) {
       lastError = error;
       const errMsg = (error instanceof Error ? error.message : String(error))
@@ -1333,6 +1342,18 @@ export interface DiscoverLeaderVoicesResult {
   groundingSources: Array<{ title: string; uri: string }>;
 }
 
+function parseDiscoveryItems(rawText: string | undefined): unknown[] {
+  const text = (rawText ?? '').trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+  if (!text) throw new AiServiceError('采集模型未返回搜索结果，请稍后重试。', 502, 'EMPTY_RESPONSE');
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (Array.isArray(parsed)) return parsed;
+  } catch {
+    // Malformed search output is a failed search, not a successful zero-result scan.
+  }
+  throw new AiServiceError('采集模型返回格式异常，请稍后重试。', 502, 'MODEL_ERROR');
+}
+
 /**
  * Uses live search grounding to discover recent verified public statements
  * (news, official blogs, X/Twitter, Weibo, interviews, shareholder letters, papers) for a leader.
@@ -1377,21 +1398,10 @@ export async function discoverLeaderPublicVoicesWithSearch(params: {
         tools: [{ googleSearch: {} }],
       },
     },
-    { timeoutMs: 45_000, allowFallbackModel: true }
+    { timeoutMs: 45_000, allowFallbackModel: true, validateResponse: ({ text }) => parseDiscoveryItems(text) }
   );
 
-  const rawText = (response.text ?? '').trim();
-  const arrayMatch = rawText.match(/\[[\s\S]*\]/);
-  let parsedItems: unknown[] = [];
-  if (arrayMatch) {
-    try {
-      const candidate = JSON.parse(arrayMatch[0]);
-      if (Array.isArray(candidate)) parsedItems = candidate;
-    } catch {
-      parsedItems = [];
-    }
-  }
-
+  const parsedItems = parseDiscoveryItems(response.text);
   const rawChunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
   const groundingSources = rawChunks
     .map((chunk) => chunk.web)

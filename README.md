@@ -9,6 +9,8 @@
 3. 运行 `bun run dev`（Express API 与 Vite 由同一入口启动；默认端口 3000）。文本 AI 优先使用管理端「AI 设置」配置的 DeepSeek，可在部署环境配置 Gemini 作为备用；向量生成和 Gemini 视频转写仍需 Gemini 配置。Google 登录沿用现有 Firebase 配置。不要用生产账号、凭证或数据库做本地验证。
 4. 完整构建、类型检查：`bun run build`、`bun run lint`。用支持 TypeScript 类型剥离的 Node 22 运行 `node --test src/lib/*.test.ts tests/*.test.ts`；构建后运行 `node --test tests/production-delivery.cjs`，验证 gzip、缓存规则、直达链接和头像兼容性。
 
+生产构建的头像压缩依赖 Sharp 原生模块。构建前用 `bun run node -p "process.version + ' ' + process.execPath"` 确认 Bun 找到的是项目使用的独立 Node（Node 22.12+ 或 24），再执行 `bun run build`；Docker 构建继续使用镜像内的 Node 22。若 macOS 上使用 Workspace 内置 Node 构建报 `ERR_DLOPEN_FAILED`（不同 Team ID），改用项目已安装的独立 Node，不需要改签名或关闭系统保护。
+
 ## 登录与部署
 
 - 用户端保留 **手机号 + 密码**和 **Google 登录**。手机号仅作账号名，不发送短信验证码，不证明号码归属，也不能用它证明账户所有权。

@@ -39,5 +39,9 @@
 
 ## Task 3: Review and finish
 
-- [ ] Independently review full diff against this plan and address material findings. Re-run verification after changes.
-- [ ] Make a local commit. Keep the branch without pushing, merging or deploying.
+- [x] Independently review full diff against this plan and address material findings. Re-run verification after changes.
+- [x] Make a local commit. Keep the branch without pushing, merging or deploying.
+
+**Final review fixes:** Blank or malformed discovery now falls back and, if neither provider succeeds, releases the scheduled slot for retry. A valid `[]` still counts as a completed search. Settings snapshots expire based on read start, and retries check the current credential generation. Production emits optimized aliases for the 20 legacy avatar URLs, using the bundled illustration for one zero-byte legacy file. The README documents using the project's standalone Node for the Sharp build.
+
+**Local verification:** Clean source snapshot installed from the Bun lockfile and built with standalone Node 24. Type check passed; 101 Node regressions, 9 production HTTP tests, and 22 browser journeys passed. All 27 gzip sidecars matched their final assets, and all 104 served portrait pairs were at most 256 px in either dimension. Real PostgreSQL, provider credentials, live scheduled X/media coverage, and the Linux deployment build remain preproduction checks.

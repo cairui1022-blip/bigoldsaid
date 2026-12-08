@@ -29,21 +29,48 @@ export default defineConfig(() => {
           }));
 
           const { default: sharp } = await import('sharp');
+          const srcAssets = path.resolve(import.meta.dirname, 'src/assets');
+          const outputSrcAssets = path.join(outputDir, 'src/assets');
           // Root-relative URLs like /src/assets/images/... can be persisted in the database.
-          await fs.cp(path.resolve(import.meta.dirname, 'src/assets'), path.join(outputDir, 'src/assets'), { recursive: true });
+          await fs.cp(srcAssets, outputSrcAssets, { recursive: true });
 
-          const sourceDir = path.resolve(import.meta.dirname, 'public', portraitDir);
+          const legacyPortraitDir = path.join(srcAssets, 'images');
+          const sourceDirs = [path.resolve(import.meta.dirname, 'public', portraitDir), legacyPortraitDir];
           const outputPortraitDir = path.join(outputDir, portraitDir);
           await fs.mkdir(outputPortraitDir, { recursive: true });
-          for (const name of (await fs.readdir(sourceDir)).filter(name => name.endsWith('.jpg'))) {
-            // Keep framing and the original URL; only the production copies get resized.
-            const image = sharp(path.join(sourceDir, name)).autoOrient().resize({
-              width: portraitMaxPx, height: portraitMaxPx, fit: 'inside', withoutEnlargement: true,
-            });
-            await Promise.all([
-              image.clone().jpeg({ quality: 82, mozjpeg: true }).toFile(path.join(outputPortraitDir, name)),
-              image.clone().webp({ quality: 78 }).toFile(path.join(outputPortraitDir, name.replace(/\.jpg$/, '.webp'))),
-            ]);
+          const packed = new Set<string>();
+          for (const sourceDir of sourceDirs) {
+            for (const file of await fs.readdir(sourceDir, { withFileTypes: true })) {
+              const { name } = file;
+              if (!file.isFile() || !name.endsWith('.jpg') || packed.has(name)) continue;
+              const source = path.join(sourceDir, name);
+              const jpeg = path.join(outputPortraitDir, name);
+              const webp = jpeg.replace(/\.jpg$/, '.webp');
+              // The resolver maps legacy /src/assets/images paths here. Keep both URLs.
+              if (sourceDir === legacyPortraitDir && (await fs.stat(source)).size === 0) {
+                const slug = name.match(/^([\w-]+)_portrait_\d+\.jpg$/)?.[1].replaceAll('_', '-');
+                const fallback = `${slug}-illustration.jpg`;
+                if (!slug || !packed.has(fallback)) {
+                  this.warn(`Empty legacy portrait with no bundled illustration: ${name}`);
+                  continue;
+                }
+                const fallbackJpeg = path.join(outputPortraitDir, fallback);
+                await Promise.all([
+                  fs.copyFile(fallbackJpeg, jpeg),
+                  fs.copyFile(fallbackJpeg.replace(/\.jpg$/, '.webp'), webp),
+                  fs.copyFile(fallbackJpeg, path.join(outputSrcAssets, 'images', name)),
+                ]);
+              } else {
+                const image = sharp(source).autoOrient().resize({
+                  width: portraitMaxPx, height: portraitMaxPx, fit: 'inside', withoutEnlargement: true,
+                });
+                await Promise.all([
+                  image.clone().jpeg({ quality: 82, mozjpeg: true }).toFile(jpeg),
+                  image.clone().webp({ quality: 78 }).toFile(webp),
+                ]);
+              }
+              packed.add(name);
+            }
           }
         },
       },

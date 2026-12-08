@@ -9,9 +9,10 @@ const MODEL = 'deepseek-flash';
 const CIPHER = 'aes-256-gcm';
 const SETTINGS_TTL_MS = 30_000;
 
+type EncryptedSetting = { value: string | null; expiresAt: number };
 type SettingRead = {
-  cached?: { value: string | null; expiresAt: number };
-  pending?: Promise<string | null>;
+  cached?: EncryptedSetting;
+  pending?: { result: Promise<EncryptedSetting>; expiresAt: number };
 };
 let settingRead: SettingRead = {};
 
@@ -28,37 +29,52 @@ function encryptionKey(): Buffer {
   return createHash('sha256').update('bigoldsaid:deepseek:v1:').update(secret).digest();
 }
 
-function readEncryptedKey(read: SettingRead): Promise<string | null> {
-  if (read.cached && read.cached.expiresAt > Date.now()) return Promise.resolve(read.cached.value);
-  read.pending ??= getSystemSetting(SETTINGS_KEY).then((value) => {
-    read.cached = { value, expiresAt: Date.now() + SETTINGS_TTL_MS };
-    return value;
-  }).finally(() => { read.pending = undefined; });
-  return read.pending;
+function readEncryptedKey(read: SettingRead): Promise<EncryptedSetting> {
+  const now = performance.now();
+  if (read.cached && read.cached.expiresAt > now) return Promise.resolve(read.cached);
+  if (read.pending && read.pending.expiresAt > now) return read.pending.result;
+
+  // The database may return an older snapshot after another instance has updated it.
+  const expiresAt = now + SETTINGS_TTL_MS;
+  const result = getSystemSetting(SETTINGS_KEY).then((value) => {
+    const entry = { value, expiresAt };
+    if (read === settingRead && read.pending?.result === result && expiresAt > performance.now()) read.cached = entry;
+    return entry;
+  }).finally(() => {
+    if (read.pending?.result === result) read.pending = undefined;
+  });
+  read.pending = { result, expiresAt };
+  return result;
 }
 
-export async function getDeepSeekApiKey(): Promise<string | null> {
-  let stored: string | null;
+export async function getDeepSeekCredential(): Promise<{ key: string | null; isCurrent: () => boolean }> {
   for (;;) {
     const read = settingRead;
+    let entry: EncryptedSetting;
     try {
-      stored = await readEncryptedKey(read);
+      entry = await readEncryptedKey(read);
     } catch (cause) {
       if (read !== settingRead) continue;
       throw new AiServiceError('暂时无法读取 DeepSeek 配置，请稍后重试。', 503, 'MODEL_ERROR', cause);
     }
-    // A save/delete may have committed while this caller awaited the old read.
-    if (read === settingRead) break;
+    // Recheck this same snapshot immediately before dispatching an upstream attempt.
+    const isCurrent = () => read === settingRead && entry.expiresAt > performance.now();
+    if (!isCurrent()) continue;
+    if (entry.value === null) return { key: null, isCurrent };
+    try {
+      const [iv, tag, encrypted] = entry.value.split('.').map((part) => Buffer.from(part, 'base64url'));
+      const decipher = createDecipheriv(CIPHER, encryptionKey(), iv);
+      decipher.setAuthTag(tag);
+      const key = Buffer.concat([decipher.update(encrypted), decipher.final()]).toString('utf8');
+      return { key, isCurrent };
+    } catch {
+      throw new AiServiceError('无法读取 DeepSeek API Key，请在管理端重新保存。', 503, 'AUTH_ERROR');
+    }
   }
-  if (stored === null) return null;
-  try {
-    const [iv, tag, encrypted] = stored.split('.').map((part) => Buffer.from(part, 'base64url'));
-    const decipher = createDecipheriv(CIPHER, encryptionKey(), iv);
-    decipher.setAuthTag(tag);
-    return Buffer.concat([decipher.update(encrypted), decipher.final()]).toString('utf8');
-  } catch {
-    throw new AiServiceError('无法读取 DeepSeek API Key，请在管理端重新保存。', 503, 'AUTH_ERROR');
-  }
+}
+
+export async function getDeepSeekApiKey(): Promise<string | null> {
+  return (await getDeepSeekCredential()).key;
 }
 
 async function writeEncryptedKey(value: string | null): Promise<void> {
@@ -170,9 +186,13 @@ export async function generateDeepSeekContent(
     ...(jsonOutput && tools.length === 0 && { response_format: { type: 'json_object' } }),
     ...(tools.length > 0 && { tools }),
   });
-  const choice = payload.choices?.[0];
-  if (payload.error || !choice || choice.finish_reason === 'length') {
+  const choice = payload?.choices?.[0];
+  if (payload?.error || !choice || choice.finish_reason === 'length') {
     throw new AiServiceError('DeepSeek 未能返回完整结果，请稍后再试。', 502, 'MODEL_ERROR');
+  }
+  const text = typeof choice.message?.content === 'string' ? choice.message.content : '';
+  if (!readUrl && !text.trim() && choice.finish_reason !== 'content_filter') {
+    throw new AiServiceError('DeepSeek 未返回有效内容，请稍后再试。', 502, 'EMPTY_RESPONSE');
   }
   const calls = choice.message?.server_tool_calls?.flatMap((step) => step.calls ?? [])
     .filter((call) => call.status === 'completed') ?? [];
@@ -187,7 +207,7 @@ export async function generateDeepSeekContent(
     ? [{ retrievedUrl: call.page.url, urlRetrievalStatus: UrlRetrievalStatus.URL_RETRIEVAL_STATUS_SUCCESS }]
     : []);
   return {
-    text: readUrl && verifiedReads.length === 0 ? '' : choice.message?.content ?? '',
+    text: readUrl && verifiedReads.length === 0 ? '' : text,
     candidates: [{
       finishReason: choice.finish_reason === 'content_filter' ? FinishReason.SAFETY : undefined,
       groundingMetadata: { groundingChunks },

@@ -3,7 +3,8 @@ import test, { type TestContext } from 'node:test';
 import type { GenerateContentParameters } from '@google/genai';
 import { createPool } from '../src/db/index.ts';
 import { getDeepSeekApiKey, saveDeepSeekApiKey } from '../src/lib/deepseek.ts';
-import { fetchContentFromUrlWithAi, getGeminiClient, hasTextAi } from '../src/lib/gemini.ts';
+import { discoverLeaderPublicVoicesWithSearch, fetchContentFromUrlWithAi, getGeminiClient, hasTextAi } from '../src/lib/gemini.ts';
+import { createHarness } from './autoCrawlHarness.ts';
 
 const page = 'https://example.com/interview';
 const deepSeekText = 'This is the original transcript returned by DeepSeek.';
@@ -50,16 +51,25 @@ async function fixture(t: TestContext, gemini = false) {
     return Response.json({ data: [{ id: 'deepseek-flash' }] });
   });
   await saveDeepSeekApiKey(null);
-  return { state, chat(respond: (attempt: number, options: RequestInit) => Response | Promise<Response>) {
+  return { state, chat(respond: (attempt: number, options: RequestInit) => Response | Promise<Response>, tool = 'deepseek_read_url') {
     provider.mock.mockImplementation(async (url: Parameters<typeof fetch>[0], options?: RequestInit) => {
       assert.equal(typeof url, 'string');
       if (String(url).endsWith('/models')) return Response.json({ data: [{ id: 'deepseek-flash' }] });
       assert.equal(url, 'https://api.deepseek.com/chat/completions');
-      assert.equal(JSON.parse(String(options?.body)).tools[0].type, 'deepseek_read_url');
+      assert.equal(JSON.parse(String(options?.body)).tools[0].type, tool);
       return respond(++calls, options ?? {});
     });
     return () => calls;
   } };
+}
+
+const discoveryInput = {
+  leaderName: 'Fixture Leader', company: 'Fixture Lab', title: 'Researcher',
+  today: '2026-12-07', lookbackDays: 1, domainTags: ['能源'],
+};
+
+function discoveryResponse(text: string) {
+  return Response.json({ choices: [{ finish_reason: 'stop', message: { content: text } }] });
 }
 
 function verifiedRead() {
@@ -109,6 +119,55 @@ test('an invalid upstream key goes straight to the configured fallback', async t
   geminiTranscript(t);
   assert.match(await fetchContentFromUrlWithAi(page), /Gemini fallback/);
   assert.equal(calls(), 1);
+});
+
+test('a removed DeepSeek key is not sent again by a pending retry', async t => {
+  const f = await fixture(t, true);
+  await saveDeepSeekApiKey('fake-provider-key');
+  const calls = f.chat(async attempt => {
+    if (attempt !== 1) return verifiedRead();
+    await saveDeepSeekApiKey(null);
+    return Response.json({}, { status: 503 });
+  });
+  geminiTranscript(t);
+  assert.match(await fetchContentFromUrlWithAi(page), /Gemini fallback/);
+  assert.equal(calls(), 1);
+});
+
+test('blank or malformed discovery output falls back to a usable Gemini result', async t => {
+  const f = await fixture(t, true);
+  await saveDeepSeekApiKey('fake-provider-key');
+  const calls = f.chat(attempt => discoveryResponse(attempt === 1 ? '  ' : 'not a search result'), 'deepseek_web_search');
+  const generate = t.mock.method(getGeminiClient().models, 'generateContent', async () => ({
+    text: '[]',
+    candidates: [{ groundingMetadata: { groundingChunks: [{ web: { uri: page, title: 'Search was completed' } }] } }],
+  }));
+  for (let request = 0; request < 2; request++) {
+    const result = await discoverLeaderPublicVoicesWithSearch(discoveryInput);
+    assert.deepEqual(result, { items: [], groundingSources: [{ uri: page, title: 'Search was completed' }] });
+  }
+  assert.equal(calls(), 2, 'do not retry malformed results with the same provider');
+  assert.equal(generate.mock.callCount(), 2);
+});
+
+test('blank responses from both providers leave the scheduled crawl free to retry that day', async t => {
+  const f = await fixture(t, true);
+  await saveDeepSeekApiKey('fake-provider-key');
+  let outage = true;
+  f.chat(() => discoveryResponse(outage ? '' : '[]'), 'deepseek_web_search');
+  const generate = t.mock.method(getGeminiClient().models, 'generateContent', async () => ({ text: '' }));
+  const harness = createHarness({ search: params => discoverLeaderPublicVoicesWithSearch({ ...discoveryInput, ...params }) });
+  await harness.tick();
+  await harness.settle();
+  assert.equal(harness.run().status, 'failed');
+  assert.equal(harness.run().leadersScanned, 0);
+  assert.equal(generate.mock.callCount(), 1);
+  outage = false;
+  await harness.tick('2026-12-07T00:20:00Z');
+  await harness.settle();
+  assert.equal(harness.run(1).status, 'completed', 'an explicit empty search result is a valid scan');
+  assert.equal(harness.run(1).leadersScanned, 1);
+  assert.equal(generate.mock.callCount(), 1, 'a valid empty result from DeepSeek needs no fallback');
 });
 
 test('retries a DeepSeek connection failure, but not an invalid request', async t => {
@@ -220,7 +279,7 @@ test('a settings database read failure is not cached and does not break the stat
 test('coalesces cache misses and sees another instance’s update after the TTL', async t => {
   const { state } = await fixture(t);
   let now = 1_000;
-  t.mock.method(Date, 'now', () => now);
+  t.mock.method(performance, 'now', () => now);
   await saveDeepSeekApiKey('fake-first-key');
   assert.notEqual(state.stored, 'fake-first-key');
   assert.deepEqual(await Promise.all([getDeepSeekApiKey(), getDeepSeekApiKey()]), ['fake-first-key', 'fake-first-key']);
@@ -257,5 +316,26 @@ test('an in-flight lookup cannot restore a key removed while that lookup was pen
   state.readGate = null;
   unblock();
   assert.equal(await pending, null);
+  assert.equal(await getDeepSeekApiKey(), null);
+});
+
+test('a settings snapshot that arrives after the TTL cannot renew a remotely removed key', async t => {
+  const { state } = await fixture(t);
+  let now = 1_000;
+  t.mock.method(Date, 'now', () => now);
+  t.mock.method(performance, 'now', () => now);
+  await saveDeepSeekApiKey('fake-removed-key');
+  let unblock!: () => void;
+  state.readGate = new Promise<void>(resolve => { unblock = resolve; });
+  const started = new Promise<void>(resolve => { state.onRead = resolve; });
+  const delayed = getDeepSeekApiKey();
+  await started;
+  state.stored = null; // Simulate another instance deleting the setting with no local invalidation signal.
+  now += 31_000;
+  state.readGate = null;
+  const fresh = getDeepSeekApiKey();
+  unblock();
+  assert.deepEqual(await Promise.all([delayed, fresh]), [null, null]);
+  assert.equal(state.reads, 2, 'an expired pending snapshot cannot keep newer requests tied to it');
   assert.equal(await getDeepSeekApiKey(), null);
 });

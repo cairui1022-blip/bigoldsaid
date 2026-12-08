@@ -131,6 +131,40 @@ test('the production build still serves existing unbundled source image URLs', a
   assert.deepEqual(response.body, readFileSync(resolve(__dirname, '..', `.${path}`)));
 });
 
+test('a portrait URL resolved from a legacy database row serves optimized JPEG and WebP', async () => {
+  const { resolveLeaderPortrait } = await import('../src/db/leaderPortraits.ts');
+  const storedUrl = '/src/assets/images/kristalina_georgieva_portrait_1796139636650.jpg';
+  const { url } = resolveLeaderPortrait('Kristalina Georgieva', storedUrl);
+  assert.ok(url);
+  const original = readFileSync(resolve(__dirname, '..', `.${storedUrl}`));
+  for (const format of ['jpeg', 'webp']) {
+    const response = await get(url, { Accept: `image/${format}` });
+    assert.equal(response.status, 200, `production must serve ${url}`);
+    assert.equal(response.headers['content-type'], `image/${format}`);
+    assert.match(response.headers.vary, /\bAccept\b/i);
+    assert.ok(response.body.length > 0 && response.body.length < original.length / 10);
+  }
+});
+
+test('an empty legacy portrait uses its existing illustration rather than an empty response', async () => {
+  const { resolveLeaderPortrait } = await import('../src/db/leaderPortraits.ts');
+  const storedUrl = '/src/assets/images/vitalik_buterin_portrait_1796139639805.jpg';
+  const { url } = resolveLeaderPortrait('Vitalik Buterin', storedUrl);
+  assert.ok(url);
+  const illustration = '/assets/portraits/vitalik-buterin-illustration.jpg';
+  for (const format of ['jpeg', 'webp']) {
+    const headers = { Accept: `image/${format}` };
+    const [actual, fallback] = await Promise.all([get(url, headers), get(illustration, headers)]);
+    assert.equal(actual.status, 200);
+    assert.equal(actual.headers['content-type'], `image/${format}`);
+    assert.ok(actual.body.length > 0);
+    assert.deepEqual(actual.body, fallback.body);
+  }
+  const old = await get(storedUrl);
+  assert.equal(old.status, 200);
+  assert.deepEqual(old.body, (await get(illustration)).body);
+});
+
 test('JSON delivery also honors a rejected gzip encoding', async () => {
   const plain = await get('/api/prompts-spec', { 'Accept-Encoding': 'gzip;q=0' });
   const compressed = await get('/api/prompts-spec', { 'Accept-Encoding': 'gzip' });

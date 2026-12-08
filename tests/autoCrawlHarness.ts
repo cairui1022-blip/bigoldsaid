@@ -28,6 +28,11 @@ export interface HarnessItem {
   reasoningPremise?: string | null;
 }
 
+type HarnessSearchResult = {
+  items: HarnessItem[];
+  groundingSources: Array<{ title: string; uri: string }>;
+};
+
 export interface HarnessOptions {
   leaderCount?: number;
   leaders?: HarnessLeader[];
@@ -35,10 +40,7 @@ export interface HarnessOptions {
   now?: string;
   hasApiKey?: boolean;
   failRunInsert?: boolean;
-  search?: (params: { leaderName: string; today: string; lookbackDays: number }) => {
-    items: HarnessItem[];
-    groundingSources: Array<{ title: string; uri: string }>;
-  };
+  search?: (params: { leaderName: string; today: string; lookbackDays: number }) => HarnessSearchResult | Promise<HarnessSearchResult>;
   sources?: Record<string, { rawText: string; publishedAt?: string; sourceTitle?: string; author?: string }>;
   redirects?: Record<string, string>;
 }
