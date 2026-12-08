@@ -1,7 +1,9 @@
 import {
+  FinishReason,
   GoogleGenAI,
   ThinkingLevel,
   Type,
+  UrlRetrievalStatus,
 } from '@google/genai';
 import {
   EXTRACTION_SYSTEM_PROMPT,
@@ -17,12 +19,14 @@ import { formatDateShort, HORIZON_LABELS } from './format.ts';
 import { rankRagViewpoints } from './ragRanking.ts';
 import { AiServiceError } from './aiServiceError.ts';
 import { generateDeepSeekContent, getDeepSeekApiKey, type TextGenerationRequest, type TextGenerationResponse } from './deepseek.ts';
+import { publicEvidenceUrl, sourceKey } from './sourceEvidence.ts';
 
 export { AiServiceError } from './aiServiceError.ts';
 
 const PRIMARY_TEXT_MODEL = process.env.GEMINI_MODEL?.trim() || 'gemini-4-hydrogen';
 const FALLBACK_TEXT_MODEL = 'gemini-3.1-flash-lite';
 const DEFAULT_TIMEOUT_MS = 35_000;
+const DEEPSEEK_LOOKUP_TIMEOUT_MS = 3_000;
 
 let sharedClient: GoogleGenAI | null = null;
 let sharedClientKey: string | undefined;
@@ -36,7 +40,13 @@ export function hasGeminiApiKey(): boolean {
 }
 
 export async function hasTextAi(): Promise<boolean> {
-  return hasGeminiApiKey() || Boolean(await getDeepSeekApiKey());
+  if (hasGeminiApiKey()) return true;
+  try {
+    return Boolean(await withTimeout(getDeepSeekApiKey(), DEEPSEEK_LOOKUP_TIMEOUT_MS));
+  } catch {
+    // Availability is best-effort. The settings endpoint still reports the actual error.
+    return false;
+  }
 }
 
 export function getGeminiClient(): GoogleGenAI {
@@ -144,14 +154,15 @@ function classifyGeminiError(error: unknown): AiServiceError {
   );
 }
 
-function isRetryableError(error: unknown): boolean {
-  if (error instanceof AiServiceError) {
-    return (
-      error.code === 'TIMEOUT' ||
-      error.code === 'RATE_LIMIT' ||
-      error.code === 'OVERLOADED'
-    );
-  }
+function isTransientAiError(error: unknown): boolean {
+  return error instanceof AiServiceError && (
+    error.code === 'TIMEOUT' || error.code === 'RATE_LIMIT' ||
+    error.code === 'OVERLOADED' || error.code === 'NETWORK_ERROR'
+  );
+}
+
+function isRetryableGeminiError(error: unknown): boolean {
+  if (error instanceof AiServiceError) return isTransientAiError(error);
   const errObj = error as { status?: number } | null;
   if (
     errObj?.status === 429 ||
@@ -233,25 +244,58 @@ function parseModelJson<T>(rawText: string | undefined, contextLabel: string): T
   }
 }
 
-/**
- * Resilient wrapper around ai.models.generateContent with:
- * - Pre-flight API key check
- * - Per-attempt timeout
- * - Exponential backoff with jitter on transient 503/429/timeout spikes
- * - Automatic fallback to gemini-3.1-flash-lite if primary model hits temporary overload
- */
+/** One deadline covers settings lookup, provider attempts, and backoff. */
 async function generateContentResilient(
   params: TextGenerationRequest,
   options?: { timeoutMs?: number; allowFallbackModel?: boolean }
 ): Promise<TextGenerationResponse> {
-  const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const deepSeekKey = await getDeepSeekApiKey();
-  if (deepSeekKey) return generateDeepSeekContent(deepSeekKey, params, timeoutMs);
-  if (!hasGeminiApiKey()) {
+  const deadline = performance.now() + (options?.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  const timeLeft = (until: number) => Math.max(0, Math.floor(until - performance.now()));
+  const geminiConfigured = hasGeminiApiKey();
+  let deepSeekKey: string | null = null;
+  let deepSeekError: unknown;
+  try {
+    deepSeekKey = await withTimeout(getDeepSeekApiKey(), Math.min(timeLeft(deadline), DEEPSEEK_LOOKUP_TIMEOUT_MS));
+  } catch (error) {
+    deepSeekError = error;
+  }
+
+  if (deepSeekKey) {
+    // Leave ~40% of the remaining time for Gemini instead of retrying into its budget.
+    const deepSeekDeadline = deadline - (geminiConfigured ? Math.floor(timeLeft(deadline) * 0.4) : 0);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt > 0) {
+        const backoff = 300 + Math.floor(Math.random() * 100);
+        if (timeLeft(deepSeekDeadline) <= backoff) break;
+        await sleep(backoff);
+      }
+      const available = timeLeft(deepSeekDeadline);
+      if (!available) break;
+      try {
+        const attemptTimeout = attempt === 0 ? Math.max(1, Math.floor(available * 0.6)) : available;
+        return await generateDeepSeekContent(deepSeekKey, params, attemptTimeout);
+      } catch (error) {
+        deepSeekError = error;
+        if (!isTransientAiError(error)) break;
+      }
+    }
+  }
+
+  if (!geminiConfigured) {
+    if (deepSeekError) throw deepSeekError;
+    if (deepSeekKey) throw new AiServiceError('AI 思考响应超时，请点击重试再试一次。', 504, 'TIMEOUT');
     throw new AiServiceError('AI 服务尚未配置。管理员可在「AI 设置」中配置 DeepSeek API Key。', 503, 'NO_API_KEY');
   }
+  if (deepSeekError) {
+    console.warn('[Text AI] Falling back to Gemini:', deepSeekError instanceof AiServiceError ? deepSeekError.code : 'MODEL_ERROR');
+  }
+  return generateGeminiContent(params, options?.allowFallbackModel ?? true, () => timeLeft(deadline));
+}
+
+async function generateGeminiContent(
+  params: TextGenerationRequest, allowFallback: boolean, remainingMs: () => number,
+): Promise<TextGenerationResponse> {
   const ai = getGeminiClient();
-  const allowFallback = options?.allowFallbackModel ?? true;
   const modelsToTry =
     allowFallback && PRIMARY_TEXT_MODEL !== FALLBACK_TEXT_MODEL
       ? [PRIMARY_TEXT_MODEL, FALLBACK_TEXT_MODEL]
@@ -264,9 +308,18 @@ async function generateContentResilient(
       if (attempt > 0) {
         const baseDelayMs = 800;
         const jitterMs = Math.floor(Math.random() * 350);
-        await sleep(baseDelayMs + jitterMs);
+        const backoff = baseDelayMs + jitterMs;
+        if (remainingMs() <= backoff) break;
+        await sleep(backoff);
       }
-      const nextConfig = { ...params.config };
+      const attemptTimeoutMs = Math.min(remainingMs(), attempt === 0 ? 14_000 : 16_000);
+      if (!attemptTimeoutMs) break;
+      const timeoutSignal = AbortSignal.timeout(attemptTimeoutMs);
+      const nextConfig = {
+        ...params.config,
+        abortSignal: params.config?.abortSignal ? AbortSignal.any([params.config.abortSignal, timeoutSignal]) : timeoutSignal,
+        httpOptions: { ...params.config?.httpOptions, timeout: attemptTimeoutMs, retryOptions: { attempts: 1 } },
+      };
       if (attempt === 0) {
         if (!nextConfig.thinkingConfig) {
           nextConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
@@ -275,8 +328,6 @@ async function generateContentResilient(
         // Strip thinkingConfig on retry/fallback so model-specific thinking constraints never block recovery
         delete nextConfig.thinkingConfig;
       }
-      const attemptTimeoutMs =
-        attempt === 0 ? Math.min(timeoutMs, 14_000) : Math.min(timeoutMs, 16_000);
       return await withTimeout(
         ai.models.generateContent({
           ...params,
@@ -295,13 +346,13 @@ async function generateContentResilient(
         `[Gemini] attempt ${attempt + 1}/${modelsToTry.length} failed on ${model}:`,
         errMsg
       );
-      if (!isRetryableError(error)) {
+      if (!isRetryableGeminiError(error)) {
         break;
       }
     }
   }
 
-  throw classifyGeminiError(lastError);
+  throw classifyGeminiError(lastError ?? new AiServiceError('AI 思考响应超时，请点击重试再试一次。', 504, 'TIMEOUT'));
 }
 
 /**
@@ -404,7 +455,13 @@ export async function fetchContentFromUrlWithAi(url: string): Promise<string> {
     },
     { allowFallbackModel: false }
   );
-  return (response.text ?? '').trim();
+  // Neither provider's prose is evidence unless its URL tool read the requested source.
+  const candidate = response.candidates?.[0];
+  const verified = candidate?.urlContextMetadata?.urlMetadata?.some((entry) =>
+    entry.urlRetrievalStatus === UrlRetrievalStatus.URL_RETRIEVAL_STATUS_SUCCESS &&
+    publicEvidenceUrl(entry.retrievedUrl) !== null && sourceKey(entry.retrievedUrl!) === sourceKey(url)
+  );
+  return verified && candidate?.finishReason !== FinishReason.SAFETY ? (response.text ?? '').trim() : '';
 }
 
 export interface ExtractPipelineOutput {

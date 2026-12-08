@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { lazy, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Activity,
   Award,
@@ -23,18 +23,20 @@ import { ResearchWorkspaceProvider, useResearchWorkspace } from './context/Resea
 import { apiGet, getCachedApiGet, invalidateApiCache } from './lib/api.ts';
 import type { LeaderRecord, ViewpointRecord } from './types/research.ts';
 import { PulseFeedView } from './components/PulseFeedView.tsx';
-import { HorizonMatrixView } from './components/HorizonMatrixView.tsx';
-import { CredibilityLeaderboardView } from './components/CredibilityLeaderboardView.tsx';
-import { PaperProductBridgeView } from './components/PaperProductBridgeView.tsx';
-import { LeaderProfileView } from './components/LeaderProfileView.tsx';
-import { LeaderChatView } from './components/LeaderChatView.tsx';
-import { ThesisNotebookView } from './components/ThesisNotebookView.tsx';
-import { RagSearchView } from './components/RagSearchView.tsx';
-import { AdminPortalShell } from './components/AdminPortalShell.tsx';
-import { AuthModal } from './components/AuthModal.tsx';
-import { EvidenceDrawer } from './components/EvidenceDrawer.tsx';
-import { PkModal } from './components/PkModal.tsx';
-import { SaveToNotebookModal } from './components/SaveToNotebookModal.tsx';
+import { LazyContent, LazyDialog } from './components/LazyContent.tsx';
+
+const HorizonMatrixView = lazy(() => import('./components/HorizonMatrixView.tsx').then(m => ({ default: m.HorizonMatrixView })));
+const CredibilityLeaderboardView = lazy(() => import('./components/CredibilityLeaderboardView.tsx').then(m => ({ default: m.CredibilityLeaderboardView })));
+const PaperProductBridgeView = lazy(() => import('./components/PaperProductBridgeView.tsx').then(m => ({ default: m.PaperProductBridgeView })));
+const LeaderProfileView = lazy(() => import('./components/LeaderProfileView.tsx').then(m => ({ default: m.LeaderProfileView })));
+const LeaderChatView = lazy(() => import('./components/LeaderChatView.tsx').then(m => ({ default: m.LeaderChatView })));
+const ThesisNotebookView = lazy(() => import('./components/ThesisNotebookView.tsx').then(m => ({ default: m.ThesisNotebookView })));
+const RagSearchView = lazy(() => import('./components/RagSearchView.tsx').then(m => ({ default: m.RagSearchView })));
+const AdminPortalShell = lazy(() => import('./components/AdminPortalShell.tsx').then(m => ({ default: m.AdminPortalShell })));
+const AuthModal = lazy(() => import('./components/AuthModal.tsx').then(m => ({ default: m.AuthModal })));
+const EvidenceDrawer = lazy(() => import('./components/EvidenceDrawer.tsx').then(m => ({ default: m.EvidenceDrawer })));
+const PkModal = lazy(() => import('./components/PkModal.tsx').then(m => ({ default: m.PkModal })));
+const SaveToNotebookModal = lazy(() => import('./components/SaveToNotebookModal.tsx').then(m => ({ default: m.SaveToNotebookModal })));
 
 type NavTab = 'pulse' | 'matrix' | 'credibility' | 'bridge' | 'leaders' | 'chat' | 'notebooks' | 'rag';
 
@@ -110,17 +112,19 @@ function RootRouter() {
 
   if (pathname.startsWith('/admin')) {
     return (
-      <AdminPortalShell
-        darkMode={darkMode}
-        onToggleDarkMode={() => setDarkMode((d) => !d)}
-        onNavigateUserApp={(chatLeaderId) => {
-          invalidateApiCache();
-          if (chatLeaderId) {
-            setPendingChatLeaderId(chatLeaderId);
-          }
-          navigate('/');
-        }}
-      />
+      <LazyContent onReturnHome={() => navigate('/')}>
+        <AdminPortalShell
+          darkMode={darkMode}
+          onToggleDarkMode={() => setDarkMode((d) => !d)}
+          onNavigateUserApp={(chatLeaderId) => {
+            invalidateApiCache();
+            if (chatLeaderId) {
+              setPendingChatLeaderId(chatLeaderId);
+            }
+            navigate('/');
+          }}
+        />
+      </LazyContent>
     );
   }
 
@@ -147,9 +151,9 @@ function WorkspaceShell({
   initialPendingChatLeaderId,
   onClearPendingChatLeader,
 }: WorkspaceShellProps) {
-  const { user, openAuthModal, signOutUser, authError } = useAuth();
+  const { user, authModalOpen, openAuthModal, closeAuthModal, signOutUser, authError } = useAuth();
   const { lang, toggleLang, t } = useLanguage();
-  const { notebooks, watchlistLoaded, watchlistError, dismissWatchlistError, refreshWorkspace } = useResearchWorkspace();
+  const { notebooks, watchlistLoaded, watchlistError, dismissWatchlistError, refreshWorkspace, saveDraft, closeSaveToNotebook } = useResearchWorkspace();
   const [activeTab, setActiveTab] = useState<NavTab>(tabFromLocation);
   const tabRef = useRef(activeTab);
   const [visitedPulse, setVisitedPulse] = useState(activeTab === 'pulse');
@@ -549,68 +553,70 @@ function WorkspaceShell({
             </div>
           )}
 
-          {activeTab === 'matrix' && (
-            <HorizonMatrixView
-              key={`matrix-${refreshTick}`}
-              leaders={leaders}
-              onSelectEvidence={selectEvidence}
-              onOpenLeader={handleOpenLeader}
-              onStartPkPair={handleStartPkPair}
-            />
-          )}
+          <LazyContent key={activeTab}>
+            {activeTab === 'matrix' && (
+              <HorizonMatrixView
+                key={`matrix-${refreshTick}`}
+                leaders={leaders}
+                onSelectEvidence={selectEvidence}
+                onOpenLeader={handleOpenLeader}
+                onStartPkPair={handleStartPkPair}
+              />
+            )}
 
-          {activeTab === 'credibility' && (
-            <CredibilityLeaderboardView
-              key={`credibility-${refreshTick}`}
-              onSelectEvidence={selectEvidence}
-              onOpenLeader={handleOpenLeader}
-            />
-          )}
+            {activeTab === 'credibility' && (
+              <CredibilityLeaderboardView
+                key={`credibility-${refreshTick}`}
+                onSelectEvidence={selectEvidence}
+                onOpenLeader={handleOpenLeader}
+              />
+            )}
 
-          {activeTab === 'bridge' && (
-            <PaperProductBridgeView
-              key={`bridge-${refreshTick}`}
-              onSelectEvidence={selectEvidence}
-              onOpenLeader={handleOpenLeader}
-              onStartPkPair={handleStartPkPair}
-            />
-          )}
+            {activeTab === 'bridge' && (
+              <PaperProductBridgeView
+                key={`bridge-${refreshTick}`}
+                onSelectEvidence={selectEvidence}
+                onOpenLeader={handleOpenLeader}
+                onStartPkPair={handleStartPkPair}
+              />
+            )}
 
-          {activeTab === 'leaders' && (
-            <LeaderProfileView
-              leaders={leaders}
-              selectedLeaderId={selectedLeaderId}
-              onSelectLeader={setSelectedLeaderId}
-              onSelectEvidence={selectEvidence}
-              onStartPk={(leaderId, domainTag) => handleStartPk(leaderId, domainTag)}
-              onChatWithLeader={handleOpenChatWithLeader}
-            />
-          )}
+            {activeTab === 'leaders' && (
+              <LeaderProfileView
+                leaders={leaders}
+                selectedLeaderId={selectedLeaderId}
+                onSelectLeader={setSelectedLeaderId}
+                onSelectEvidence={selectEvidence}
+                onStartPk={(leaderId, domainTag) => handleStartPk(leaderId, domainTag)}
+                onChatWithLeader={handleOpenChatWithLeader}
+              />
+            )}
 
-          {activeTab === 'chat' && (
-            <LeaderChatView
-              leaders={leaders}
-              initialLeaderId={chatLeaderId}
-              onSelectEvidence={selectEvidence}
-              onOpenLeader={handleOpenLeader}
-            />
-          )}
+            {activeTab === 'chat' && (
+              <LeaderChatView
+                leaders={leaders}
+                initialLeaderId={chatLeaderId}
+                onSelectEvidence={selectEvidence}
+                onOpenLeader={handleOpenLeader}
+              />
+            )}
 
-          {activeTab === 'notebooks' && (
-            <ThesisNotebookView
-              viewpoints={notebookViewpoints}
-              leaders={leaders}
-              onSelectEvidence={selectEvidence}
-              onOpenLeader={handleOpenLeader}
-            />
-          )}
+            {activeTab === 'notebooks' && (
+              <ThesisNotebookView
+                viewpoints={notebookViewpoints}
+                leaders={leaders}
+                onSelectEvidence={selectEvidence}
+                onOpenLeader={handleOpenLeader}
+              />
+            )}
 
-          {activeTab === 'rag' && (
-            <RagSearchView
-              onSelectEvidence={selectEvidence}
-              onOpenLeader={handleOpenLeader}
-            />
-          )}
+            {activeTab === 'rag' && (
+              <RagSearchView
+                onSelectEvidence={selectEvidence}
+                onOpenLeader={handleOpenLeader}
+              />
+            )}
+          </LazyContent>
         </main>
       </div>
 
@@ -634,37 +640,42 @@ function WorkspaceShell({
         </div>
       )}
 
-      {/* Global Slide-Over Evidence Drawer */}
-      <EvidenceDrawer
-        viewpoint={evidenceVp}
-        onClose={closeEvidence}
-        onOpenLeader={handleOpenLeader}
-        onStartPk={(leaderId, domainTag) => handleStartPk(leaderId, domainTag)}
-        onChatWithLeader={handleOpenChatWithLeader}
-        onViewpointUpdated={(updated) => {
-          setEvidenceVp(previous => previous?.id === updated.id ? updated : previous);
-          setNotebookViewpoints((prev) => prev.map((v) => (v.id === updated.id ? updated : v)));
-          invalidateApiCache();
-          setRefreshTick((tick) => tick + 1);
-        }}
-      />
+      {/* Dialog chunks are not loaded until the corresponding action opens them. */}
+      <LazyDialog open={Boolean(evidenceVp)} onClose={closeEvidence}>
+        <EvidenceDrawer
+          viewpoint={evidenceVp}
+          onClose={closeEvidence}
+          onOpenLeader={handleOpenLeader}
+          onStartPk={(leaderId, domainTag) => handleStartPk(leaderId, domainTag)}
+          onChatWithLeader={handleOpenChatWithLeader}
+          onViewpointUpdated={(updated) => {
+            setEvidenceVp(previous => previous?.id === updated.id ? updated : previous);
+            setNotebookViewpoints((prev) => prev.map((v) => (v.id === updated.id ? updated : v)));
+            invalidateApiCache();
+            setRefreshTick((tick) => tick + 1);
+          }}
+        />
+      </LazyDialog>
 
-      {/* Global Dual Leader PK Modal */}
-      <PkModal
-        open={pkOpen}
-        leaders={leaders}
-        initialLeaderAId={pkLeaderA}
-        initialLeaderBId={pkLeaderB}
-        initialDomain={pkDomain}
-        onClose={() => setPkOpen(false)}
-        onSelectEvidence={selectEvidence}
-      />
+      <LazyDialog open={pkOpen} onClose={() => setPkOpen(false)}>
+        <PkModal
+          open={pkOpen}
+          leaders={leaders}
+          initialLeaderAId={pkLeaderA}
+          initialLeaderBId={pkLeaderB}
+          initialDomain={pkDomain}
+          onClose={() => setPkOpen(false)}
+          onSelectEvidence={selectEvidence}
+        />
+      </LazyDialog>
 
-      {/* Global Phone / Google Auth Modal */}
-      <AuthModal />
+      <LazyDialog open={authModalOpen} onClose={closeAuthModal}>
+        <AuthModal />
+      </LazyDialog>
 
-      {/* Global Quick-Save to Thesis Notebook Modal */}
-      <SaveToNotebookModal />
+      <LazyDialog open={Boolean(saveDraft)} onClose={closeSaveToNotebook}>
+        <SaveToNotebookModal />
+      </LazyDialog>
     </div>
   );
 }

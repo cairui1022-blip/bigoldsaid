@@ -9,6 +9,7 @@ import { CandidateBatchSchema, reviewCandidates } from './src/db/candidateReview
 import { rankRagViewpoints } from './src/lib/ragRanking.ts';
 import { assertDeploymentConfig, allowAdminBootstrap } from './src/lib/deploymentPolicy.ts';
 import { createAiBudget, readAiBudgetConfig } from './src/lib/aiBudget.ts';
+import { mountProductionFrontend } from './src/lib/staticDelivery.ts';
 import { getDeepSeekApiKey, saveDeepSeekApiKey } from './src/lib/deepseek.ts';
 import { publicationWindow } from './src/lib/publicationWindow.ts';
 import { createHash } from 'node:crypto';
@@ -104,6 +105,7 @@ import {
   generateEmbedding,
   generateRagAnswer,
   generateWeeklyDigestSummary,
+  hasGeminiApiKey,
   hasTextAi,
   normalizeAndCompactCitations,
   synthesizeHorizonConsensus,
@@ -306,8 +308,10 @@ async function startServer() {
   assertDeploymentConfig(process.env);
   const allowBootstrap = allowAdminBootstrap(process.env);
   const aiBudget = createAiBudget(readAiBudgetConfig(process.env));
+  const tryReserveAi = (req: AuthRequest, units = 1) =>
+    aiBudget.reserve(req.user ? 'member' : 'guest', req.user?.uid ?? req.ip ?? 'anon', units);
   const reserveAi = (req: AuthRequest, res: express.Response, units = 1): boolean => {
-    const decision = aiBudget.reserve(req.user ? 'member' : 'guest', req.user?.uid ?? req.ip ?? 'anon', units);
+    const decision = tryReserveAi(req, units);
     if (decision === 'ok') return true;
     res.setHeader('Cache-Control', 'no-store');
     res.status(429).json({ error: decision === 'instance'
@@ -321,8 +325,8 @@ async function startServer() {
 
   // Lightweight gzip compression for JSON API responses >= 1 KB
   app.use('/api', (req, res, next) => {
-    const acceptEncoding = String(req.headers['accept-encoding'] ?? '');
-    if (!/\bgzip\b/i.test(acceptEncoding)) {
+    res.vary('Accept-Encoding');
+    if (req.acceptsEncodings('gzip', 'identity') !== 'gzip') {
       return next();
     }
     const origJson = res.json.bind(res);
@@ -338,7 +342,6 @@ async function startServer() {
           if (res.headersSent) return;
           res.setHeader('Content-Type', 'application/json; charset=utf-8');
           res.setHeader('Content-Encoding', 'gzip');
-          res.setHeader('Vary', 'Accept-Encoding');
           res.setHeader('Content-Length', String(compressed.length));
           res.end(compressed);
         })
@@ -1318,6 +1321,11 @@ async function startServer() {
       if (!rawText && !sourceUrl) {
         return res.status(400).json({ error: '请至少粘贴原始正文/字幕，或提供一个可抓取的链接 URL' });
       }
+      if (sourceUrl && !(rawText ? publicEvidenceUrl(sourceUrl) : manualPublicSourceUrl(sourceUrl))) {
+        return res.status(400).json({ error: '请提供有效的公开 HTTP(S) 来源链接。' });
+      }
+      // URL ingestion needs both retrieval and extraction; pasted text only needs extraction.
+      if (!reserveAi(req, res, rawText ? 1 : 2)) return;
 
       const allLeaders = await listLeaders();
       const leader = allLeaders.find((l) => l.id === leaderId);
@@ -1355,11 +1363,12 @@ async function startServer() {
         uploadedScreenshot ?? (autoYtId ? getYouTubeThumbnailUrl(autoYtId) : null);
       const resolvedCitation = sourceCitation?.trim() || title?.trim() || null;
 
+      const withEmbeddings = hasGeminiApiKey();
       const enrichedViewpoints = await Promise.all(
         extraction.viewpoints.map(async (vp) => {
-          const emb = await generateEmbedding(
-            `${leader.name} ${vp.domain_tag} ${vp.summary} ${vp.evidence_quote}`
-          );
+          const emb = withEmbeddings && tryReserveAi(req) === 'ok'
+            ? await generateEmbedding(`${leader.name} ${vp.domain_tag} ${vp.summary} ${vp.evidence_quote}`)
+            : null;
           return {
             summary: vp.summary,
             evidenceQuote: vp.evidence_quote,
@@ -1398,6 +1407,9 @@ async function startServer() {
         viewpoints: saved.viewpoints,
       });
     } catch (error) {
+      if (error instanceof AiServiceError) {
+        return res.status(error.statusCode).json({ error: error.message });
+      }
       console.error('Clipper ingest failed:', error);
       return res.status(500).json({
         error:
@@ -2212,11 +2224,7 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
-    });
+    mountProductionFrontend(app, path.resolve(__dirname, 'dist'));
   }
 
   const PORT = Number(process.env.PORT || 3000);

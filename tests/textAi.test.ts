@@ -1,0 +1,261 @@
+import assert from 'node:assert/strict';
+import test, { type TestContext } from 'node:test';
+import type { GenerateContentParameters } from '@google/genai';
+import { createPool } from '../src/db/index.ts';
+import { getDeepSeekApiKey, saveDeepSeekApiKey } from '../src/lib/deepseek.ts';
+import { fetchContentFromUrlWithAi, getGeminiClient, hasTextAi } from '../src/lib/gemini.ts';
+
+const page = 'https://example.com/interview';
+const deepSeekText = 'This is the original transcript returned by DeepSeek.';
+
+function env(t: TestContext, name: string, value?: string) {
+  const old = process.env[name];
+  if (value === undefined) delete process.env[name];
+  else process.env[name] = value;
+  t.after(() => {
+    if (old === undefined) delete process.env[name];
+    else process.env[name] = old;
+  });
+}
+
+async function fixture(t: TestContext, gemini = false) {
+  env(t, 'AUTH_SESSION_SECRET', 'only-for-unit-testing-not-a-real-session-secret');
+  env(t, 'GEMINI_API_KEY', gemini ? 'test-gemini-key-not-real' : undefined);
+  env(t, 'GOOGLE_API_KEY');
+  env(t, 'GOOGLE_GENAI_USE_VERTEXAI');
+  const state = { stored: null as string | null, reads: 0, failRead: false, readGate: null as Promise<void> | null, onRead: undefined as (() => void) | undefined };
+  t.mock.method(createPool(), 'query', async (query: { text: string }, args: unknown[]) => {
+    assert.equal(args[0], 'deepseek_api_key');
+    if (query.text.startsWith('select ')) {
+      state.reads++;
+      if (state.failRead) throw new Error('internal settings database error');
+      const snapshot = state.stored;
+      state.onRead?.();
+      await state.readGate;
+      return { rows: snapshot ? [[snapshot]] : [] };
+    }
+    if (query.text.startsWith('insert ')) {
+      state.stored = String(args[1]);
+      return { rows: [] };
+    }
+    if (query.text.startsWith('delete ')) {
+      state.stored = null;
+      return { rows: [] };
+    }
+    throw new Error('Unexpected settings query');
+  });
+  let calls = 0;
+  const provider = t.mock.method(globalThis, 'fetch', async (url: string) => {
+    assert.equal(url, 'https://api.deepseek.com/models');
+    return Response.json({ data: [{ id: 'deepseek-flash' }] });
+  });
+  await saveDeepSeekApiKey(null);
+  return { state, chat(respond: (attempt: number, options: RequestInit) => Response | Promise<Response>) {
+    provider.mock.mockImplementation(async (url: Parameters<typeof fetch>[0], options?: RequestInit) => {
+      assert.equal(typeof url, 'string');
+      if (String(url).endsWith('/models')) return Response.json({ data: [{ id: 'deepseek-flash' }] });
+      assert.equal(url, 'https://api.deepseek.com/chat/completions');
+      assert.equal(JSON.parse(String(options?.body)).tools[0].type, 'deepseek_read_url');
+      return respond(++calls, options ?? {});
+    });
+    return () => calls;
+  } };
+}
+
+function verifiedRead() {
+  return Response.json({ choices: [{ finish_reason: 'stop', message: {
+    content: deepSeekText,
+    server_tool_calls: [{ calls: [{ status: 'completed', type: 'deepseek_read_url', page: { url: page, title: 'Interview' } }] }],
+  } }] });
+}
+
+function geminiTranscript(t: TestContext, retrievedUrl: string | null = page) {
+  return t.mock.method(getGeminiClient().models, 'generateContent', async (params: GenerateContentParameters) => {
+    assert.equal(typeof params.contents, 'string');
+    assert.ok(String(params.contents).endsWith(page));
+    assert.deepEqual(params.config?.tools, [{ urlContext: {} }]);
+    return {
+      text: 'This transcript was returned by the configured Gemini fallback.',
+      candidates: [{ urlContextMetadata: { urlMetadata: [{
+        retrievedUrl: retrievedUrl ?? page,
+        urlRetrievalStatus: retrievedUrl ? 'URL_RETRIEVAL_STATUS_SUCCESS' : 'URL_RETRIEVAL_STATUS_ERROR',
+      }] } }],
+    };
+  });
+}
+
+test('retries a rate-limited DeepSeek read instead of dropping the request', async t => {
+  const f = await fixture(t);
+  await saveDeepSeekApiKey('fake-provider-key');
+  const calls = f.chat(n => n === 1 ? Response.json({}, { status: 429 }) : verifiedRead());
+  assert.equal(await fetchContentFromUrlWithAi(page), deepSeekText);
+  assert.equal(calls(), 2);
+});
+
+test('two upstream failures fall back to Gemini and keep the requested URL tool', async t => {
+  const f = await fixture(t, true);
+  await saveDeepSeekApiKey('fake-provider-key');
+  const calls = f.chat(() => Response.json({}, { status: 503 }));
+  const fallback = geminiTranscript(t);
+  assert.match(await fetchContentFromUrlWithAi(page), /Gemini fallback/);
+  assert.equal(calls(), 2);
+  assert.equal(fallback.mock.callCount(), 1);
+});
+
+test('an invalid upstream key goes straight to the configured fallback', async t => {
+  const f = await fixture(t, true);
+  await saveDeepSeekApiKey('fake-provider-key');
+  const calls = f.chat(() => Response.json({}, { status: 401 }));
+  geminiTranscript(t);
+  assert.match(await fetchContentFromUrlWithAi(page), /Gemini fallback/);
+  assert.equal(calls(), 1);
+});
+
+test('retries a DeepSeek connection failure, but not an invalid request', async t => {
+  const f = await fixture(t, true);
+  await saveDeepSeekApiKey('fake-provider-key');
+  const calls = f.chat(n => {
+    if (n === 1) throw new TypeError('fetch failed');
+    return Response.json({}, { status: 400 });
+  });
+  geminiTranscript(t);
+  assert.match(await fetchContentFromUrlWithAi(page), /Gemini fallback/);
+  assert.equal(calls(), 2);
+});
+
+test('a timed-out primary attempt can retry without consuming the time reserved for Gemini', async t => {
+  const f = await fixture(t, true);
+  await saveDeepSeekApiKey('fake-provider-key');
+  let now = 1000;
+  let attemptTimeout = 0;
+  let signal: AbortController;
+  t.mock.method(performance, 'now', () => now);
+  t.mock.method(AbortSignal, 'timeout', (ms: number) => {
+    attemptTimeout = ms;
+    signal = new AbortController();
+    return signal.signal;
+  });
+  const calls = f.chat(n => {
+    assert.ok(attemptTimeout > 0 && attemptTimeout < 35_000);
+    now += attemptTimeout;
+    if (n === 1) {
+      signal.abort();
+      throw signal.signal.reason;
+    }
+    return Response.json({}, { status: 503 });
+  });
+  const fallback = geminiTranscript(t);
+  assert.match(await fetchContentFromUrlWithAi(page), /Gemini fallback/);
+  assert.equal(calls(), 2);
+  const [{ arguments: [params] }] = fallback.mock.calls;
+  const geminiTimeout = params.config?.httpOptions?.timeout ?? 0;
+  assert.ok(geminiTimeout > 0 && geminiTimeout <= 36000 - now);
+});
+
+test('Gemini fallback does not return text if the URL tool could not read the original page', async t => {
+  const f = await fixture(t, true);
+  await saveDeepSeekApiKey('fake-provider-key');
+  f.chat(() => Response.json({}, { status: 401 }));
+  geminiTranscript(t, null);
+  assert.equal(await fetchContentFromUrlWithAi(page), '');
+});
+
+test('successful retrieval of an unrelated URL is not treated as reading the requested transcript', async t => {
+  await fixture(t, true);
+  geminiTranscript(t, 'https://example.com/another-interview');
+  assert.equal(await fetchContentFromUrlWithAi(page), '');
+});
+
+test('DeepSeek output without a completed URL read is never treated as source text', async t => {
+  const f = await fixture(t, true);
+  await saveDeepSeekApiKey('fake-provider-key');
+  f.chat(() => Response.json({ choices: [{ finish_reason: 'stop', message: { content: deepSeekText } }] }));
+  const fallback = geminiTranscript(t);
+  assert.equal(await fetchContentFromUrlWithAi(page), '');
+  assert.equal(fallback.mock.callCount(), 0);
+});
+
+test('an invalid upstream key is not retried without a fallback', async t => {
+  const f = await fixture(t);
+  await saveDeepSeekApiKey('fake-provider-key');
+  const calls = f.chat(() => Response.json({}, { status: 401 }));
+  await assert.rejects(fetchContentFromUrlWithAi(page), { code: 'AUTH_ERROR' });
+  assert.equal(calls(), 1);
+});
+
+test('a damaged stored key makes the availability check false, while settings can report the reason', async t => {
+  const { state } = await fixture(t);
+  state.stored = 'encrypted-with-old-secret';
+  assert.equal(await hasTextAi(), false);
+  await assert.rejects(getDeepSeekApiKey(), { code: 'AUTH_ERROR' });
+  await assert.rejects(fetchContentFromUrlWithAi(page), { code: 'AUTH_ERROR' });
+});
+
+test('a settings database read failure does not block Gemini', async t => {
+  const { state } = await fixture(t, true);
+  state.failRead = true;
+  geminiTranscript(t);
+  assert.equal(await hasTextAi(), true);
+  assert.match(await fetchContentFromUrlWithAi(page), /Gemini fallback/);
+});
+
+test('an unreadable stored key does not prevent a working Gemini request', async t => {
+  const { state } = await fixture(t, true);
+  state.stored = 'encrypted-with-old-secret';
+  geminiTranscript(t);
+  assert.equal(await hasTextAi(), true);
+  assert.match(await fetchContentFromUrlWithAi(page), /Gemini fallback/);
+});
+
+test('a settings database read failure is not cached and does not break the status check', async t => {
+  const { state } = await fixture(t);
+  state.failRead = true;
+  assert.equal(await hasTextAi(), false);
+  await assert.rejects(getDeepSeekApiKey(), { message: '暂时无法读取 DeepSeek 配置，请稍后重试。' });
+  state.failRead = false;
+  assert.equal(await getDeepSeekApiKey(), null);
+  assert.equal(state.reads, 3);
+});
+
+test('coalesces cache misses and sees another instance’s update after the TTL', async t => {
+  const { state } = await fixture(t);
+  let now = 1_000;
+  t.mock.method(Date, 'now', () => now);
+  await saveDeepSeekApiKey('fake-first-key');
+  assert.notEqual(state.stored, 'fake-first-key');
+  assert.deepEqual(await Promise.all([getDeepSeekApiKey(), getDeepSeekApiKey()]), ['fake-first-key', 'fake-first-key']);
+  assert.equal(state.reads, 1);
+  state.stored = null;
+  assert.equal(await getDeepSeekApiKey(), 'fake-first-key');
+  now += 31_000;
+  assert.equal(await getDeepSeekApiKey(), null);
+  assert.equal(await getDeepSeekApiKey(), null);
+  assert.equal(state.reads, 2);
+});
+
+test('saving and removing a key invalidate positive and negative cached reads immediately', async t => {
+  await fixture(t);
+  assert.equal(await getDeepSeekApiKey(), null);
+  await saveDeepSeekApiKey('fake-first-key');
+  assert.equal(await getDeepSeekApiKey(), 'fake-first-key');
+  await saveDeepSeekApiKey('fake-replacement-key');
+  assert.equal(await getDeepSeekApiKey(), 'fake-replacement-key');
+  await saveDeepSeekApiKey(null);
+  assert.equal(await getDeepSeekApiKey(), null);
+});
+
+test('an in-flight lookup cannot restore a key removed while that lookup was pending', async t => {
+  const { state } = await fixture(t);
+  await saveDeepSeekApiKey('fake-first-key');
+  let unblock!: () => void;
+  state.readGate = new Promise<void>(resolve => { unblock = resolve; });
+  const started = new Promise<void>(resolve => { state.onRead = resolve; });
+  const pending = getDeepSeekApiKey();
+  await started;
+  assert.equal(state.reads, 1);
+  await saveDeepSeekApiKey(null);
+  state.readGate = null;
+  unblock();
+  assert.equal(await pending, null);
+  assert.equal(await getDeepSeekApiKey(), null);
+});

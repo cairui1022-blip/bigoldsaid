@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
-import { FinishReason, type Content, type GenerateContentParameters, type GenerateContentResponse } from '@google/genai';
+import { FinishReason, UrlRetrievalStatus, type Content, type GenerateContentParameters, type GenerateContentResponse } from '@google/genai';
 import { getSystemSetting, setSystemSetting } from '../db/users.ts';
 import { AiServiceError } from './aiServiceError.ts';
 
@@ -7,6 +7,13 @@ const SETTINGS_KEY = 'deepseek_api_key';
 const API_URL = 'https://api.deepseek.com';
 const MODEL = 'deepseek-flash';
 const CIPHER = 'aes-256-gcm';
+const SETTINGS_TTL_MS = 30_000;
+
+type SettingRead = {
+  cached?: { value: string | null; expiresAt: number };
+  pending?: Promise<string | null>;
+};
+let settingRead: SettingRead = {};
 
 export type TextGenerationRequest = Omit<GenerateContentParameters, 'model' | 'contents'> & {
   contents: string | Content[];
@@ -21,9 +28,29 @@ function encryptionKey(): Buffer {
   return createHash('sha256').update('bigoldsaid:deepseek:v1:').update(secret).digest();
 }
 
+function readEncryptedKey(read: SettingRead): Promise<string | null> {
+  if (read.cached && read.cached.expiresAt > Date.now()) return Promise.resolve(read.cached.value);
+  read.pending ??= getSystemSetting(SETTINGS_KEY).then((value) => {
+    read.cached = { value, expiresAt: Date.now() + SETTINGS_TTL_MS };
+    return value;
+  }).finally(() => { read.pending = undefined; });
+  return read.pending;
+}
+
 export async function getDeepSeekApiKey(): Promise<string | null> {
-  const stored = await getSystemSetting(SETTINGS_KEY);
-  if (!stored) return null;
+  let stored: string | null;
+  for (;;) {
+    const read = settingRead;
+    try {
+      stored = await readEncryptedKey(read);
+    } catch (cause) {
+      if (read !== settingRead) continue;
+      throw new AiServiceError('暂时无法读取 DeepSeek 配置，请稍后重试。', 503, 'MODEL_ERROR', cause);
+    }
+    // A save/delete may have committed while this caller awaited the old read.
+    if (read === settingRead) break;
+  }
+  if (stored === null) return null;
   try {
     const [iv, tag, encrypted] = stored.split('.').map((part) => Buffer.from(part, 'base64url'));
     const decipher = createDecipheriv(CIPHER, encryptionKey(), iv);
@@ -34,9 +61,14 @@ export async function getDeepSeekApiKey(): Promise<string | null> {
   }
 }
 
+async function writeEncryptedKey(value: string | null): Promise<void> {
+  await setSystemSetting(SETTINGS_KEY, value);
+  settingRead = {};
+}
+
 export async function saveDeepSeekApiKey(apiKey: string | null): Promise<void> {
   if (apiKey === null) {
-    await setSystemSetting(SETTINGS_KEY, null);
+    await writeEncryptedKey(null);
     return;
   }
   const iv = randomBytes(12);
@@ -46,7 +78,7 @@ export async function saveDeepSeekApiKey(apiKey: string | null): Promise<void> {
   if (!models.data?.some((model) => model.id === MODEL)) {
     throw new AiServiceError('此 DeepSeek API Key 无法访问所需模型。', 422, 'AUTH_ERROR');
   }
-  await setSystemSetting(SETTINGS_KEY, [iv, cipher.getAuthTag(), encrypted].map((part) => part.toString('base64url')).join('.'));
+  await writeEncryptedKey([iv, cipher.getAuthTag(), encrypted].map((part) => part.toString('base64url')).join('.'));
 }
 
 async function requestDeepSeek<T>(
@@ -73,14 +105,21 @@ async function requestDeepSeek<T>(
     if (response.status === 429) {
       throw new AiServiceError('DeepSeek 调用过于频繁，请稍后再试。', 429, 'RATE_LIMIT');
     }
+    if ([408, 504].includes(response.status)) {
+      throw new AiServiceError('DeepSeek 响应超时，请稍后再试。', 504, 'TIMEOUT');
+    }
+    if ([500, 502, 503, 529].includes(response.status)) {
+      throw new AiServiceError('DeepSeek 暂不可用，请稍后再试。', 503, 'OVERLOADED');
+    }
     if (!response.ok) {
-      throw new AiServiceError('DeepSeek 暂不可用，请稍后再试。', 502, 'MODEL_ERROR');
+      throw new AiServiceError('DeepSeek 无法处理此请求，请稍后再试。', 502, 'MODEL_ERROR');
     }
     return await response.json() as T;
   } catch (error) {
     if (error instanceof AiServiceError) throw error;
     if (signal.aborted) throw new AiServiceError('DeepSeek 响应超时，请稍后再试。', 504, 'TIMEOUT');
-    throw new AiServiceError('暂时无法连接 DeepSeek，请稍后再试。', 502, 'MODEL_ERROR');
+    if (error instanceof SyntaxError) throw new AiServiceError('DeepSeek 返回格式异常，请稍后再试。', 502, 'MODEL_ERROR');
+    throw new AiServiceError('暂时无法连接 DeepSeek，请稍后再试。', 502, 'NETWORK_ERROR');
   }
 }
 
@@ -144,12 +183,15 @@ export async function generateDeepSeekContent(
       .filter((source) => /^https?:\/\//i.test(source.url))
       .map((source) => [source.url, { web: { uri: source.url, title: source.title } }]),
   ).values());
-  const readVerifiedPage = calls.some((call) => call.type === 'deepseek_read_url' && call.page?.url);
+  const verifiedReads = calls.flatMap((call) => call.type === 'deepseek_read_url' && call.page?.url
+    ? [{ retrievedUrl: call.page.url, urlRetrievalStatus: UrlRetrievalStatus.URL_RETRIEVAL_STATUS_SUCCESS }]
+    : []);
   return {
-    text: readUrl && !readVerifiedPage ? '' : choice.message?.content ?? '',
+    text: readUrl && verifiedReads.length === 0 ? '' : choice.message?.content ?? '',
     candidates: [{
       finishReason: choice.finish_reason === 'content_filter' ? FinishReason.SAFETY : undefined,
       groundingMetadata: { groundingChunks },
+      ...(readUrl && { urlContextMetadata: { urlMetadata: verifiedReads } }),
     }],
   };
 }

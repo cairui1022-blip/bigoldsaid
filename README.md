@@ -6,14 +6,14 @@
 
 1. 使用项目现有的 Bun 锁文件安装依赖：`bun install --frozen-lockfile`。
 2. 复制 `.env.example` 为 `.env`，配置 `SQL_HOST`、`SQL_DB_NAME`、`SQL_USER`、`SQL_PASSWORD`。PostgreSQL 要先按 `src/db/drizzle.config.ts` 初始化表结构；项目启动时只维护增量结构和样本数据，不能替代空库初始化。先在隔离数据库验证，再用正式数据库。
-3. 运行 `bun run dev`（Express API 与 Vite 由同一入口启动；默认端口 3000）。AI 功能需要可用的 Gemini 配置；Google 登录沿用现有 Firebase 配置。不要用生产账号、凭证或数据库做本地验证。
-4. 完整构建、类型检查：`bun run build`、`bun run lint`。纯逻辑回归可用支持 TypeScript 类型剥离的 Node 22 执行 `node --test src/lib/*.test.ts tests/*.test.ts`。
+3. 运行 `bun run dev`（Express API 与 Vite 由同一入口启动；默认端口 3000）。文本 AI 优先使用管理端「AI 设置」配置的 DeepSeek，可在部署环境配置 Gemini 作为备用；向量生成和 Gemini 视频转写仍需 Gemini 配置。Google 登录沿用现有 Firebase 配置。不要用生产账号、凭证或数据库做本地验证。
+4. 完整构建、类型检查：`bun run build`、`bun run lint`。用支持 TypeScript 类型剥离的 Node 22 运行 `node --test src/lib/*.test.ts tests/*.test.ts`；构建后运行 `node --test tests/production-delivery.cjs`，验证 gzip、缓存规则、直达链接和头像兼容性。
 
 ## 登录与部署
 
 - 用户端保留 **手机号 + 密码**和 **Google 登录**。手机号仅作账号名，不发送短信验证码，不证明号码归属，也不能用它证明账户所有权。
 - 生产必须配置至少 32 字符的固定随机 `AUTH_SESSION_SECRET`，所有实例使用同一密钥；变更密钥会使已有自签会话失效。管理员使用部署时配置的 `ADMIN_PASSCODE`、已有口令或已授权的 Google 账号。生产禁止在公开页面设置首个口令。本地测试首设需同时设置 `ENABLE_LOCAL_ADMIN_SETUP=true` 和回环地址 `HOST=127.0.0.1` 或 `::1`。
-- 对话、圆桌、跨人物问答、预测证据检索、时间线研判和简报 AI 生成受北京自然日额度限制。默认每游客 IP 8 单位、每账号 40 单位、每进程合计 800 单位；变量见 `.env.example`。例如证据检索扣 2 单位，圆桌按参与视角数 + 主持扣费。这里的单位不是 Token 或金额，进程重启会清空用量，多实例不共享。反代后的游客识别与额度应在预发验证。
+- 对话、圆桌、跨人物问答、预测证据检索、时间线研判、简报 AI 生成和手动投喂受北京自然日额度限制。默认每游客 IP 8 单位、每账号 40 单位、每进程合计 800 单位；变量见 `.env.example`。手动投喂正文扣 1 单位，仅提交链接扣 2 单位，额度不足时不启动处理；观点向量每条另扣 1 单位，余额不足时跳过向量，照常入库。证据检索扣 2 单位，圆桌按参与视角数 + 主持扣费。这里的单位不等同于上游 API 请求数、Token 或金额，进程重启会清空用量，多实例不共享。反代后的游客识别与额度应在预发验证。
 
 ## 预测复盘口径
 

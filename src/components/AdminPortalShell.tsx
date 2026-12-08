@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { lazy, useCallback, useEffect, useState } from 'react';
 import {
   ArrowLeft,
   Globe,
@@ -14,7 +14,9 @@ import { useLanguage } from '../context/LanguageContext.tsx';
 import { apiGet, invalidateApiCache } from '../lib/api.ts';
 import type { LeaderRecord, ViewpointRecord } from '../types/research.ts';
 import { AdminClipperView, type AdminTab } from './AdminClipperView.tsx';
-import { EvidenceDrawer } from './EvidenceDrawer.tsx';
+import { LazyDialog } from './LazyContent.tsx';
+
+const EvidenceDrawer = lazy(() => import('./EvidenceDrawer.tsx').then(m => ({ default: m.EvidenceDrawer })));
 
 interface AdminPortalShellProps {
   darkMode: boolean;
@@ -317,18 +319,20 @@ export function AdminPortalShell({
         )}
       </main>
 
-      <EvidenceDrawer
-        viewpoint={evidenceVp}
-        onClose={() => setEvidenceVp(null)}
-        onOpenLeader={() => onNavigateUserApp()}
-        onStartPk={() => onNavigateUserApp()}
-        onChatWithLeader={(leaderId) => onNavigateUserApp(leaderId)}
-        onViewpointUpdated={(updated) => {
-          setEvidenceVp(updated);
-          invalidateApiCache();
-          setRefreshTick((tick) => tick + 1);
-        }}
-      />
+      <LazyDialog open={Boolean(evidenceVp)} onClose={() => setEvidenceVp(null)}>
+        <EvidenceDrawer
+          viewpoint={evidenceVp}
+          onClose={() => setEvidenceVp(null)}
+          onOpenLeader={() => onNavigateUserApp()}
+          onStartPk={() => onNavigateUserApp()}
+          onChatWithLeader={(leaderId) => onNavigateUserApp(leaderId)}
+          onViewpointUpdated={(updated) => {
+            setEvidenceVp(updated);
+            invalidateApiCache();
+            setRefreshTick((tick) => tick + 1);
+          }}
+        />
+      </LazyDialog>
     </div>
   );
 }

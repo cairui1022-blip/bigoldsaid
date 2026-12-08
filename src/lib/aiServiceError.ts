@@ -6,6 +6,7 @@ export class AiServiceError extends Error {
     | 'RATE_LIMIT'
     | 'OVERLOADED'
     | 'TIMEOUT'
+    | 'NETWORK_ERROR'
     | 'MODEL_ERROR'
     | 'EMPTY_RESPONSE';
 

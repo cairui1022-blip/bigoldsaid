@@ -466,3 +466,109 @@ journey('admin console defaults to crawl-and-publish and surfaces failed runs an
   '/api/admin/auth/login': route => ok(route, { token: 'admin-token', user: { uid: 'admin-fixture', name: '管理员', phone: null, email: null, role: 'admin', authProvider: 'admin_passcode' } }),
   '/api/admin/auto-crawl/status': route => ok(route, adminState),
 });
+
+const matrixScript = '**/assets/HorizonMatrixView-*.js';
+
+journey('first visit loads the timeline chunk on demand and Back restores Pulse', async page => {
+  const requestPaths = [];
+  page.on('request', req => requestPaths.push(new URL(req.url()).pathname));
+  const chunk = hold();
+  await page.route(matrixScript, async route => { await chunk.promise; return route.fallback(); });
+  try {
+    await home(page);
+    assert.equal(requestPaths.some(path => /\/(HorizonMatrixView|AdminPortalShell|AuthModal)-[^/]+\.js$/.test(path)), false);
+    await button(page, '预测时间线').click();
+    await show(page, '正在加载页面…');
+    assert.equal(new URL(page.url()).searchParams.get('tab'), 'matrix');
+    assert.ok(requestPaths.some(path => /\/HorizonMatrixView-[^/]+\.js$/.test(path)));
+    assert.equal(await button(page, '近期异动流').isVisible(), true);
+    chunk.resolve();
+    await page.getByRole('region', { name: '预测时间线' }).waitFor();
+    await page.goBack();
+    await show(page, `简报范围 ${dates[0]}`);
+    assert.equal(new URL(page.url()).searchParams.has('tab'), false);
+  } finally {
+    chunk.resolve();
+  }
+});
+
+journey('a missing route chunk shows localized recovery and reload preserves the selected tab', async page => {
+  await page.route(matrixScript, route => route.abort());
+  await home(page);
+  await button(page, '切换中英文').click();
+  await button(page, 'Forecast Timeline').click();
+  await page.getByRole('alert').filter({ hasText: 'This content could not be opened.' }).waitFor();
+  assert.equal(await button(page, 'Pulse Feed').isVisible(), true);
+  await page.unroute(matrixScript);
+  await button(page, 'Reload page').click();
+  await page.getByRole('region', { name: '预测时间线' }).waitFor();
+  assert.equal(new URL(page.url()).searchParams.get('tab'), 'matrix');
+});
+
+journey('admin deep link loads its requested section without preloading the evidence drawer', async page => {
+  const drawerRequests = [];
+  page.on('request', req => {
+    if (/\/assets\/EvidenceDrawer-[^/]+\.js$/.test(new URL(req.url()).pathname)) drawerRequests.push(req.url());
+  });
+  const chunk = hold();
+  await page.route('**/assets/AdminPortalShell-*.js', async route => { await chunk.promise; return route.fallback(); });
+  try {
+    await page.goto(`${origin}/admin?tab=ai-settings`, { waitUntil: 'domcontentloaded' });
+    await show(page, '正在加载页面…');
+    chunk.resolve();
+    await page.getByLabel('管理员口令 / 密码').fill('fixture-admin-passcode');
+    await button(page, '验证并进入管理端').click();
+    await page.getByRole('heading', { name: 'AI 设置', exact: true }).waitFor();
+    assert.equal(new URL(page.url()).searchParams.get('tab'), 'ai-settings');
+    assert.equal(await page.getByText('抓取即更新（原文核对通过）', { exact: true }).count(), 0);
+    assert.deepEqual(drawerRequests, []);
+    await button(page, '返回用户端').click();
+    await show(page, `简报范围 ${dates[0]}`);
+    await page.goBack();
+    await page.getByRole('heading', { name: 'AI 设置', exact: true }).waitFor();
+    await button(page, '观点纠偏管理').click();
+    await button(page, vp.summary).click();
+    await page.getByRole('dialog', { name: '原声溯源抽屉' }).getByRole('link', { name: '查看原文' }).waitFor();
+    assert.ok(drawerRequests.length > 0);
+  } finally {
+    chunk.resolve();
+  }
+}, {
+  '/api/admin/auth/status': route => ok(route, { mode: 'claimed', authenticatedAsAdmin: false }),
+  '/api/admin/auth/login': route => ok(route, { token: 'admin-token', user: { uid: 'admin-fixture', name: '管理员', phone: null, email: null, role: 'admin', authProvider: 'admin_passcode' } }),
+  '/api/admin/ai-settings': route => ok(route, { deepseekConfigured: true }),
+  '/api/admin/viewpoints': route => ok(route, { viewpoints: [vp] }),
+});
+
+journey('a lazy sign-in dialog is dismissible before its code arrives', async page => {
+  const chunk = hold();
+  await page.route('**/assets/AuthModal-*.js', async route => { await chunk.promise; return route.fallback(); });
+  try {
+    await home(page);
+    const trigger = button(page, '登录 / 手机号注册');
+    await trigger.click();
+    const pending = page.getByRole('dialog', { name: '正在加载窗口…' });
+    await pending.waitFor();
+    await page.keyboard.press('Escape');
+    await pending.waitFor({ state: 'hidden' });
+    chunk.resolve();
+    await trigger.click();
+    await page.getByRole('dialog', { name: '登录研究账号' }).waitFor();
+    await page.getByLabel('手机号码').waitFor();
+    await page.getByRole('button', { name: /Google/ }).waitFor();
+  } finally {
+    chunk.resolve();
+  }
+});
+
+journey('both portrait formats decode with the same bounded dimensions', async page => {
+  await home(page);
+  const sizes = await page.evaluate(async () => Promise.all(['jpg', 'webp'].map(async ext => {
+    const image = new Image();
+    image.src = `/assets/portraits/portrait_jensen_huang_1795855778701.${ext}`;
+    await image.decode();
+    return [image.naturalWidth, image.naturalHeight];
+  })));
+  assert.deepEqual(sizes[0], sizes[1]);
+  assert.ok(sizes[0].every(px => px > 0 && px <= 256));
+});
