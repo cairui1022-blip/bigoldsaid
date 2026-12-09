@@ -35,6 +35,48 @@ export function publicCrawlCitationUrl(value: string | null | undefined): URL | 
   return url;
 }
 
+// Shared with PostgreSQL's platform filter. A profile, intent link, or an article
+// discussing an X post is not a link to the post itself.
+const X_HOST = '((www|mobile|m)[.])?(x|twitter)[.]com';
+export const X_POST_URL_PATTERN = `^https?://${X_HOST}/([a-z0-9_]{1,15}/status|i/(web/)?status)/[0-9]{1,20}(/(photo|video)/[0-9]+)?/?([?#].*)?$`;
+export const X_SITE_URL_PATTERN = `^https?://${X_HOST}([/?#]|$)`;
+const xPostUrlPattern = new RegExp(X_POST_URL_PATTERN, 'is');
+const xSiteUrlPattern = new RegExp(X_SITE_URL_PATTERN, 'i');
+// Match btrim() in the SQL filter; do not reinterpret the stored URL on one surface only.
+const platformUrl = (url: string | null | undefined) => (url ?? '').replace(/^ +| +$/g, '');
+
+export function isXPostUrl(url: string | null | undefined): boolean {
+  return xPostUrlPattern.test(platformUrl(url));
+}
+
+export function effectiveSourcePlatform<T extends string | null>(platform: T, url: string | null | undefined) {
+  if (isXPostUrl(url)) return 'x';
+  if (xSiteUrlPattern.test(platformUrl(url))) return 'social';
+  return platform === 'x' ? 'news' : platform;
+}
+
+export function sourceLinkLabel(url: string | null | undefined, verified: boolean) {
+  const label = verified ? '来源链接' : '待核来源';
+  return isXPostUrl(url) ? `${label} · X 帖子` : label;
+}
+
+export const BUFFETT_THANKSGIVING_2026_TITLE = 'Warren Buffett Thanksgiving Message · Berkshire Hathaway release';
+
+// Replace the exact misleading seed heading at presentation time. The raw row
+// may be shared with edited viewpoints, so keep the stored material unchanged.
+export function publicSourceArchive(source: { sourceUrl: string; title: string | null; rawText?: string }) {
+  const legacyTitle = 'Warren Buffett Final Thanksgiving Letter to Berkshire Shareholders (Nov 16, 2026)';
+  const rawText = source.rawText ?? '';
+  if (source.sourceUrl !== 'https://www.berkshirehathaway.com/news/nov1626.pdf' || source.title !== legacyTitle) {
+    return { title: source.title, rawText };
+  }
+  const oldHeading = `${legacyTitle}\n\n`;
+  return {
+    title: BUFFETT_THANKSGIVING_2026_TITLE,
+    rawText: rawText.startsWith(oldHeading) ? `${BUFFETT_THANKSGIVING_2026_TITLE}\n\n${rawText.slice(oldHeading.length)}` : rawText,
+  };
+}
+
 export function sourceKey(value: string) {
   const url = publicEvidenceUrl(value);
   if (!url) return value;

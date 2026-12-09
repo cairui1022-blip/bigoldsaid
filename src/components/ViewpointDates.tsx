@@ -6,7 +6,9 @@ export function ViewpointDates({ viewpoint, showRecorded = false }: {
   viewpoint: ViewpointRecord;
   showRecorded?: boolean;
 }) {
-  const dates = describeViewpointDates(viewpoint.sourcePublishedDate, viewpoint.sourceDateVerified ? viewpoint.dateDetails : null);
+  const dates = describeViewpointDates(
+    viewpoint.sourcePublishedDate, viewpoint.sourceDateVerified ? viewpoint.dateDetails : null, viewpoint.conferenceAgenda,
+  );
   if (showRecorded) dates.unshift({ label: '入库日', date: publicationDate(new Date(viewpoint.createdAt)) });
   return (
     <span className="inline-flex flex-wrap gap-x-3 gap-y-1 text-slate-600 dark:text-slate-300">

@@ -663,16 +663,6 @@ export const SEED_RAW_CONTENTS: SeedRawContent[] = [
       'Hyperscalers talking about new nuclear plants for 2028 are ignoring licensing reality; over the next 3 to 5 years, only hybrid solar-battery storage paired with flexible gas turbines can deliver reliable gigawatts to AI campuses. Grid permitting delays will keep industrial electricity pricing structurally elevated through 2031.',
     publishedAt: '2026-11-05T10:20:00Z',
   },
-  {
-    key: 'raw-ilya-2026-11',
-    leaderKey: 'ilya-sutskever',
-    platform: 'youtube',
-    sourceUrl: 'https://www.youtube.com/watch?v=1yvBqasHLZs',
-    title: 'NeurIPS 2024 Test of Time Award Talk · Ilya Sutskever: Sequence to Sequence & Post-Pretraining',
-    rawText:
-      'Pre-training on static human internet data has hit diminishing returns because we only have one internet. Over the next 5 years, the winning labs will be those that unlock genuine generalization and self-directed reasoning with dramatically higher sample efficiency rather than merely scaling static datasets.',
-    publishedAt: '2026-11-03T20:00:00Z',
-  },
 
   // --- HISTORICAL VIEWPOINTS (2023 & 2024) FOR EVOLUTION TIMELINE ---
   {
@@ -1327,23 +1317,6 @@ export const SEED_VIEWPOINTS: SeedViewpoint[] = [
     targetYear: 2036,
     reasoningPremise: '量子纠错阈值突破已进入工程放大阶段，AI 负责缩小搜索空间、量子负责精确化学哈密顿量求解。',
     publishedAt: '2026-11-08T16:00:00Z',
-  },
-
-  // Ilya Sutskever
-  {
-    leaderKey: 'ilya-sutskever',
-    rawKey: 'raw-ilya-2026-11',
-    summary: '未来五年胜出的实验室将是突破高样本效率与自主泛化推理的团队，而非单纯堆砌静态数据。',
-    evidenceQuote:
-      'Over the next 5 years, the winning labs will be those that unlock genuine generalization and self-directed reasoning with dramatically higher sample efficiency rather than merely scaling static datasets.',
-    evidenceTranslation: '未来五年胜出的实验室将是那些以极高样本效率解锁真正泛化与自主推理能力的团队，而非仅仅堆砌静态数据集。',
-    videoTimestampSec: 1020,
-    viewpointType: 'prediction',
-    domainTag: 'AI与世界模型',
-    timeHorizon: '5y',
-    targetYear: 2031,
-    reasoningPremise: '人类公开互联网文本总量仅有一份，预训练数据红利递减倒逼核心算法范式革新。',
-    publishedAt: '2026-11-03T20:00:00Z',
   },
 
   // Andrej Karpathy

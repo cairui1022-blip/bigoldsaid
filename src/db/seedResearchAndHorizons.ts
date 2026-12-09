@@ -444,7 +444,7 @@ export const EXTENDED_RAW_CONTENTS: ExtendedRawContent[] = [
     sourceUrl: 'https://www.youtube.com/watch?v=_waPvOwL9Z8',
     title: 'NVIDIA GTC 2025 Keynote · Jensen Huang on Blackwell Ultra, Vera Rubin & Physical AI',
     rawText:
-      'Over the next one to three months, Blackwell Ultra rack deliveries will accelerate across hyperscalers as liquid-cooling supply chains clear bottlenecks. In six to nine months, Vera Rubin architecture silicon sampling and sovereign AI factory deployments will drive the next step-function drop in cost per reasoning token. Over the next twelve months, physical AI simulation will become standard in automotive and electronics plants.',
+      'In six to nine months, Vera Rubin architecture silicon sampling and sovereign AI factory deployments will drive the next step-function drop in cost per reasoning token. Over the next twelve months, physical AI simulation will become standard in automotive and electronics plants.',
     publishedAt: '2026-11-25T18:00:00Z',
   },
   {
@@ -805,22 +805,6 @@ export const EXTENDED_VIEWPOINTS: ExtendedViewpoint[] = [
   {
     leaderName: 'Jensen Huang',
     rawKey: 'jensen-short-2026',
-    summary: '未来 1-3 个月，随着液冷供应链瓶颈打通，Blackwell Ultra 整机柜交付将全面提速。',
-    evidenceQuote:
-      'Over the next one to three months, Blackwell Ultra rack deliveries will accelerate across hyperscalers as liquid-cooling supply chains clear bottlenecks.',
-    evidenceTranslation:
-      '未来一到三个月内，随着液冷供应链瓶颈解除，Blackwell Ultra 机柜在超大规模云厂商中的交付将全面加速。',
-    videoTimestampSec: 320,
-    viewpointType: 'prediction',
-    domainTag: 'AI与世界模型',
-    timeHorizon: '1m',
-    targetYear: 2026,
-    reasoningPremise: '高密度液冷机柜良率爬坡完成，北美与主权云客户积压订单进入集中兑现期。',
-    publishedAt: '2026-11-25T18:00:00Z',
-  },
-  {
-    leaderName: 'Jensen Huang',
-    rawKey: 'jensen-short-2026',
     summary: '未来 6-9 个月，Vera Rubin 架构送样与主权 AI 工厂落地将带来推理 Token 成本的台阶式骤降。',
     evidenceQuote:
       'In six to nine months, Vera Rubin architecture silicon sampling and sovereign AI factory deployments will drive the next step-function drop in cost per reasoning token.',
@@ -1057,8 +1041,8 @@ export const EXTENDED_SYNTHESIS_SEEDS: ExtendedSynthesisSeed[] = [
     domainTag: 'all',
     consensus: [
       {
-        text: '近 1 个月产业重心直指生产级落地：后台持久代理全量推送、液冷机柜加速交付与无监督 FSD 试点扩区同步推进。',
-        leaderNames: ['Sam Altman', 'Jensen Huang', 'Elon Musk'],
+        text: '近 1 个月产业重心直指生产级落地：后台持久代理推送与无监督 FSD 试点扩区是两个观察方向。',
+        leaderNames: ['Sam Altman', 'Elon Musk'],
       },
     ],
     divergence: [

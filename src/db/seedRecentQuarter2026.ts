@@ -1,7 +1,12 @@
+import { and, eq, inArray } from 'drizzle-orm';
 import { db } from './index.ts';
 import { atomicViewpoints, leaders, rawContents } from './schema.ts';
 import type { DomainTag, PlatformType, TimeHorizon, ViewpointType } from '../lib/constants.ts';
-import { existingSeedQuoteKeys, seedQuoteKey } from '../lib/viewpointSeedIdentity.ts';
+import { existingSeedQuoteKeys, rememberSeedQuoteKey, seedQuoteKey } from '../lib/viewpointSeedIdentity.ts';
+import { BUFFETT_THANKSGIVING_2026_TITLE } from '../lib/sourceEvidence.ts';
+import { sameDateDetails } from '../lib/viewpointDates.ts';
+
+export type SeedTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
 interface RecentQuarterItem {
   leaderName: string;
@@ -21,12 +26,10 @@ interface RecentQuarterItem {
   reasoningPremise: string;
 }
 
-/**
- * Verified September–December 2026 public statements across missing and flagship leaders,
- * bringing 3-month active leader coverage to 97/102 living leaders with fresh Nov–Dec 2026 primary sources.
- */
+// The old snapshot is retained only to recognize exact legacy rows. It is not
+// a verified corpus. Only the checked excerpts below may be seeded in new databases.
 export const RECENT_QUARTER_2026_ITEMS: RecentQuarterItem[] = [
-  // ── 13 Previously Missing Leaders Now Covered in Sept–Dec 2026 ──
+  // ── Legacy gap-fill samples ──
   {
     leaderName: 'Duan Yongping',
     platform: 'social',
@@ -325,7 +328,7 @@ export const RECENT_QUARTER_2026_ITEMS: RecentQuarterItem[] = [
       '消费级人形机器人商业化不仅是产线良率问题，更取决于家庭真实部署数据能否闭环反哺通用操作模型。',
   },
 
-  // ── 12 Flagship Leaders Refreshed with Major Nov–Dec 2026 Statements ──
+  // ── Legacy flagship samples ──
   {
     leaderName: 'David Ricks',
     platform: 'news',
@@ -693,11 +696,170 @@ export const RECENT_QUARTER_2026_ITEMS: RecentQuarterItem[] = [
   },
 ];
 
+// Each replacement is tied to the original URL and checked against the speaker's
+// attributed words in that document, not merely a successful HTTP response.
+const CHECKED_RECENT_QUOTES: Record<string, Partial<RecentQuarterItem> & { sourceUrl: string }> = {
+  'Roland Busch': {
+    sourceUrl: 'https://press.siemens.com/global/en/pressrelease/outstanding-fiscal-2026-performance-industrial-ai-drive-future-growth',
+    summary: '博乐仁在西门子财年公告中表示，公司希望跑赢核心市场，因此给出积极的 2027 财年展望并上调集团中期目标。',
+    evidenceQuote: 'Given our ambition to outperform our core markets, we are providing an ambitious outlook for fiscal 2027 and are raising our Group-level mid-term targets',
+    evidenceTranslation: '鉴于我们希望跑赢核心市场，我们给出了积极的 2027 财年展望，并上调集团层面的中期目标。',
+    reasoningPremise: '这是西门子的管理层展望，不是实际业绩或已经实现的结果。',
+  },
+  'Rodney Brooks': {
+    sourceUrl: 'https://rodneybrooks.com/does-until-it-doesnt-and-doesnt-until-it-does/',
+    summary: '布鲁克斯在个人文章中用蒸汽动力的兴衰说明：技术趋势不总会延续，面对技术热潮应保持谦逊。',
+    evidenceQuote: 'As with all koans the principal goal here is to remind people to be humble.',
+    evidenceTranslation: '和其他公案一样，这里最主要的目的是提醒人们保持谦逊。',
+    reasoningPremise: '文章借技术史作类比，没有给出人形机器人量产的期限或数字。',
+  },
+  'Amin Nasser': {
+    sourceUrl: 'https://www.aramco.com/en/news-media/speeches/2026/remarks-by-amin-h-nasser-at-the-s-oil-50th-anniversary',
+    summary: '纳赛尔在 S-OIL 50 周年致辞中称，Shaheen 项目将增强 S-OIL 的国际竞争力和制造能力。',
+    evidenceQuote: 'Shaheen will strengthen S-OIL’s international competitiveness and manufacturing capability, and create shared and enduring economic value.',
+    evidenceTranslation: 'Shaheen 项目将增强 S-OIL 的国际竞争力和制造能力，并创造共享、持久的经济价值。',
+    timeHorizon: 'none',
+    targetYear: null,
+    reasoningPremise: '这是对具体项目作用的表述，不外推到整个亚洲的能源供给。',
+  },
+  'Warren Buffett': {
+    sourceUrl: 'https://www.berkshirehathaway.com/news/nov1626.pdf',
+    sourceTitle: BUFFETT_THANKSGIVING_2026_TITLE,
+    sourceCitation: '伯克希尔·哈撒韦贺感恩节及捐赠公告（2026-11-16）',
+    summary: '巴菲特在伯克希尔的捐赠公告中以自己的经历说明：善意不只无价，还能像投资一样产生复利。',
+    evidenceQuote: 'A year later, I would only add that it compounds, and at a better rate than anything Charlie and I ever bought.',
+    evidenceTranslation: '一年后，我只想补充：它会产生复利，而且复利速度超过我和查理买过的任何资产。',
+    reasoningPremise: '此处的 it 回指上文的善意；这是一条价值观，不是投资收益承诺。',
+  },
+  'Lisa Su': {
+    sourceUrl: 'https://newsroom.amd.com/news/amd-completes-acquisition-world-labs/',
+    summary: 'AMD 公布完成收购 World Labs 时，苏姿丰表示，要为下一代 AI 建设基础设施，需要协同优化计算平台与模型。',
+    evidenceQuote: 'Delivering the infrastructure that will power the next era of superintelligence requires us to optimize compute platforms and models together',
+    evidenceTranslation: '要交付驱动下一代超级智能的基础设施，需要同时优化计算平台和模型。',
+    timeHorizon: 'none',
+    targetYear: null,
+    reasoningPremise: '这是苏姿丰在并购公告中解释的技术方向，没有承诺交付时间。',
+  },
+};
+
+const HOLD_SUMMARIES: Record<string, string> = {
+  'Ren Zhengfei': '这条采访摘录的原话和首发日期待核，不将旧摘要中的半导体预测归为任正非的判断。',
+  'Mark Zuckerberg': '旧条目为第三人称财报摘要，未核实为扎克伯格本人原话。',
+  'Fei-Fei Li': 'AMD 并购公告的公司说明不是李飞飞原话；此条不作为个人观点。',
+  'Kaiming He': '旧条目的演讲日期与会议页面不符，报告原话和实际发言日待核。',
+  'Richard Sutton': '目前仅有站外转引，萨顿的 X 帖子与具体发文日待核。',
+  'Andrej Karpathy': '目前仅有站外转引，卡帕西的 X 帖子与具体发文日待核。',
+};
+
+function checkedItem(item: RecentQuarterItem): RecentQuarterItem | null {
+  const correction = CHECKED_RECENT_QUOTES[item.leaderName];
+  return correction?.sourceUrl === item.sourceUrl ? { ...item, ...correction } : null;
+}
+
+function archiveText(item: RecentQuarterItem) {
+  return `${item.sourceTitle}\n\n${item.evidenceQuote}\n\n${item.evidenceTranslation}`;
+}
+
+export function checkedLegacyRecentQuarterArchive(
+  source: { sourceUrl: string; title: string | null; rawText?: string },
+  leaderName: string,
+  evidenceQuote: string,
+) {
+  const { rawText } = source;
+  if (!rawText) return null;
+  const priorExcerpt = RECENT_QUARTER_2026_ITEMS.find(item => item.sourceUrl === source.sourceUrl && item.leaderName === leaderName);
+  const checked = priorExcerpt && checkedItem(priorExcerpt);
+  if (!checked || checked.evidenceQuote !== evidenceQuote) return null;
+
+  // Only replace a recognized seed block in the public projection. Other
+  // viewpoints may share the source and later ingestion may have appended text.
+  for (const item of RECENT_QUARTER_2026_ITEMS) {
+    if (item.sourceUrl !== source.sourceUrl || item.sourceTitle !== source.title) continue;
+    const old = archiveText(item);
+    if (rawText === old || rawText.startsWith(`${old}\n\n`)) {
+      return { title: checked.sourceTitle, rawText: archiveText(checked) + rawText.slice(old.length) };
+    }
+  }
+  return null;
+}
+
+function viewpointFields(item: RecentQuarterItem) {
+  return {
+    summary: item.summary,
+    evidenceQuote: item.evidenceQuote,
+    evidenceTranslation: item.evidenceTranslation,
+    sourceCitation: item.sourceCitation,
+    viewpointType: item.viewpointType,
+    domainTag: item.domainTag,
+    timeHorizon: item.timeHorizon,
+    targetYear: item.targetYear,
+    reasoningPremise: item.reasoningPremise,
+    sourceDateVerified: true,
+    dateDetails: { kind: item.dateKind },
+    publishedAt: new Date(`${item.publishedAt}T08:00:00Z`),
+  };
+}
+
+export async function reconcileRecentQuarter2026(tx: SeedTransaction) {
+  const v = atomicViewpoints;
+  const candidates = await tx.select({
+    id: v.id, leaderId: v.leaderId, leaderName: leaders.name, sourceUrl: rawContents.sourceUrl,
+    summary: v.summary, evidenceQuote: v.evidenceQuote, originalQuoteFingerprint: v.originalQuoteFingerprint,
+    evidenceTranslation: v.evidenceTranslation, sourceCitation: v.sourceCitation, viewpointType: v.viewpointType,
+    domainTag: v.domainTag, timeHorizon: v.timeHorizon, targetYear: v.targetYear, reasoningPremise: v.reasoningPremise,
+    publishedAt: v.publishedAt, sourceDateVerified: v.sourceDateVerified, dateDetails: v.dateDetails,
+    reviewedByUid: v.reviewedByUid, archivedReviewSuppressed: v.archivedReviewSuppressed,
+  }).from(v)
+    .innerJoin(leaders, eq(leaders.id, v.leaderId))
+    .innerJoin(rawContents, eq(rawContents.id, v.rawContentId))
+    .where(inArray(rawContents.sourceUrl, [...new Set(RECENT_QUARTER_2026_ITEMS.map(item => item.sourceUrl))]))
+    .for('update', { of: v });
+
+  for (const row of candidates) {
+    if (!row.sourceDateVerified || row.reviewedByUid || row.archivedReviewSuppressed || row.originalQuoteFingerprint) continue;
+    const item = RECENT_QUARTER_2026_ITEMS.find(old => old.leaderName === row.leaderName && old.sourceUrl === row.sourceUrl
+      && old.evidenceQuote === row.evidenceQuote && old.summary === row.summary
+      && old.evidenceTranslation === row.evidenceTranslation && old.sourceCitation === row.sourceCitation
+      && old.viewpointType === row.viewpointType && old.domainTag === row.domainTag && old.timeHorizon === row.timeHorizon
+      && old.targetYear === row.targetYear && old.reasoningPremise === row.reasoningPremise
+      && row.publishedAt.getTime() === new Date(`${old.publishedAt}T08:00:00Z`).getTime()
+      && sameDateDetails(row.dateDetails, { kind: old.dateKind }));
+    if (!item) continue;
+
+    const correction = checkedItem(item);
+    const duplicate = correction && correction.evidenceQuote !== row.evidenceQuote
+      ? (await tx.select({ id: v.id }).from(v).where(and(eq(v.leaderId, row.leaderId), eq(v.evidenceQuote, correction.evidenceQuote))).limit(1)).length > 0
+      : false;
+    if (correction && !duplicate) {
+      await tx.update(v).set({ ...viewpointFields(correction),
+        originalQuoteFingerprint: rememberSeedQuoteKey(row, correction.evidenceQuote), embedding: null,
+      }).where(eq(v.id, row.id));
+      continue;
+    }
+
+    // Leave original IDs, bookmarks and shared source rows intact. Do not expose
+    // the old paraphrase/reasoning as the person's opinion or promote it in feeds.
+    await tx.update(v).set({
+      summary: duplicate ? '这条历史摘录另有同一人物的已修订版本，请通过来源核对。'
+        : HOLD_SUMMARIES[item.leaderName] ?? '这条历史记录的归属、原话或日期尚未核实，不作为已核对观点。',
+      sourceDateVerified: false,
+      dateDetails: null,
+      evidenceTranslation: null,
+      reasoningPremise: null,
+      embedding: null,
+    }).where(eq(v.id, row.id));
+  }
+}
+
 export async function syncRecentQuarter2026(): Promise<number> {
+  const items = RECENT_QUARTER_2026_ITEMS.flatMap(item => {
+    const verified = checkedItem(item);
+    return verified ? [{ legacyQuote: item.evidenceQuote, item: verified }] : [];
+  });
   const currentLeaders = await db.select().from(leaders);
   const leaderByName = new Map(currentLeaders.map((l) => [l.name, l]));
 
-  const rawValues = RECENT_QUARTER_2026_ITEMS.map((item) => {
+  const rawValues = items.map(({ item }) => {
     const leaderRow = leaderByName.get(item.leaderName);
     if (!leaderRow) return null;
     return {
@@ -705,7 +867,7 @@ export async function syncRecentQuarter2026(): Promise<number> {
       platform: item.platform,
       sourceUrl: item.sourceUrl,
       title: item.sourceTitle,
-      rawText: `${item.sourceTitle}\n\n${item.evidenceQuote}\n\n${item.evidenceTranslation}`,
+      rawText: archiveText(item),
       publishedAt: new Date(`${item.publishedAt}T08:00:00Z`),
       status: 'processed',
     };
@@ -729,28 +891,21 @@ export async function syncRecentQuarter2026(): Promise<number> {
     .from(atomicViewpoints);
   const existingKeys = existingSeedQuoteKeys(existingVps);
 
-  const toInsert = RECENT_QUARTER_2026_ITEMS.map((item) => {
+  const toInsert = items.map(({ legacyQuote, item }) => {
     const leaderRow = leaderByName.get(item.leaderName);
-    if (!leaderRow) return null;
+    const rawContentId = rawIdByUrl.get(item.sourceUrl);
+    if (!leaderRow || !rawContentId) return null;
     const key = seedQuoteKey(leaderRow.id, item.evidenceQuote);
-    if (existingKeys.has(key)) return null;
+    const oldKey = seedQuoteKey(leaderRow.id, legacyQuote);
+    if (existingKeys.has(key) || existingKeys.has(oldKey)) return null;
     existingKeys.add(key);
+    existingKeys.add(oldKey);
 
     return {
       leaderId: leaderRow.id,
-      rawContentId: rawIdByUrl.get(item.sourceUrl) ?? null,
-      summary: item.summary,
-      evidenceQuote: item.evidenceQuote,
-      evidenceTranslation: item.evidenceTranslation,
-      sourceCitation: item.sourceCitation,
-      viewpointType: item.viewpointType,
-      domainTag: item.domainTag,
-      timeHorizon: item.timeHorizon,
-      targetYear: item.targetYear,
-      reasoningPremise: item.reasoningPremise,
-      sourceDateVerified: true,
-      dateDetails: { kind: item.dateKind },
-      publishedAt: new Date(`${item.publishedAt}T08:00:00Z`),
+      rawContentId,
+      ...viewpointFields(item),
+      originalQuoteFingerprint: oldKey !== key ? oldKey : undefined,
     };
   }).filter((x): x is NonNullable<typeof x> => x !== null);
 

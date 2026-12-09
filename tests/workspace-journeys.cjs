@@ -30,6 +30,12 @@ const painted = page => page.evaluate(() => new Promise(done => requestAnimation
 const ok = (route, json) => route.fulfill({ json });
 const fail = (route, error) => route.fulfill({ status: 500, json: { error } });
 
+async function expectArchivedSourceLink(drawer, url) {
+  const link = drawer.getByRole('link', { name: '查看来源链接', exact: true });
+  await link.waitFor();
+  assert.equal(await link.getAttribute('href'), url);
+}
+
 let browser;
 before(async () => { browser = await chromium.launch({ executablePath: process.env.BROWSER_BIN, headless: true }); });
 after(async () => { await browser?.close(); });
@@ -203,7 +209,7 @@ journey('briefing evidence error is visible and retry opens the drawer', async p
   await trigger.press('Enter');
   const alert = page.getByRole('alert').filter({ hasText: '无法打开原声溯源' });
   await alert.getByRole('button', { name: '重试' }).press('Enter');
-  await page.getByRole('dialog', { name: '原声溯源抽屉' }).getByRole('link', { name: '查看原文' }).waitFor();
+  await expectArchivedSourceLink(page.getByRole('dialog', { name: '原声溯源抽屉' }), vp.source.sourceUrl);
   await page.keyboard.press('Escape');
   await painted(page);
   assert.equal(await trigger.evaluate(el => document.activeElement === el), true);
@@ -215,7 +221,7 @@ journey('source context failure keeps the excerpt and source link, and is retrya
   await trigger.focus();
   await page.keyboard.press('Enter');
   const drawer = page.getByRole('dialog', { name: '原声溯源抽屉' });
-  await drawer.getByRole('link', { name: '查看原文' }).waitFor();
+  await expectArchivedSourceLink(drawer, vp.source.sourceUrl);
   const error = drawer.getByRole('alert').filter({ hasText: '原始上下文加载失败' });
   await error.waitFor();
   assert.ok(await drawer.getByText(vp.evidenceQuote, { exact: true }).count() > 0);
@@ -284,7 +290,7 @@ journey('timeline sends the keyword, keeps citations clickable, and ignores resu
   assert.deepEqual(payload.viewpointIds, [vp.id, morePower.id]);
   await button(page, `@${leader.name}`).click();
   const drawer = page.getByRole('dialog', { name: '原声溯源抽屉' });
-  await drawer.getByRole('link', { name: '查看原文' }).waitFor();
+  await expectArchivedSourceLink(drawer, vp.source.sourceUrl);
   await page.keyboard.press('Escape');
   const late = response(page, '/api/horizon-synthesis', 'POST');
   const pending = page.waitForRequest(r => new URL(r.url()).pathname === '/api/horizon-synthesis');
@@ -323,7 +329,7 @@ journey('the drawer does not mix a new source body with the previous source link
   await button(page, '原声溯源').click();
   const drawer = page.getByRole('dialog', { name: '原声溯源抽屉' });
   await drawer.getByRole('status').filter({ hasText: '信源已变更' }).waitFor();
-  assert.equal(await drawer.getByRole('link', { name: '查看原文' }).getAttribute('href'), vp.source.sourceUrl);
+  await expectArchivedSourceLink(drawer, vp.source.sourceUrl);
   assert.equal(await drawer.getByText('A different source body.').count(), 0);
 }, { [vpUrl]: route => ok(route, { viewpoint: { ...full, source: { ...full.source, sourceUrl: 'https://example.com/updated', rawText: 'A different source body.' } } }) });
 
@@ -778,7 +784,7 @@ journey('admin deep link loads its requested section without preloading the evid
     await page.getByRole('heading', { name: 'AI 设置', exact: true }).waitFor();
     await button(page, '观点纠偏管理').click();
     await button(page, vp.summary).click();
-    await page.getByRole('dialog', { name: '原声溯源抽屉' }).getByRole('link', { name: '查看原文' }).waitFor();
+    await expectArchivedSourceLink(page.getByRole('dialog', { name: '原声溯源抽屉' }), vp.source.sourceUrl);
     assert.ok(drawerRequests.length > 0);
   } finally {
     chunk.resolve();

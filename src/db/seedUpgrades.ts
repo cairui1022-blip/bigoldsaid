@@ -39,14 +39,6 @@ export const TRACK_RECORD_CALIBRATION_SEEDS: TrackRecordCalibrationSeed[] = [
   },
   {
     leaderName: 'Jensen Huang',
-    matchSubstring: 'Blackwell Ultra',
-    status: 'fulfilled',
-    note: '2026 Q4 供应链核验：液冷机柜良率与产能爬坡在 Q4 明显提速，头部云厂商 Blackwell Ultra 机架交付已进入规模放量期。',
-    evidenceUrl: 'https://nvidianews.nvidia.com/',
-    verifiedAt: '2026-11-25T00:00:00Z',
-  },
-  {
-    leaderName: 'Jensen Huang',
     matchSubstring: '物理 AI',
     status: 'partially_met',
     note: '2026 复盘：汽车与 3C 头部工厂已广泛引入数字孪生仿真与机械臂闭环，但全厂级通用人形部署仍处于小批量试点阶段。',

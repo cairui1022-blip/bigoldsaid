@@ -47,6 +47,15 @@ const biographies = new Map<string, LeaderBiography>(Object.entries({
     ['2006', '带领 AWS 团队推出 S3 对象存储与 EC2 弹性计算服务，开创全球公有云基础设施行业。', 1],
     ['2023–2026', '主导亚马逊自研 AI 芯片 Trainium/Inferentia、Bedrock 多模型平台建设及全公司 AI 提效转型。'],
   ]),
+  'Bernt Børnich': biography([
+    ['1X 官方公司沿革', 'https://www.1x.tech/about'],
+    ['1X 官方 NEO 发布公告', 'https://www.1x.tech/discover/neo-home-robot'],
+  ], [
+    ['2014', '创立 1X 的前身 Halodi Robotics，探索能在人类工作环境中使用的通用机器人。'],
+  ], [
+    ['2022', '1X 开始在客户设施部署轮式工业机器人 EVE。'],
+    ['2025-10-28', '1X 发布家用机器人 NEO 并开放预订；发布和预订不等同于大规模交付。', 1],
+  ]),
   'Bill Gates': biography([
     ['微软历史档案：1975 年', 'https://learn.microsoft.com/en-us/shows/history/history-of-microsoft-1975'],
     ['盖茨基金会人物档案', 'https://www.gatesfoundation.org/about/leadership/bill-gates'],
@@ -85,6 +94,16 @@ const biographies = new Map<string, LeaderBiography>(Object.entries({
   ], [
     ['2022', '任内推动台积电 3 纳米（N3）先进制程率先量产，并持续主导 2 纳米与 A16 路线图推进。', 2],
     ['2023–2026', '带领台积电大幅扩充 CoWoS 先进封装产能及美日欧海外晶圆厂，成为全球 AI 算力供应链核心枢纽。', 1],
+  ]),
+  'Charlie Munger': biography([
+    ['伯克希尔·哈撒韦 2023 年致股东信', 'https://www.berkshirehathaway.com/letters/2023ltr.pdf'],
+    ['伯克希尔·哈撒韦讣告', 'https://www.berkshirehathaway.com/news/nov2823.pdf'],
+  ], [
+    ['1962', '从法律工作转向投资管理。'],
+    ['2023-11-28', '逝世；生前长期与巴菲特共同管理伯克希尔·哈撒韦。', 1],
+  ], [
+    ['1965', '建议巴菲特以合理价格买优质企业，而不是单纯寻找低价的普通企业。'],
+    ['2023 年致股东信', '巴菲特回顾芒格对公司转型的贡献，称他是现代伯克希尔的“建筑师”。'],
   ]),
   'Christine Lagarde': biography([
     ['欧洲央行个人履历', 'https://www.ecb.europa.eu/ecb/decisions/html/cvlagarde.en.html'],
@@ -1033,6 +1052,15 @@ const biographies = new Map<string, LeaderBiography>(Object.entries({
   ], [
     ['2024–2026', '与微软、谷歌等超大规模云巨头签署长期清洁核电采购协议，主导三里岛（Crane Clean Energy Center）重启与存量核电大规模增容。'],
     ['2026', '推动“核电基荷 + 储能与需求响应”一体化方案，成为美国 AI 数据中心供电与电网容量议题最具话语权的能源领袖之一。'],
+  ]),
+  'Rodney Brooks': biography([
+    ['MIT CSAIL 人物档案', 'https://www.csail.mit.edu/person/rodney-brooks'],
+  ], [
+    ['1981', '获斯坦福大学计算机科学博士学位。'],
+    ['1984', '加入麻省理工学院，研究机器人如何在非结构化环境中工作。'],
+    ['1997–2007', '先后担任 MIT 人工智能实验室主任（1997–2003）和计算机科学与人工智能实验室主任（2003–2007）。'],
+  ], [
+    ['产业经历', '联合创立机器人公司 iRobot，曾任首席技术官。'],
   ]),
   'Roland Busch': biography([
     ['Siemens 官方管理委员会简介', 'https://press.siemens.com/global/en/feature/roland-busch'],

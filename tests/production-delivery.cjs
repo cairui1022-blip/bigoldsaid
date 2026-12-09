@@ -236,6 +236,38 @@ test('the existing avatar URL negotiates WebP or a resized JPEG, not the origina
   assert.ok(jpeg.body.length < 30_000);
 });
 
+test('previously uncovered leaders receive credited photos that the production build serves', async () => {
+  const { resolveLeaderPortrait } = await import('../src/db/leaderPortraits.ts');
+  const names = [
+    'Albert Bourla', 'Alex Karp', 'Alexandr Wang', 'Aravind Srinivas', 'Bill Ackman',
+    'Brian Armstrong', 'Charlie Munger', 'Jeff Bezos', 'Jennifer Doudna', 'Joe Dominguez',
+    'Ken Griffin', 'Larry Culp', 'Marc Andreessen', 'Michael Saylor', 'Palmer Luckey',
+    'Peter Thiel', 'Rodney Brooks', 'Roland Busch',
+  ];
+  const sharp = require('sharp');
+  for (const name of names) {
+    const { url, credit } = resolveLeaderPortrait(name, null);
+    assert.match(url ?? '', /^\/assets\/portraits\/[a-z0-9-]+\.jpg$/, name);
+    assert.equal(credit?.kind, 'photo', name);
+    assert.ok(credit.author && credit.license && credit.url.startsWith('https://'), name);
+    for (const format of ['webp', 'jpeg']) {
+      const response = await get(url, { Accept: `image/${format}` });
+      assert.equal(response.status, 200, `${name}: ${url}`);
+      assert.equal(response.headers['content-type'], `image/${format}`, name);
+      const { info } = await sharp(response.body).raw().toBuffer({ resolveWithObject: true });
+      assert.ok(info.width >= 128 && info.width <= 256, `${name}: ${info.width}px wide`);
+      assert.ok(info.height >= 128 && info.height <= 256, `${name}: ${info.height}px tall`);
+    }
+  }
+});
+
+test('a bundled photo does not replace an administrator-set avatar or undo an explicit removal', async () => {
+  const { resolveLeaderPortrait } = await import('../src/db/leaderPortraits.ts');
+  const customUrl = 'https://example.com/admin-avatar.jpg';
+  assert.deepEqual(resolveLeaderPortrait('Jeff Bezos', customUrl), { url: customUrl, credit: null });
+  assert.deepEqual(resolveLeaderPortrait('Jeff Bezos', ''), { url: null, credit: null });
+});
+
 test('the production build still serves existing unbundled source image URLs', async () => {
   const path = '/src/assets/images/kristalina_georgieva_portrait_1796139636650.jpg';
   const response = await get(path, { Accept: 'image/webp,image/*' });

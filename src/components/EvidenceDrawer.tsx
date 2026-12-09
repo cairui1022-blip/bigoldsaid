@@ -1,7 +1,7 @@
 import { currentForecastAsOf, forecastProgress, forecastTarget } from '../lib/forecastTimeline.ts';
 import { ViewpointDates } from './ViewpointDates.tsx';
 import { ViewpointEvidenceStatus } from './ViewpointEvidenceStatus.tsx';
-import { publicEvidenceUrl } from '../lib/sourceEvidence.ts';
+import { publicEvidenceUrl, sourceLinkLabel } from '../lib/sourceEvidence.ts';
 import { WorkspaceDialog } from './WorkspaceDialog.tsx';
 import React, { useEffect, useRef, useState } from 'react';
 import {
@@ -124,10 +124,8 @@ export function EvidenceDrawer({
       : null;
   const startSec = viewpoint.videoTimestampSec ?? 0;
   const timestampLabel = formatTimestampSec(viewpoint.videoTimestampSec);
-  const isExternalHttp =
-    viewpoint.source?.sourceUrl &&
-    (viewpoint.source.sourceUrl.startsWith('http://') ||
-      viewpoint.source.sourceUrl.startsWith('https://'));
+  const publicSource = publicEvidenceUrl(viewpoint.source?.sourceUrl);
+  const linkLabel = sourceLinkLabel(viewpoint.source?.sourceUrl, viewpoint.sourceDateVerified);
 
   const resolvedScreenshotUrl =
     viewpoint.screenshotUrl || (videoId ? getYouTubeThumbnailUrl(videoId) : null);
@@ -141,10 +139,10 @@ export function EvidenceDrawer({
     (viewpoint.source ? PLATFORM_LABELS[viewpoint.source.platform] : null);
 
   const buildVideoExternalUrl = () => {
-    if (!viewpoint.source?.sourceUrl) return '';
-    const base = viewpoint.source.sourceUrl;
-    if (startSec <= 0 || /[?&]t=\d+/.test(base)) return base;
-    return `${base}${base.includes('?') ? '&' : '?'}t=${startSec}s`;
+    if (!publicSource) return '';
+    const url = new URL(publicSource.href);
+    if (startSec > 0 && !url.searchParams.has('t')) url.searchParams.set('t', `${startSec}s`);
+    return url.href;
   };
 
   const handleCopyMarkdown = async () => {
@@ -359,7 +357,7 @@ export function EvidenceDrawer({
                   className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap"
                 >
                   {copiedQuote ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                  {copiedQuote ? '已复制原文' : '复制原文'}
+                  {copiedQuote ? '已复制引文' : viewpoint.sourceDateVerified ? '复制原文' : '复制待核引文'}
                 </button>
               </div>
             </div>
@@ -384,18 +382,18 @@ export function EvidenceDrawer({
               <div className="pt-2.5 border-t border-slate-200/80 dark:border-slate-800 flex items-center justify-between gap-3 text-xs">
                 <span className="text-slate-500 dark:text-slate-400 truncate">
                   <span className="font-medium text-slate-700 dark:text-slate-300">
-                    核验出处：
+                    来源记录：
                   </span>
                   {verifiedCitation}
                 </span>
-                {isExternalHttp && (
+                {publicSource && (
                   <a
-                    href={videoId ? buildVideoExternalUrl() : viewpoint.source!.sourceUrl}
+                    href={videoId ? buildVideoExternalUrl() : publicSource.href}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="inline-flex items-center gap-1 text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap shrink-0 font-medium"
                   >
-                    直达原始出处
+                    {linkLabel}
                     <ExternalLink className="w-3 h-3" />
                   </a>
                 )}
@@ -468,7 +466,7 @@ export function EvidenceDrawer({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <h4 className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                  原始信源与证据存档
+                  来源材料与证据存档
                 </h4>
                 {viewpoint.source && (
                   <span className="text-xs text-slate-500 dark:text-slate-400">
@@ -668,24 +666,20 @@ export function EvidenceDrawer({
                 <div className="flex items-start justify-between gap-3">
                   <div className="space-y-1 min-w-0">
                     <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
-                      {viewpoint.source.title || '原始语料全文'}
+                      {viewpoint.source.title || '来源材料'}
                     </p>
                     <p className="text-xs font-mono text-slate-500 dark:text-slate-400 truncate">
-                      {isExternalHttp ? viewpoint.source.sourceUrl : '手动补录材料'}
+                      {publicSource ? publicSource.href : '手动补录材料'}
                     </p>
                   </div>
-                  {isExternalHttp && (
+                  {publicSource && (
                     <a
-                      href={videoId ? buildVideoExternalUrl() : viewpoint.source.sourceUrl}
+                      href={videoId ? buildVideoExternalUrl() : publicSource.href}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
                     >
-                      {viewpoint.source.platform === 'paper'
-                        ? '阅读原论文'
-                        : videoId
-                          ? '打开原视频'
-                          : '查看原文'}
+                      {videoId ? '打开视频' : `查看${linkLabel}`}
                       <ExternalLink className="w-3 h-3" />
                     </a>
                   )}
@@ -693,11 +687,7 @@ export function EvidenceDrawer({
 
                 <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800/80">
                   <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-1.5">
-                    {viewpoint.source.platform === 'paper'
-                      ? '论文原始文案 / 核心结论定位'
-                      : videoId
-                        ? '视频原声文字稿 / 原始字幕上下文定位'
-                        : '原始文案上下文定位'}
+                    {viewpoint.sourceDateVerified ? '来源上下文或存档摘录' : '历史存档材料 · 原话或日期待核'}
                   </p>
                   {loadingRawText ? (
                     <div className="flex items-center gap-2 py-2 text-xs text-slate-400">

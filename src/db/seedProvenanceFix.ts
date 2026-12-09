@@ -1,6 +1,7 @@
 import { and, eq, ne } from 'drizzle-orm';
 import { db } from './index.ts';
 import { atomicViewpoints, rawContents } from './schema.ts';
+import { isContentReviewProtectedSource } from './seedContentCorrections.ts';
 import { extractYouTubeVideoId, getYouTubeThumbnailUrl } from '../lib/format.ts';
 import type { PlatformType } from '../lib/constants.ts';
 
@@ -152,24 +153,6 @@ const LEGACY_TO_VERIFIED_RAW_MAP: VerifiedRawUpdate[] = [
     citation: 'World Labs Official Site · Spatial Intelligence Research',
   },
 
-  // Ilya Sutskever
-  {
-    oldUrl: 'https://www.youtube.com/watch?v=13CZPWmke6A',
-    newUrl: 'https://www.youtube.com/watch?v=1yvBqasHLZs',
-    platform: 'youtube',
-    title: 'NeurIPS 2024 Test of Time Award Talk · Ilya Sutskever: Sequence to Sequence & Post-Pretraining',
-    citation: 'NeurIPS 2024 Test of Time Talk · Ilya Sutskever',
-  },
-
-  // Jensen Huang
-  {
-    oldUrl: 'https://www.youtube.com/watch?v=jensen-rubin-cadence-2026',
-    newUrl: 'https://www.youtube.com/watch?v=_waPvOwL9Z8',
-    platform: 'youtube',
-    title: 'NVIDIA GTC 2025 Keynote · Jensen Huang on Blackwell Ultra, Vera Rubin & Physical AI',
-    citation: 'NVIDIA GTC 2025 Keynote · Jensen Huang',
-  },
-
   // Liang Wenfeng
   {
     oldUrl: 'https://www.deepseek.com/research/efficiency-and-open-weights-2026',
@@ -314,6 +297,9 @@ export async function syncVerifiedProvenance(): Promise<void> {
 
   // 1. Migrate legacy/inaccurate raw_contents rows to empirically verified live URLs
   for (const mapping of LEGACY_TO_VERIFIED_RAW_MAP) {
+    // An updated link alone cannot authenticate the historical quote. These
+    // sources are handled only by the scoped content review, never by URL replay.
+    if (isContentReviewProtectedSource(mapping.oldUrl) || isContentReviewProtectedSource(mapping.newUrl)) continue;
     const legacyRow = rawByUrl.get(mapping.oldUrl);
     if (!legacyRow) continue;
 
@@ -391,7 +377,7 @@ export async function syncVerifiedProvenance(): Promise<void> {
   for (const vp of allViewpoints) {
     if (!vp.rawContentId) continue;
     const raw = rawById.get(vp.rawContentId);
-    if (!raw) continue;
+    if (!raw || isContentReviewProtectedSource(raw.sourceUrl)) continue;
 
     const patch: Partial<typeof atomicViewpoints.$inferInsert> = {};
 
@@ -464,6 +450,7 @@ export async function correctLegacySourceDates() {
   const rows = await db.select({ id: rawContents.id, url: rawContents.sourceUrl }).from(rawContents);
   await db.transaction(async tx => {
     for (const raw of rows) {
+      if (isContentReviewProtectedSource(raw.url)) continue;
       const day = knownLegacySourceDate(raw.url);
       if (!day) continue;
       const publishedAt = new Date(day);

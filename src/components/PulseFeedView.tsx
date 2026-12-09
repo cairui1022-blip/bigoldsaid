@@ -542,12 +542,12 @@ export function PulseFeedView({
                 <option value="all">{t('全部信源', 'All Sources')}</option>
                 <option value="paper">{t('学术论文 / arXiv', 'Academic Papers')}</option>
                 <option value="youtube">{t('YouTube 访谈', 'YouTube')}</option>
-                <option value="x">X (Twitter)</option>
+                <option value="x">{t('X 帖子', 'X Posts')}</option>
                 <option value="social">{t('公开社交媒体', 'Social Platforms')}</option>
                 <option value="podcast">{t('播客逐字稿', 'Podcasts')}</option>
                 <option value="interview">{t('媒体访谈与报道', 'Interviews')}</option>
                 <option value="filing">{t('财报与监管披露', 'Earnings & Filings')}</option>
-                <option value="news">{t('官方发布 / 股东信', 'Official / Letters')}</option>
+                <option value="news">{t('报道、公告与公开文章', 'Reports, Releases & Essays')}</option>
                 <option value="manual">{t('手动录入', 'Manual')}</option>
               </select>
 

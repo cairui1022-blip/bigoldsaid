@@ -1,5 +1,5 @@
 import type { ForecastTimeline } from '../lib/forecastTimeline.ts';
-import type { DateDetails } from '../lib/viewpointDates.ts';
+import type { ConferenceAgenda, DateDetails } from '../lib/viewpointDates.ts';
 import type { CoreValueItem, LeaderSkillConfig, SynthesisPoint } from '../db/schema.ts';
 import type {
   BridgeStage,
@@ -118,6 +118,8 @@ export interface ViewpointRecord {
   sourceDateVerified: boolean;
   sourcePublishedDate: string | null;
   dateDetails?: DateDetails | null;
+  /** Supporting schedule only; not evidence of when the quoted words were published. */
+  conferenceAgenda?: ConferenceAgenda;
   leader: {
     id: string;
     name: string;
@@ -237,6 +239,8 @@ export type PersonCoverage = {
   category: string;
   viewpoints: number;
   recentVerified: number;
+  verifiedLastQuarter: number;
+  includeInRecentCoverage: boolean;
   independentSources: number;
   platforms: PlatformType[];
   latestPublishedDate: string | null;
@@ -244,6 +248,7 @@ export type PersonCoverage = {
 
 export type CoverageResponse = {
   from: string;
+  quarterFrom: string;
   through: string;
   people: PersonCoverage[];
 };

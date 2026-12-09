@@ -44,8 +44,14 @@ export function dateDetailsError(details: DateDetails | null | undefined, primar
   return null;
 }
 
-export function describeViewpointDates(primary: string | null, details?: DateDetails | null) {
-  const dates = [];
+export type ConferenceAgenda = {
+  date: string;
+  city: string;
+  sourceUrl: string;
+};
+
+export function describeViewpointDates(primary: string | null, details?: DateDetails | null, agenda?: ConferenceAgenda) {
+  const dates: { label: string; date: string; sourceUrl?: string }[] = [];
   if (primary) dates.push({ label: details?.kind ? DATE_KIND_LABELS[details.kind] : '来源记录日', date: primary });
   if (details?.firstPublishedOn && (details.kind !== 'first_published' || details.firstPublishedOn !== primary)) {
     dates.push({ label: DATE_KIND_LABELS.first_published, date: details.firstPublishedOn });
@@ -53,5 +59,6 @@ export function describeViewpointDates(primary: string | null, details?: DateDet
   if (details?.republishedOn && (details.kind !== 'republished' || details.republishedOn !== primary)) {
     dates.push({ label: DATE_KIND_LABELS.republished, date: details.republishedOn });
   }
+  if (agenda) dates.push({ label: `会议议程日期（${agenda.city}）`, date: agenda.date, sourceUrl: agenda.sourceUrl });
   return dates;
 }

@@ -9,7 +9,7 @@ import type {
   ViewpointRecord,
   ViewpointType,
 } from '../types/research.ts';
-import { manualPublicSourceUrl, publicEvidenceUrl } from './sourceEvidence.ts';
+import { manualPublicSourceUrl, publicEvidenceUrl, sourceLinkLabel } from './sourceEvidence.ts';
 import { publicationDate } from './publicationWindow.ts';
 import { forecastProgress, forecastTarget, settledForecastOutcome } from './forecastTimeline.ts';
 
@@ -69,10 +69,10 @@ export const PLATFORM_LABELS: Record<PlatformType, string> = {
   podcast: '播客逐字稿',
   interview: '媒体访谈与现场报道',
   filing: '财报与监管披露',
-  x: 'X (Twitter)',
+  x: 'X 帖子',
   social: '公开社交媒体',
   paper: '学术论文 / arXiv',
-  news: '官方发布与公开信',
+  news: '报道、公告与公开文章',
   manual: '手动投喂',
 };
 
@@ -169,25 +169,26 @@ export function getYouTubeThumbnailUrl(videoId: string): string {
 }
 
 export function formatMarkdownCitation(vp: ViewpointRecord): string {
-  const dates = describeViewpointDates(vp.sourcePublishedDate, vp.sourceDateVerified ? vp.dateDetails : null);
-  const published = dates.map(({ label, date }) => `${label} ${date}`).join(' · ') || '来源日期待核';
-  const dateStr = vp.sourceDateVerified ? published : `${published} · 引文待核`;
-  const sourceLabel = vp.sourceDateVerified ? '原始出处' : '待核出处';
+  const dates = describeViewpointDates(vp.sourcePublishedDate, vp.sourceDateVerified ? vp.dateDetails : null, vp.conferenceAgenda);
+  const dateParts = dates.map(({ label, date, sourceUrl }) => {
+    const link = publicEvidenceUrl(sourceUrl);
+    return `${label} ${link ? `[${date}](${link.href})` : date}`;
+  });
+  if (!vp.sourcePublishedDate) dateParts.push('来源日期待核');
+  if (!vp.sourceDateVerified) dateParts.push('引文待核');
+  const dateStr = dateParts.join(' · ');
+  const sourceLabel = sourceLinkLabel(vp.source?.sourceUrl, vp.sourceDateVerified);
   const target = forecastTarget(vp);
   const targetStr = target ? ` | 目标时间 ${target.label}` : '';
   const ts = formatTimestampSec(vp.videoTimestampSec);
   const citationText = vp.sourceCitation || vp.source?.title || (vp.source ? PLATFORM_LABELS[vp.source.platform] : '');
-  let url = vp.source?.sourceUrl;
-  if (url && extractYouTubeVideoId(url) && vp.videoTimestampSec != null) {
-    const video = new URL(url);
-    video.searchParams.set('t', String(vp.videoTimestampSec));
-    url = video.href;
+  const url = publicEvidenceUrl(vp.source?.sourceUrl);
+  if (url && extractYouTubeVideoId(url.href) && vp.videoTimestampSec != null) {
+    url.searchParams.set('t', String(vp.videoTimestampSec));
   }
-  const sourceLine = vp.source
-    ? `- **${sourceLabel}**: [${citationText}](${url})${ts ? ` (${ts})` : ''}`
-    : vp.sourceCitation
-      ? `- **${sourceLabel}**: ${vp.sourceCitation}`
-      : '';
+  const sourceLine = url
+    ? `- **${sourceLabel}**: [${citationText}](${url.href})${ts ? ` (${ts})` : ''}`
+    : citationText ? `- **来源记录**: ${citationText}` : '';
   const premiseLine = vp.reasoningPremise ? `- **推演前提**: ${vp.reasoningPremise}` : '';
 
   return [

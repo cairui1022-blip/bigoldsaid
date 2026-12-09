@@ -352,6 +352,24 @@ export async function ensureDatabaseSeeded(): Promise<void> {
             end if;
           end $$;
         `);
+        // Content fixes have their own version: changing the dataset fingerprint
+        // here would replay historical seeds and could reintroduce removed drafts.
+        const contentRevision = 'content_review_2026_12_v1';
+        const [applied] = await tx.select({ key: systemSettings.key }).from(systemSettings)
+          .where(eq(systemSettings.key, contentRevision)).limit(1);
+        if (!applied) {
+          const [
+            { reconcileRecentQuarter2026 },
+            { reconcileIlyaConferenceRecord, syncBlackwellUltraReviewLead },
+          ] = await Promise.all([
+            import('./seedRecentQuarter2026.ts'),
+            import('./seedContentCorrections.ts'),
+          ]);
+          await reconcileRecentQuarter2026(tx);
+          await reconcileIlyaConferenceRecord(tx);
+          await syncBlackwellUltraReviewLead(tx);
+          await tx.insert(systemSettings).values({ key: contentRevision, value: 'applied' });
+        }
       });
       const [[fpRow], existing] = await Promise.all([
         db.select({ value: systemSettings.value })
@@ -564,9 +582,8 @@ export async function ensureDatabaseSeeded(): Promise<void> {
               ]),
             },
             {
-              text: 'AI 底层架构将在五年内走出“纯堆砌静态互联网文本”范式，转向高样本效率推理与物理世界模型。',
+              text: '世界模型是对纯文本规模扩张之外路径的一种探索，长期进展仍待观察。',
               citations: compact([
-                findVp('ilya-sutskever', '5y', 'AI与世界模型'),
                 findVp('demis-hassabis', '5y', 'AI与世界模型'),
               ]),
             },

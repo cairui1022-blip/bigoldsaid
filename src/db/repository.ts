@@ -17,6 +17,8 @@ import {
   type LeaderSkillConfig,
 } from './schema.ts';
 import { ensureDatabaseSeeded } from './seed.ts';
+import { legacyConferenceAgenda } from './seedContentCorrections.ts';
+import { checkedLegacyRecentQuarterArchive } from './seedRecentQuarter2026.ts';
 import { knownLegacySourceDate } from './seedProvenanceFix.ts';
 import { getLeaderBiography } from './leaderBiographies.ts';
 import { resolveLeaderPortrait } from './leaderPortraits.ts';
@@ -33,7 +35,10 @@ import {
   type VerificationStatus,
   type ViewpointType,
 } from '../lib/constants.ts';
-import { publicEvidenceUrl, manualPublicSourceUrl, sourceKey } from '../lib/sourceEvidence.ts';
+import {
+  effectiveSourcePlatform, manualPublicSourceUrl, publicEvidenceUrl, publicSourceArchive,
+  sourceKey, X_POST_URL_PATTERN, X_SITE_URL_PATTERN,
+} from '../lib/sourceEvidence.ts';
 import { compareCredibilityRates, credibilityRates } from '../lib/credibility.ts';
 import { dateDetailsError, sameDateDetails, type DateDetails } from '../lib/viewpointDates.ts';
 import { rememberSeedQuoteKey } from '../lib/viewpointSeedIdentity.ts';
@@ -41,6 +46,7 @@ import { beijingDayBounds, publicationDate, publicationWindow } from '../lib/pub
 import { selectBriefingUnread } from '../lib/briefingUnread.ts';
 import { hasReviewEvidence } from '../lib/format.ts';
 import {
+  addCalendarMonths,
   buildForecastTimeline,
   currentForecastAsOf,
   forecastProgress,
@@ -173,6 +179,9 @@ function serializeViewpointRow(row: ViewpointRowInput): ViewpointRecord {
     sourcePublishedDate: row.raw && row.vp.sourceDateVerified
       ? publicationDate(row.vp.publishedAt)
       : row.raw ? knownLegacySourceDate(row.raw.sourceUrl) : null,
+    conferenceAgenda: row.raw
+      ? legacyConferenceAgenda(row.leader.name, row.raw.sourceUrl, row.vp.evidenceQuote)
+      : undefined,
     leader: {
       id: row.leader.id,
       name: row.leader.name,
@@ -187,10 +196,11 @@ function serializeViewpointRow(row: ViewpointRowInput): ViewpointRecord {
     source: row.raw
       ? {
           id: row.raw.id,
-          platform: row.raw.platform as PlatformType,
+          platform: effectiveSourcePlatform(row.raw.platform, row.raw.sourceUrl) as PlatformType,
           sourceUrl: row.raw.sourceUrl,
-          title: row.raw.title,
-          rawText: row.raw.rawText ?? '',
+          ...((row.vp.sourceDateVerified
+            ? checkedLegacyRecentQuarterArchive(row.raw, row.leader.name, row.vp.evidenceQuote)
+            : null) ?? publicSourceArchive(row.raw)),
         }
       : null,
   };
@@ -254,11 +264,8 @@ export async function listLeaders(): Promise<LeaderRecord[]> {
 export async function getPeopleCoverage(now = new Date()): Promise<CoverageResponse> {
   await ensureDatabaseSeeded();
   const through = publicationDate(now);
-  const start = new Date(`${through}T12:00:00+08:00`);
-  const month = start.getUTCMonth();
-  start.setUTCFullYear(start.getUTCFullYear() - 2);
-  if (start.getUTCMonth() !== month) start.setUTCDate(0);
-  const from = publicationDate(start);
+  const from = addCalendarMonths(through, -24);
+  const quarterFrom = addCalendarMonths(through, -3);
   const [people, viewpoints] = await Promise.all([
     db.select({ id: leaders.id, name: leaders.name, nameCn: leaders.nameCn, category: leaders.category }).from(leaders),
     db.select({
@@ -270,27 +277,30 @@ export async function getPeopleCoverage(now = new Date()): Promise<CoverageRespo
     }).from(atomicViewpoints).leftJoin(rawContents, eq(atomicViewpoints.rawContentId, rawContents.id)),
   ]);
   const stats = new Map(people.map(person => [person.id, {
-    viewpoints: 0, recentVerified: 0, independent: new Set<string>(), platforms: new Set<PlatformType>(),
+    viewpoints: 0, recentVerified: 0, verifiedLastQuarter: 0,
+    independent: new Set<string>(), platforms: new Set<PlatformType>(),
     latestPublishedDate: null as string | null,
   }]));
   for (const viewpoint of viewpoints) {
     const person = stats.get(viewpoint.leaderId);
     if (!person) continue;
     person.viewpoints += 1;
-    if (!viewpoint.verified || !viewpoint.url || !publicEvidenceUrl(viewpoint.url)) continue;
+    if (!viewpoint.verified || !viewpoint.url || !manualPublicSourceUrl(viewpoint.url)) continue;
     const date = publicationDate(viewpoint.date);
     if (date > through) continue;
     if (!person.latestPublishedDate || date > person.latestPublishedDate) person.latestPublishedDate = date;
+    if (date >= quarterFrom) person.verifiedLastQuarter += 1;
     if (date < from) continue;
     person.recentVerified += 1;
     person.independent.add(sourceKey(viewpoint.url));
-    if (viewpoint.platform) person.platforms.add(viewpoint.platform as PlatformType);
+    if (viewpoint.platform) person.platforms.add(effectiveSourcePlatform(viewpoint.platform, viewpoint.url) as PlatformType);
   }
   return {
-    from, through,
+    from, quarterFrom, through,
     people: people.map(person => {
       const row = stats.get(person.id)!;
       return { ...person, viewpoints: row.viewpoints, recentVerified: row.recentVerified,
+        verifiedLastQuarter: row.verifiedLastQuarter, includeInRecentCoverage: person.name !== 'Charlie Munger',
         independentSources: row.independent.size, platforms: [...row.platforms], latestPublishedDate: row.latestPublishedDate };
     }),
   };
@@ -437,7 +447,12 @@ function viewpointQuery(filters: ViewpointFilters) {
   if (filters.viewpointType && filters.viewpointType !== 'all') conditions.push(eq(atomicViewpoints.viewpointType, filters.viewpointType));
   if (filters.timeHorizons?.length) conditions.push(inArray(atomicViewpoints.timeHorizon, filters.timeHorizons));
   else if (filters.timeHorizon && filters.timeHorizon !== 'all') conditions.push(eq(atomicViewpoints.timeHorizon, filters.timeHorizon));
-  if (filters.platform && filters.platform !== 'all') conditions.push(eq(rawContents.platform, filters.platform));
+  if (filters.platform && filters.platform !== 'all') {
+    // Resolve before paging/counting, just like the platform exposed by the API.
+    conditions.push(sql`(case when btrim(${rawContents.sourceUrl}) ~* ${X_POST_URL_PATTERN} then 'x'
+      when btrim(${rawContents.sourceUrl}) ~* ${X_SITE_URL_PATTERN} then 'social'
+      when ${rawContents.platform} = 'x' then 'news' else ${rawContents.platform} end) = ${filters.platform}`);
+  }
   if (filters.watchLeaderIds || filters.watchDomains) {
     conditions.push(or(
       filters.watchLeaderIds?.length ? inArray(atomicViewpoints.leaderId, filters.watchLeaderIds) : undefined,

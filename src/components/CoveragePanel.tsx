@@ -7,7 +7,7 @@ export function CoveragePanel({ onReviewPerson }: { onReviewPerson: (name: strin
   const [data, setData] = useState<CoverageResponse | null>(null);
   const [error, setError] = useState('');
   const [category, setCategory] = useState('');
-  const [onlyGaps, setOnlyGaps] = useState(false);
+  const [scope, setScope] = useState('all');
 
   useEffect(() => {
     let active = true;
@@ -20,15 +20,21 @@ export function CoveragePanel({ onReviewPerson }: { onReviewPerson: (name: strin
 
   const people = data?.people ?? [];
   const categories = [...new Set(people.map(person => person.category))].sort();
-  const gaps = people.filter(person => person.independentSources < 2 || person.platforms.length < 2);
-  const displayed = (onlyGaps ? gaps : people).filter(person => !category || person.category === category)
-    .sort((a, b) => a.recentVerified - b.recentVerified || a.name.localeCompare(b.name));
+  const recentPeople = people.filter(person => person.includeInRecentCoverage);
+  const quarterGaps = recentPeople.filter(person => person.verifiedLastQuarter === 0);
+  const twoYearGaps = people.filter(person => person.independentSources < 2 || person.platforms.length < 2);
+  const displayed = (scope === 'quarter' ? quarterGaps : scope === 'diversity' ? twoYearGaps : people)
+    .filter(person => !category || person.category === category)
+    .sort((a, b) => a.verifiedLastQuarter - b.verifiedLastQuarter || a.recentVerified - b.recentVerified || a.name.localeCompare(b.name));
 
   return (
     <section className="space-y-4 rounded-lg border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-[#11141B]" aria-labelledby="coverage-heading">
       <div>
         <h2 id="coverage-heading" className="text-sm font-semibold">人物覆盖看板</h2>
-        {data && <p className="mt-1 text-xs text-slate-500">近两年核对范围 {data.from} 至 {data.through} · {people.length} 位人物 · {gaps.length} 位来源覆盖不足</p>}
+        {data && <div className="mt-1 space-y-1 text-xs text-slate-500">
+          <p>近三个月（北京日期）{data.quarterFrom} 至 {data.through} · {recentPeople.length - quarterGaps.length}/{recentPeople.length} 位有已核对观点 · {quarterGaps.length} 位待补</p>
+          <p>近两年 {data.from} 至 {data.through} · {people.length} 位人物 · {twoYearGaps.length} 位来源覆盖不足。历史人物不计入近期缺口。</p>
+        </div>}
       </div>
       {error && <p role="alert" className="text-xs text-red-700 dark:text-red-400">{error}</p>}
       {!error && !data && <p role="status" className="text-xs text-slate-500">正在加载人物覆盖…</p>}
@@ -43,16 +49,21 @@ export function CoveragePanel({ onReviewPerson }: { onReviewPerson: (name: strin
                 {categories.map(value => <option key={value}>{value}</option>)}
               </select>
             </label>
-            <label className="flex items-center gap-1.5">
-              <input type="checkbox" checked={onlyGaps} onChange={event => setOnlyGaps(event.target.checked)} />
-              仅看少于两种平台或两个独立来源
+            <label className="flex items-center gap-2">
+              覆盖范围
+              <select value={scope} onChange={event => setScope(event.target.value)}
+                className="rounded border border-slate-200 px-2 py-1 dark:border-slate-700 dark:bg-slate-900">
+                <option value="all">全部人物</option>
+                <option value="quarter">仅看近三个月无已核对观点</option>
+                <option value="diversity">仅看近两年少于两种平台或两个来源链接</option>
+              </select>
             </label>
           </div>
           <div className="overflow-x-auto">
             <table className="w-full min-w-[720px] text-left text-xs">
               <thead className="bg-slate-50 text-slate-600 dark:bg-slate-900 dark:text-slate-300">
                 <tr>
-                  {['人物', '行业', '近两年已核对', '独立来源', '平台类型', '最近已核发言', '操作'].map(label => (
+                  {['人物', '行业', '近三个月已核对', '近两年已核对', '不同来源链接', '平台类型', '最近已核日期', '操作'].map(label => (
                     <th key={label} scope="col" className="p-2 font-medium">{label}</th>
                   ))}
                 </tr>
@@ -60,8 +71,12 @@ export function CoveragePanel({ onReviewPerson }: { onReviewPerson: (name: strin
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
                 {displayed.map(person => (
                   <tr key={person.id}>
-                    <th scope="row" className="p-2 font-medium">{person.nameCn || person.name}</th>
+                    <th scope="row" className="p-2 font-medium">
+                      {person.nameCn || person.name}
+                      {!person.includeInRecentCoverage && <span className="block text-[11px] text-slate-500">历史人物</span>}
+                    </th>
                     <td className="p-2">{person.category}</td>
+                    <td className="p-2 tabular-nums">{person.includeInRecentCoverage ? person.verifiedLastQuarter : '—'}</td>
                     <td className="p-2 tabular-nums">{person.recentVerified}</td>
                     <td className="p-2 tabular-nums">{person.independentSources}</td>
                     <td className="p-2">{person.platforms.map(platform => PLATFORM_LABELS[platform]).join('、') || '—'}</td>
@@ -70,7 +85,7 @@ export function CoveragePanel({ onReviewPerson }: { onReviewPerson: (name: strin
                       className="whitespace-nowrap text-blue-700 hover:underline dark:text-blue-400">查看观点</button></td>
                   </tr>
                 ))}
-                {displayed.length === 0 && <tr><td colSpan={7} className="p-5 text-center text-slate-500">暂无符合筛选的人物。</td></tr>}
+                {displayed.length === 0 && <tr><td colSpan={8} className="p-5 text-center text-slate-500">暂无符合筛选的人物。</td></tr>}
               </tbody>
             </table>
           </div>
