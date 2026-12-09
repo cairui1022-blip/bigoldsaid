@@ -60,7 +60,7 @@ test('a source published outside the window is reported instead of backdated', (
   assert.deepEqual(resolvePublishedDate('2026-12-07', '2026-12-20', window), { date: null, reason: 'future' });
 });
 
-test('without a source date the claimed date is used only inside the window', () => {
-  assert.deepEqual(resolvePublishedDate('2026-12-07', '', window), { date: '2026-12-07' });
-  assert.deepEqual(resolvePublishedDate('2026-11-01', '', window), { date: null, reason: 'stale' });
+test('a plausible claimed date is not evidence when the source date is missing or impossible', () => {
+  assert.deepEqual(resolvePublishedDate('2026-12-07', '', window), { date: null, reason: 'unverified' });
+  assert.deepEqual(resolvePublishedDate('2026-12-07', '2026-02-30', window), { date: null, reason: 'unverified' });
 });

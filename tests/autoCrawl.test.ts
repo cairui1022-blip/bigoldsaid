@@ -1,7 +1,17 @@
 // Behavioural regression for the daily crawler: real scheduler, real run loop, fake DB/search/network.
 import assert from 'node:assert/strict';
+import { Resolver } from 'node:dns/promises';
+import { EventEmitter } from 'node:events';
+import https from 'node:https';
 import test from 'node:test';
+import { readPublicSource } from '../src/lib/readPublicSource.ts';
 import { createHarness, item } from './autoCrawlHarness.ts';
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
 
 const readableSource = {
   rawText: 'Opening remarks. We expect capacity to double before the end of next year. Closing remarks.',
@@ -159,11 +169,290 @@ test('a grounding redirect is resolved before the source text is read', async ()
   assert.equal(harness.state.candidates[0].sourceUrl, 'https://example.com/interview');
 });
 
-test('restart cleanup leaves a long-running job alone and only resets an abandoned one', async () => {
-  const harness = createHarness({ now: '2026-12-07T00:05:00Z' });
-  const cleanup = harness.state.updates.find((entry) => entry.table === 'auto_crawl_runs' && entry.patch.status === 'failed');
-  assert.ok(cleanup, 'startup marks abandoned runs as failed');
-  const cutoff = new Date(cleanup.cond.parts.find((part: any) => part.op === 'lt').val).getTime();
-  const ageMinutes = (Date.parse('2026-12-07T00:05:00Z') - cutoff) / 60000;
-  assert.ok(ageMinutes >= 60, `cutoff of ${ageMinutes} minutes must tolerate a long crawl`);
+test('a partial scheduled run retries only unfinished people before advancing the rotation', async () => {
+  let outage = true;
+  const harness = createHarness({
+    leaderCount: 4,
+    config: { leadersPerRun: 2 },
+    search: ({ leaderName }) => {
+      if (leaderName === 'Leader 2' && outage) throw new Error('simulated provider outage');
+      return { items: [item()], groundingSources: [] };
+    },
+    sources: { 'https://example.com/interview': readableSource },
+  });
+  await harness.tick();
+  assert.equal(harness.config().roundRobinOffset ?? 0, 0);
+  outage = false;
+  await harness.tick('2026-12-07T00:11:00Z');
+  assert.deepEqual(harness.state.searchCalls.map(call => call.leaderName), ['Leader 1', 'Leader 2', 'Leader 2']);
+  assert.equal(harness.run(1).retryOfRunId, harness.run().id);
+  assert.equal(harness.run(1).itemsPublished, 1);
+  assert.equal(harness.state.viewpoints.length, 2);
+  assert.equal(harness.config().roundRobinOffset, 2);
+  await harness.tick('2026-12-07T08:00:00Z');
+  assert.equal(harness.state.runs.length, 2);
+  await harness.tick('2026-12-08T00:05:00Z');
+  assert.deepEqual(harness.state.searchCalls.slice(-2).map(call => call.leaderName), ['Leader 3', 'Leader 4']);
+});
+
+test('a restart supersedes a recent interrupted run even if a legacy marker says today was served', async () => {
+  const target = (n: number) => ({ leaderId: `leader-${n}`, leaderName: `Leader ${n}`, leaderNameCn: null });
+  const harness = createHarness({
+    leaderCount: 3,
+    config: { leadersPerRun: 2, lastScheduledDate: '2026-12-07' },
+    existingRuns: [{
+      id: 'abandoned', trigger: 'scheduled', status: 'running', mode: 'auto_publish',
+      startedAt: new Date('2026-12-07T00:00:00Z'), lookbackDays: 4, rotationNextOffset: 2,
+      targets: [target(1), target(2)], details: [{ ...target(1), status: 'completed' }, { ...target(2), status: 'running' }],
+    }],
+  });
+  await harness.tick();
+  assert.equal(harness.run().status, 'interrupted');
+  assert.deepEqual(harness.state.searchCalls.map(call => call.leaderName), ['Leader 2']);
+  assert.equal(harness.run(1).retryOfRunId, 'abandoned');
+  assert.equal(harness.config().roundRobinOffset, 2);
+});
+
+test('only explicit original publication dates found in source HTML permit auto-publication', async t => {
+  const snippets = [
+    { name: 'generic meta date is only a preview hint', meta: '<meta name="date" content="2026-12-07">', hold: true },
+    { name: 'an unlabelled header date is only a preview hint', prefix: '<p>December 7, 2026</p>', hold: true },
+    { name: 'a fresh timestamp on an explicitly republished interview is not the original date',
+      meta: '<meta property="article:published_time" content="2026-12-07T09:00:00+08:00">',
+      prefix: '<p>Originally published on June 14, 2024.</p>', hold: true },
+    { name: 'an original article with an explicit publication time can still publish',
+      meta: '<meta property="article:published_time" content="2026-12-07T09:00:00+08:00">', hold: false },
+  ];
+  for (const { name, meta = '', prefix = '', hold } of snippets) {
+    await t.test(name, async t => {
+      const body = `<html><head>${meta}</head><body><article>${prefix}<p>${readableSource.rawText}</p></article></body></html>`;
+      t.mock.method(Resolver.prototype, 'resolve4', async () => ['93.184.215.14']);
+      t.mock.method(https, 'get', (_url: URL, _options: object, receive: (response: EventEmitter) => void) => {
+        const response = Object.assign(new EventEmitter(), { statusCode: 200, headers: { 'content-type': 'text/html' } });
+        receive(response);
+        queueMicrotask(() => { response.emit('data', Buffer.from(body)); response.emit('end'); });
+        return new EventEmitter();
+      });
+      const sourceUrl = 'https://example.com/interview';
+      const harness = createHarness({ search: () => ({ items: [item()], groundingSources: [] }), readSource: readPublicSource });
+      assert.equal((await readPublicSource(new URL(sourceUrl))).publishedAt, '2026-12-07', 'the manual preview keeps a date hint');
+      await harness.tick();
+      assert.equal(harness.state.viewpoints.length, hold ? 0 : 1);
+      assert.equal(harness.state.candidates[0].holdReason, hold ? 'date_unverified' : null);
+      assert.equal(harness.run().details[0].sourceChecks[0].outcome, hold ? 'date_unverified' : 'verified');
+    });
+  }
+});
+
+test('a valid quote with a missing original publication date is held instead of published', async () => {
+  const harness = createHarness({
+    search: () => ({ items: [item()], groundingSources: [] }),
+    sources: { 'https://example.com/interview': { ...readableSource, publishedAt: '' } },
+  });
+  await harness.tick();
+  assert.equal(harness.state.viewpoints.length, 0);
+  assert.equal(harness.state.candidates[0].holdReason, 'date_unverified');
+  assert.equal(harness.run().itemsQueued, 1);
+});
+
+test('manual logs use the start of the actual attempt if preparation crosses Beijing midnight', async () => {
+  const preparing = deferred<void>();
+  const prepared = deferred<boolean>();
+  const harness = createHarness({ now: '2026-12-07T15:59:59.900Z', hasApiKey: () => {
+    preparing.resolve();
+    return prepared.promise;
+  } });
+  const run = harness.startRun({ trigger: 'manual' });
+  await preparing.promise;
+  harness.setTime('2026-12-07T16:00:00.100Z');
+  prepared.resolve(true);
+  await run;
+  assert.equal(harness.state.searchCalls[0].today, '2026-12-08');
+  assert.equal((await harness.readLogs('2026-12-07', 1)).runs.length, 0);
+  assert.equal((await harness.readLogs('2026-12-08', 1)).runs.length, 1);
+});
+
+test('a manual interruption is recorded without promising an automatic retry', async () => {
+  const harness = createHarness({ config: { enabled: false }, existingRuns: [{
+    id: 'manual-abandoned', trigger: 'manual', status: 'running', mode: 'auto_publish', startedAt: new Date('2026-12-07T00:00:00Z'),
+    targets: [{ leaderId: 'leader-1', leaderName: 'Leader 1', leaderNameCn: null }], details: [],
+  }] });
+  await harness.tick();
+  assert.equal(harness.run().status, 'interrupted');
+  assert.match(harness.run().errorMessage, /手动任务不会自动补跑/);
+  assert.equal(harness.state.searchCalls.length, 0);
+});
+
+test('a manual rotation does not consume the next scheduled batch', async () => {
+  const harness = createHarness({ leaderCount: 4, config: { leadersPerRun: 2 }, now: '2026-12-06T23:40:00Z' });
+  await harness.startRun({ trigger: 'manual' });
+  await harness.tick('2026-12-07T00:05:00Z');
+  assert.deepEqual(harness.state.searchCalls.map(call => call.leaderName), ['Leader 1', 'Leader 2', 'Leader 1', 'Leader 2']);
+});
+
+test('simultaneous manual triggers admit only one run', async () => {
+  let completeSearch!: (result: { items: []; groundingSources: [] }) => void;
+  const search = new Promise<{ items: []; groundingSources: [] }>(resolve => { completeSearch = resolve; });
+  const harness = createHarness({ search: () => search });
+  try {
+    const requests = await Promise.allSettled([
+      harness.startRun({ trigger: 'manual' }),
+      harness.startRun({ trigger: 'manual' }),
+    ]);
+    assert.equal(requests.filter(request => request.status === 'fulfilled').length, 1);
+    assert.equal(harness.state.runs.length, 1);
+    assert.equal(harness.state.searchCalls.length, 1);
+    assert.equal(harness.run().status, 'running');
+  } finally {
+    completeSearch({ items: [], groundingSources: [] });
+    await harness.settle();
+  }
+  assert.equal(harness.run().status, 'completed');
+});
+
+test('a next-day retry keeps the original publication window and is logged on its actual day', async () => {
+  let outage = true;
+  const harness = createHarness({
+    now: '2026-12-07T15:58:00Z',
+    leaderCount: 3,
+    config: { leadersPerRun: 2, lookbackDays: 5 },
+    search: ({ leaderName }) => {
+      if (outage && leaderName === 'Leader 2') throw new Error('provider unavailable');
+      return { items: [], groundingSources: [] };
+    },
+  });
+  await harness.tick();
+  assert.equal(harness.config().roundRobinOffset ?? 0, 0);
+  outage = false;
+  await harness.tick('2026-12-08T00:05:00Z');
+  assert.deepEqual(harness.state.searchCalls.slice(2).map(call => [call.leaderName, call.lookbackDays]), [['Leader 2', 6]]);
+  assert.equal(harness.config().roundRobinOffset, 2);
+  assert.equal((await harness.readLogs('2026-12-07', 1)).runs[0].id, harness.run().id);
+  const { runs } = await harness.readLogs('2026-12-08', 1);
+  assert.equal(runs.length, 1);
+  assert.equal(runs[0].retryOfRunId, harness.run().id);
+  assert.equal(runs[0].retryOfDate, '2026-12-07');
+});
+
+test('an audit insert failure leaves no published viewpoint or published count', async () => {
+  const harness = createHarness({
+    failCandidateInsert: true,
+    search: () => ({ items: [item()], groundingSources: [] }),
+    sources: { 'https://example.com/interview': readableSource },
+  });
+  await harness.tick();
+  assert.equal(harness.state.viewpoints.length, 0);
+  assert.equal(harness.state.raws.length, 0);
+  assert.equal(harness.state.candidates.length, 0);
+  assert.equal(harness.run().itemsPublished, 0);
+  assert.equal(harness.run().status, 'failed');
+  assert.match(harness.run().details[0].error, /入库失败/);
+});
+
+test('the log does not report zero collected data after saving an item and then failing', async () => {
+  const laterUrl = 'https://example.org/transcript';
+  const other = item({
+    sourceUrl: laterUrl,
+    sourceTitle: 'Conference transcript',
+    summary: 'Experiment on a manufacturing robot.',
+    evidenceQuote: 'Factory robots completed the entire assembly task during the pilot.',
+  });
+  const harness = createHarness({
+    failCandidateInsert: laterUrl,
+    search: () => ({ items: [item(), other], groundingSources: [] }),
+    sources: {
+      'https://example.com/interview': readableSource,
+      [laterUrl]: { rawText: other.evidenceQuote, publishedAt: '2026-12-07' },
+    },
+  });
+  await harness.tick();
+  const [run] = (await harness.readLogs('2026-12-07')).runs;
+  assert.equal(run.status, 'failed');
+  assert.equal(run.itemsPublished, 1);
+  assert.equal(run.details[0].published, 1);
+  assert.doesNotMatch(run.errorMessage, /没有取到任何数据|检索失败/);
+});
+
+const pendingCandidate = { ...item(), leaderId: 'leader-1', id: 'candidate-awaiting-review', status: 'pending' };
+
+test('manual approval rolls back the quote and source if its audit write fails', async () => {
+  const harness = createHarness({ existingCandidates: [pendingCandidate], failCandidateReview: true });
+  await assert.rejects(harness.approve(pendingCandidate.id), /simulated approval audit failure/);
+  assert.equal(harness.state.viewpoints.length, 0);
+  assert.equal(harness.state.raws.length, 0);
+  assert.equal(harness.state.candidates[0].status, 'pending');
+});
+
+test('approval does not publish a candidate rejected while the approval was preparing', async () => {
+  const entered = deferred<void>();
+  const release = deferred<null>();
+  const harness = createHarness({ existingCandidates: [pendingCandidate], embed: () => { entered.resolve(); return release.promise; } });
+  const blocked = assert.rejects(harness.approve(pendingCandidate.id), { code: 'already_reviewed' });
+  try {
+    await entered.promise;
+    await harness.reject(pendingCandidate.id);
+  } finally {
+    release.resolve(null);
+  }
+  await blocked;
+  assert.equal(harness.state.candidates[0].status, 'rejected');
+  assert.equal(harness.state.viewpoints.length, 0);
+});
+
+test('missing bulk selection changes nothing, even with 101 pending candidates', async () => {
+  const candidates = Array.from({ length: 101 }, (_, i) => ({ ...item(), leaderId: 'leader-1', id: `candidate-${i}`, status: 'pending' }));
+  const harness = createHarness({ existingCandidates: candidates });
+  const skipped = await harness.approveSelected([]);
+  assert.equal(skipped.approved, 0);
+  assert.equal(harness.state.candidates.filter(c => c.status === 'pending').length, 101);
+  const selected = await harness.approveSelected(['candidate-100']);
+  assert.equal(selected.approved, 1);
+  assert.equal(harness.state.candidates.filter(c => c.status === 'approved').map(c => c.id).join(), 'candidate-100');
+});
+
+test('daily log pages use Beijing midnight and keep deterministic ordering', async () => {
+  const run = (id: string, date: string) => ({ id, startedAt: new Date(date), trigger: 'manual', status: 'completed', details: [] });
+  const harness = createHarness({ existingRuns: [
+    run('outside-earlier', '2026-12-06T15:59:59.999Z'),
+    run('first-in-day', '2026-12-06T16:00:00Z'),
+    ...Array.from({ length: 15 }, (_, index) => run(`tied-${String(index).padStart(2, '0')}`, '2026-12-07T03:00:00Z')),
+    run('outside-later', '2026-12-07T16:00:00Z'),
+  ] });
+  const first = await harness.readLogs('2026-12-07', 1);
+  assert.equal(first.runs.length, 15);
+  assert.equal(first.runs[0].id, 'tied-14');
+  assert.equal(first.hasNext, true);
+  const second = await harness.readLogs('2026-12-07', 2);
+  assert.equal(second.runs.map((item: any) => item.id).join(), 'first-in-day');
+  assert.equal(second.hasNext, false);
+});
+
+test('logs show only the hostname and auto-publication uses a rechecked public link without credentials', async () => {
+  const publicLink = 'https://example.com/interview?id=125';
+  const privateQuery = `${publicLink}&token=not-for-logs#private-access`;
+  const harness = createHarness({
+    search: () => ({ items: [item({ sourceUrl: privateQuery })], groundingSources: [{ title: 'Suggested', uri: 'https://suggestion.example.org' }] }),
+    sources: { [privateQuery]: readableSource, [publicLink]: readableSource },
+  });
+  await harness.tick();
+  const log = harness.run().details[0];
+  assert.equal(log.sourceChecks?.length, 1);
+  assert.equal(log.sourceChecks[0].host, 'example.com');
+  assert.equal(log.sourceChecks[0].outcome, 'verified');
+  assert.doesNotMatch(JSON.stringify(log), /not-for-logs|private-access|suggestion\.example\.org/);
+  assert.deepEqual(harness.state.readCalls, [publicLink]);
+  assert.equal(harness.state.raws[0].sourceUrl, publicLink);
+  assert.equal(harness.state.candidates[0].sourceUrl, publicLink);
+});
+
+test('a quote reachable only via a credentialed URL is not verified at its public citation', async () => {
+  const privateQuery = 'https://example.com/interview?access_token=fixture-secret';
+  const harness = createHarness({
+    search: () => ({ items: [item({ sourceUrl: privateQuery })], groundingSources: [] }),
+    sources: { [privateQuery]: readableSource },
+  });
+  await harness.tick();
+  assert.equal(harness.state.viewpoints.length, 0);
+  assert.equal(harness.state.candidates[0].sourceUrl, 'https://example.com/interview');
+  assert.equal(harness.state.candidates[0].holdReason, 'source_unreadable');
 });

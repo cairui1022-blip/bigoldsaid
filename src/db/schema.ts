@@ -2,6 +2,7 @@ import type { DateDetails } from '../lib/viewpointDates.ts';
 import { relations } from 'drizzle-orm';
 import {
   boolean,
+  index,
   integer,
   jsonb,
   pgTable,
@@ -40,10 +41,22 @@ export interface SynthesisPoint {
   }>;
 }
 
-export interface AutoCrawlLeaderLog {
+export interface AutoCrawlTarget {
   leaderId: string;
   leaderName: string;
   leaderNameCn: string | null;
+}
+
+export type AutoCrawlHoldReason = 'source_unreadable' | 'quote_not_found' | 'date_mismatch' | 'date_unverified';
+
+export interface AutoCrawlSourceCheck {
+  host: string;
+  outcome: 'verified' | AutoCrawlHoldReason;
+}
+
+export interface AutoCrawlLeaderLog extends AutoCrawlTarget {
+  status?: 'running' | 'completed' | 'failed'; // Absent on legacy runs.
+  sourceChecks?: AutoCrawlSourceCheck[];
   discovered: number;
   published: number;
   queued: number;
@@ -221,7 +234,10 @@ export const autoCrawlRuns = pgTable('auto_crawl_runs', {
   id: uuid('id').defaultRandom().primaryKey(),
   trigger: text('trigger').default('manual').notNull(), // 'scheduled' | 'manual'
   mode: text('mode').default('auto_publish').notNull(), // 'auto_publish' | 'review_queue'
-  status: text('status').default('running').notNull(), // 'running' | 'completed' | 'failed'
+  status: text('status').default('running').notNull(), // 'running' | 'completed' | 'failed' | 'interrupted'
+  targets: jsonb('targets').$type<AutoCrawlTarget[]>(), // Null for older runs with no target snapshot.
+  retryOfRunId: uuid('retry_of_run_id'),
+  rotationNextOffset: integer('rotation_next_offset'),
   leadersScanned: integer('leaders_scanned').default(0).notNull(),
   leadersFailed: integer('leaders_failed').default(0).notNull(),
   lookbackDays: integer('lookback_days').default(1).notNull(),
@@ -234,7 +250,7 @@ export const autoCrawlRuns = pgTable('auto_crawl_runs', {
   details: jsonb('details').$type<AutoCrawlLeaderLog[]>().default([]).notNull(),
   startedAt: timestamp('started_at', { withTimezone: true }).defaultNow().notNull(),
   finishedAt: timestamp('finished_at', { withTimezone: true }),
-});
+}, (table) => [index('auto_crawl_runs_started_at_idx').on(table.startedAt.desc(), table.id.desc())]);
 
 export const autoCrawlCandidates = pgTable('auto_crawl_candidates', {
   id: uuid('id').defaultRandom().primaryKey(),
@@ -248,7 +264,7 @@ export const autoCrawlCandidates = pgTable('auto_crawl_candidates', {
   sourceUrl: text('source_url').notNull(),
   urlVerified: boolean('url_verified').default(false).notNull(),
   contentVerified: boolean('content_verified').default(false).notNull(),
-  holdReason: text('hold_reason'), // 'source_unreadable' | 'quote_not_found' | 'date_mismatch'
+  holdReason: text('hold_reason'), // 'source_unreadable' | 'quote_not_found' | 'date_mismatch' | 'date_unverified'
   publishedAt: text('published_at').notNull(), // YYYY-MM-DD
   summary: text('summary').notNull(),
   evidenceQuote: text('evidence_quote').notNull(),

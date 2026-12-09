@@ -34,6 +34,7 @@ interface ResearchWorkspaceContextValue {
   // Thesis Notebooks
   notebooks: ResearchNotebookRecord[];
   notebooksLoading: boolean;
+  notebooksLoadFailed: boolean;
   createNotebook: (input: {
     title: string;
     thesisSummary?: string;
@@ -73,6 +74,7 @@ function createWorkspaceSession(signedIn: boolean) {
     revision: 0,
     ready: false,
     refreshes: 0,
+    needsStarterNotebook: signedIn,
   };
 }
 
@@ -128,6 +130,7 @@ export function ResearchWorkspaceProvider({ children }: { children: React.ReactN
   const [watchlistError, setWatchlistError] = useState<string | null>(null);
   const [notebooks, setNotebooks] = useState<ResearchNotebookRecord[]>([]);
   const [notebooksLoading, setNotebooksLoading] = useState(false);
+  const [notebooksLoadFailed, setNotebooksLoadFailed] = useState(false);
   const [saveDraft, setSaveDraft] = useState<SaveToNotebookDraft | null>(null);
 
   useLayoutEffect(() => {
@@ -137,6 +140,7 @@ export function ResearchWorkspaceProvider({ children }: { children: React.ReactN
     setWatchlistError(null);
     setNotebooks([]);
     setNotebooksLoading(session.signedIn);
+    setNotebooksLoadFailed(false);
     setSaveDraft(null);
     return () => { activeSession.current = null; };
   }, [session]);
@@ -157,7 +161,7 @@ export function ResearchWorkspaceProvider({ children }: { children: React.ReactN
     return task;
   }, [session, uid]);
 
-  const syncWorkspace = useCallback((createStarter: boolean, beforeRefresh?: () => Promise<void>) => {
+  const refreshWorkspace = useCallback((beforeRefresh?: () => Promise<void>) => {
     const isCurrent = () => activeSession.current === session;
     if (!isCurrent() || !session.signedIn) return Promise.reject(new Error('登录状态已变更。'));
     session.refreshes += 1;
@@ -170,7 +174,7 @@ export function ResearchWorkspaceProvider({ children }: { children: React.ReactN
       if (!isCurrent()) throw new Error('登录状态已变更。');
       const [wl, nb] = await Promise.allSettled([
         apiGet<Watchlist>('/api/watchlist', { fresh: true }),
-        apiGet<{ notebooks: ResearchNotebookRecord[] }>('/api/notebooks', { fresh: true }),
+        apiGet<{ notebooks: ResearchNotebookRecord[]; persisted?: boolean }>('/api/notebooks', { fresh: true }),
       ]);
       if (!isCurrent()) return;
       session.ready = wl.status === 'fulfilled';
@@ -181,19 +185,27 @@ export function ResearchWorkspaceProvider({ children }: { children: React.ReactN
       } else {
         setWatchlistError('关注列表未能加载。');
       }
-      if (nb.status === 'fulfilled') {
-        if (createStarter && nb.value.notebooks.length === 0) {
+      try {
+        if (nb.status === 'rejected') throw nb.reason;
+        // Older servers could return a successful-looking empty response for a stale session.
+        if (nb.value.persisted === false) throw new Error('登录已失效，未能读取云端研报。');
+        let books = nb.value.notebooks;
+        if (session.needsStarterNotebook && books.length === 0) {
           const { notebook } = await apiPost<{ notebook: ResearchNotebookRecord }>('/api/notebooks', {
             title: '2027 AI 算力、电力与具身智能投资备忘录',
             thesisSummary: '核心跟踪未来 12-36 个月内推理成本曲线、北美电网基荷瓶颈与世界模型在工厂场景的真实转化节奏。',
             domainTag: 'AI与世界模型',
           });
-          if (isCurrent()) setNotebooks([notebook]);
-        } else {
-          setNotebooks(nb.value.notebooks);
+          books = [notebook];
         }
-      } else {
-        throw nb.reason;
+        if (isCurrent()) {
+          session.needsStarterNotebook = false;
+          setNotebooks(books);
+          setNotebooksLoadFailed(false);
+        }
+      } catch (error) {
+        if (isCurrent()) setNotebooksLoadFailed(true);
+        throw error;
       }
       if (wl.status === 'rejected') throw wl.reason;
     }).finally(() => {
@@ -205,9 +217,6 @@ export function ResearchWorkspaceProvider({ children }: { children: React.ReactN
     });
   }, [enqueueCloudTask, session]);
 
-  const refreshWorkspace = useCallback((beforeRefresh?: () => Promise<void>) =>
-    syncWorkspace(false, beforeRefresh), [syncWorkspace]);
-
   useEffect(() => {
     if (!session.signedIn) {
       session.desired = session.confirmed = loadGuestWatchlist();
@@ -217,8 +226,8 @@ export function ResearchWorkspaceProvider({ children }: { children: React.ReactN
       setNotebooks(loadGuestNotebooks());
       return;
     }
-    void syncWorkspace(true).catch(err => console.error('Failed to load workspace state:', err));
-  }, [session, syncWorkspace]);
+    void refreshWorkspace().catch(err => console.error('Failed to load workspace state:', err));
+  }, [session, refreshWorkspace]);
 
   const changeWatchlist = useCallback((change: (current: Watchlist) => Watchlist) => {
     const isCurrent = () => activeSession.current === session;
@@ -465,6 +474,7 @@ export function ResearchWorkspaceProvider({ children }: { children: React.ReactN
         toggleDomainFollow,
         notebooks,
         notebooksLoading,
+        notebooksLoadFailed,
         createNotebook,
         updateNotebook,
         deleteNotebook,

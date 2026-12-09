@@ -2,7 +2,7 @@ import React from 'react';
 import type { ViewpointRecord } from '../types/research.ts';
 
 interface SafeMarkdownProps {
-  content: string;
+  content?: string | null;
   citations?: Array<{ index: number; viewpoint: ViewpointRecord }>;
   onSelectEvidence?: (vp: ViewpointRecord) => void;
   className?: string;
@@ -92,7 +92,12 @@ export function SafeMarkdown({
     });
   };
 
-  const lines = content.replace(/\r\n/g, '\n').split('\n');
+  const safeContent = typeof content === 'string' ? content : '';
+  if (!safeContent) {
+    return null;
+  }
+
+  const lines = safeContent.replace(/\r\n/g, '\n').split('\n');
   const blocks: React.ReactNode[] = [];
   let i = 0;
 

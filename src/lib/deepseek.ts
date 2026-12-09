@@ -19,7 +19,7 @@ let settingRead: SettingRead = {};
 export type TextGenerationRequest = Omit<GenerateContentParameters, 'model' | 'contents'> & {
   contents: string | Content[];
 };
-export type TextGenerationResponse = Pick<GenerateContentResponse, 'text' | 'candidates'>;
+export type TextGenerationResponse = Pick<GenerateContentResponse, 'text' | 'candidates'> & { webSearchCompleted?: boolean };
 
 function encryptionKey(): Buffer {
   const secret = process.env.AUTH_SESSION_SECRET?.trim();
@@ -149,7 +149,7 @@ type DeepSeekCompletion = {
       content?: string | null;
       annotations?: Array<{ url_citation?: WebSource }>;
       server_tool_calls?: Array<{
-        calls?: Array<{ status?: string; type?: string; page?: WebSource; sources?: WebSource[] }>;
+        calls?: Array<{ status?: string; type?: string; action?: { type?: string }; page?: WebSource; sources?: WebSource[] }>;
       }>;
     };
   }>;
@@ -206,8 +206,11 @@ export async function generateDeepSeekContent(
   const verifiedReads = calls.flatMap((call) => call.type === 'deepseek_read_url' && call.page?.url
     ? [{ retrievedUrl: call.page.url, urlRetrievalStatus: UrlRetrievalStatus.URL_RETRIEVAL_STATUS_SUCCESS }]
     : []);
+  const webSearchCompleted = choice.finish_reason === 'stop' && calls.some(call =>
+    call.type === 'deepseek_web_search' && call.action?.type === 'search');
   return {
     text: readUrl && verifiedReads.length === 0 ? '' : text,
+    ...(webSearch && { webSearchCompleted }),
     candidates: [{
       finishReason: choice.finish_reason === 'content_filter' ? FinishReason.SAFETY : undefined,
       groundingMetadata: { groundingChunks },

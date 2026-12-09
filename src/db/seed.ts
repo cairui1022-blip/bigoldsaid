@@ -5,22 +5,14 @@ import {
   horizonSyntheses,
   leaders,
   rawContents,
+  systemSettings,
   type SynthesisPoint,
 } from './schema.ts';
-import { SEED_LEADERS, SEED_RAW_CONTENTS, SEED_VIEWPOINTS } from './seedData.ts';
 import { buildDefaultLeaderSkill } from './leaderSkillsSeed.ts';
-import {
-  EXTENDED_RAW_CONTENTS,
-  EXTENDED_SYNTHESIS_SEEDS,
-  EXTENDED_VIEWPOINTS,
-  FLAGSHIP_AVATAR_URLS,
-  RESEARCH_LEADERS,
-} from './seedResearchAndHorizons.ts';
-import { syncUpgradesData } from './seedUpgrades.ts';
-import { correctLegacySourceDates, syncVerifiedProvenance } from './seedProvenanceFix.ts';
-import { syncGlobalLeaders } from './seedGlobalLeaders.ts';
-import { syncLeaderCoreValuesAndSkills } from './leaderCoreValuesEnrichment.ts';
 import { existingSeedQuoteKeys, seedQuoteKey } from '../lib/viewpointSeedIdentity.ts';
+
+const SEED_FINGERPRINT_KEY = 'seed_schema_fingerprint';
+const CURRENT_SEED_FINGERPRINT = '2026-12-08-recent-quarter-wave-1';
 
 let seedPromise: Promise<void> | null = null;
 let seedCompleted = false;
@@ -31,6 +23,30 @@ let seedCompleted = false;
  * and horizon syntheses. Safe on both brand-new and already-seeded databases.
  */
 async function syncResearchAndExtensions(): Promise<void> {
+  const [
+    {
+      EXTENDED_RAW_CONTENTS,
+      EXTENDED_SYNTHESIS_SEEDS,
+      EXTENDED_VIEWPOINTS,
+      FLAGSHIP_AVATAR_URLS,
+      RESEARCH_LEADERS,
+    },
+    { syncUpgradesData },
+    { correctLegacySourceDates, syncVerifiedProvenance },
+    { syncGlobalLeaders },
+    { syncCredibilityWave },
+    { syncRecentQuarter2026 },
+    { syncLeaderCoreValuesAndSkills },
+  ] = await Promise.all([
+    import('./seedResearchAndHorizons.ts'),
+    import('./seedUpgrades.ts'),
+    import('./seedProvenanceFix.ts'),
+    import('./seedGlobalLeaders.ts'),
+    import('./seedCredibilityWave.ts'),
+    import('./seedRecentQuarter2026.ts'),
+    import('./leaderCoreValuesEnrichment.ts'),
+  ]);
+
   const currentLeaders = await db.select().from(leaders);
   const leaderByName = new Map(currentLeaders.map((l) => [l.name, l]));
 
@@ -218,6 +234,12 @@ async function syncResearchAndExtensions(): Promise<void> {
   // 6. Sync domestic China & international cross-industry leaders + wave expansions
   await syncGlobalLeaders();
 
+  // 6b. Sync verified historical predictions powering the Credibility Leaderboard
+  await syncCredibilityWave();
+
+  // 6c. Sync verified recent 3-month (Sept–Dec 2026) public statements across missing & flagship leaders
+  await syncRecentQuarter2026();
+
   // 7. Sync prediction track record calibrations & Paper-to-Product bridges (after all wave viewpoints exist)
   await syncUpgradesData();
 
@@ -235,6 +257,8 @@ export async function ensureDatabaseSeeded(): Promise<void> {
 
   seedPromise = (async () => {
     try {
+      // A matching content fingerprint says nothing about schema changes in this build.
+      // Finish the additive checks before letting an existing database skip seed replay.
       await db.transaction(async tx => {
         await tx.execute(sourceIngestionLock);
         await tx.execute(sql`
@@ -246,15 +270,69 @@ export async function ensureDatabaseSeeded(): Promise<void> {
             ) then
               alter table atomic_viewpoints add column date_details jsonb;
             end if;
-            alter table atomic_viewpoints add column if not exists reviewed_by_uid text;
-            alter table atomic_viewpoints add column if not exists archived_review_suppressed boolean not null default false;
-            alter table atomic_viewpoints add column if not exists original_quote_fingerprint text;
-            alter table auto_crawl_runs add column if not exists leaders_failed integer not null default 0;
-            alter table auto_crawl_runs add column if not exists lookback_days integer not null default 1;
-            alter table auto_crawl_candidates add column if not exists content_verified boolean not null default false;
-            alter table auto_crawl_candidates add column if not exists hold_reason text;
-            update atomic_viewpoints set archived_review_suppressed = true
-              where reviewed_by_uid is not null and not archived_review_suppressed;
+            if not exists (
+              select 1 from pg_attribute
+              where attrelid = 'atomic_viewpoints'::regclass and attname = 'reviewed_by_uid' and not attisdropped
+            ) then
+              alter table atomic_viewpoints add column reviewed_by_uid text;
+            end if;
+            if not exists (
+              select 1 from pg_attribute
+              where attrelid = 'atomic_viewpoints'::regclass and attname = 'archived_review_suppressed' and not attisdropped
+            ) then
+              alter table atomic_viewpoints add column archived_review_suppressed boolean not null default false;
+            end if;
+            if not exists (
+              select 1 from pg_attribute
+              where attrelid = 'atomic_viewpoints'::regclass and attname = 'original_quote_fingerprint' and not attisdropped
+            ) then
+              alter table atomic_viewpoints add column original_quote_fingerprint text;
+            end if;
+            if not exists (
+              select 1 from pg_attribute
+              where attrelid = 'auto_crawl_runs'::regclass and attname = 'leaders_failed' and not attisdropped
+            ) then
+              alter table auto_crawl_runs add column leaders_failed integer not null default 0;
+            end if;
+            if not exists (
+              select 1 from pg_attribute
+              where attrelid = 'auto_crawl_runs'::regclass and attname = 'lookback_days' and not attisdropped
+            ) then
+              alter table auto_crawl_runs add column lookback_days integer not null default 1;
+            end if;
+            if not exists (
+              select 1 from pg_attribute
+              where attrelid = 'auto_crawl_runs'::regclass and attname = 'targets' and not attisdropped
+            ) then
+              alter table auto_crawl_runs add column targets jsonb;
+            end if;
+            if not exists (
+              select 1 from pg_attribute
+              where attrelid = 'auto_crawl_runs'::regclass and attname = 'retry_of_run_id' and not attisdropped
+            ) then
+              alter table auto_crawl_runs add column retry_of_run_id uuid;
+            end if;
+            if not exists (
+              select 1 from pg_attribute
+              where attrelid = 'auto_crawl_runs'::regclass and attname = 'rotation_next_offset' and not attisdropped
+            ) then
+              alter table auto_crawl_runs add column rotation_next_offset integer;
+            end if;
+            if to_regclass('auto_crawl_runs_started_at_idx') is null then
+              create index auto_crawl_runs_started_at_idx on auto_crawl_runs (started_at desc, id desc);
+            end if;
+            if not exists (
+              select 1 from pg_attribute
+              where attrelid = 'auto_crawl_candidates'::regclass and attname = 'content_verified' and not attisdropped
+            ) then
+              alter table auto_crawl_candidates add column content_verified boolean not null default false;
+            end if;
+            if not exists (
+              select 1 from pg_attribute
+              where attrelid = 'auto_crawl_candidates'::regclass and attname = 'hold_reason' and not attisdropped
+            ) then
+              alter table auto_crawl_candidates add column hold_reason text;
+            end if;
             if exists (
               select 1 from pg_constraint
               where conrelid = 'raw_contents'::regclass
@@ -274,15 +352,52 @@ export async function ensureDatabaseSeeded(): Promise<void> {
             end if;
           end $$;
         `);
-        await tx.update(atomicViewpoints).set({ sourceDateVerified: false, reviewedByUid: null, verifiedAt: null })
-          .where(sql`${atomicViewpoints.rawContentId} is null and ${atomicViewpoints.sourceDateVerified}`);
       });
-      const existing = await db.select({ id: leaders.id }).from(leaders).limit(1);
-      if (existing.length > 0) {
-        await syncResearchAndExtensions();
+      const [[fpRow], existing] = await Promise.all([
+        db.select({ value: systemSettings.value })
+          .from(systemSettings)
+          .where(eq(systemSettings.key, SEED_FINGERPRINT_KEY))
+          .limit(1),
+        db.select({ id: leaders.id }).from(leaders).limit(1),
+      ]);
+      if (existing.length > 0 && fpRow?.value === CURRENT_SEED_FINGERPRINT) {
         seedCompleted = true;
         return;
       }
+
+      await db.transaction(async tx => {
+        await tx.execute(sourceIngestionLock);
+        await tx.execute(sql`
+          update atomic_viewpoints set archived_review_suppressed = true
+            where reviewed_by_uid is not null and not archived_review_suppressed
+        `);
+        await tx.update(atomicViewpoints).set({ sourceDateVerified: false, reviewedByUid: null, verifiedAt: null })
+          .where(sql`${atomicViewpoints.rawContentId} is null and ${atomicViewpoints.sourceDateVerified}`);
+      });
+      if (existing.length > 0) {
+        await syncResearchAndExtensions();
+        await db
+          .insert(systemSettings)
+          .values({
+            key: SEED_FINGERPRINT_KEY,
+            value: CURRENT_SEED_FINGERPRINT,
+            updatedAt: new Date(),
+          })
+          .onConflictDoUpdate({
+            target: systemSettings.key,
+            set: { value: CURRENT_SEED_FINGERPRINT, updatedAt: new Date() },
+          });
+        seedCompleted = true;
+        return;
+      }
+
+      const [
+        { SEED_LEADERS, SEED_RAW_CONTENTS, SEED_VIEWPOINTS },
+        { FLAGSHIP_AVATAR_URLS },
+      ] = await Promise.all([
+        import('./seedData.ts'),
+        import('./seedResearchAndHorizons.ts'),
+      ]);
 
       // 1. Batch insert base 16 leaders in a single round-trip
       const insertedLeaders = await db
@@ -511,10 +626,24 @@ export async function ensureDatabaseSeeded(): Promise<void> {
       // 4. Apply research leaders, academic papers, short-term & 1y horizons
       await syncResearchAndExtensions();
 
+      await db
+        .insert(systemSettings)
+        .values({
+          key: SEED_FINGERPRINT_KEY,
+          value: CURRENT_SEED_FINGERPRINT,
+          updatedAt: new Date(),
+        })
+        .onConflictDoUpdate({
+          target: systemSettings.key,
+          set: { value: CURRENT_SEED_FINGERPRINT, updatedAt: new Date() },
+        });
+
       seedCompleted = true;
     } catch (error) {
       seedPromise = null;
-      console.error('Database seeding failed:', error);
+      const failure = error as { code?: unknown; cause?: { code?: unknown } } | null;
+      const code = failure?.cause?.code ?? failure?.code;
+      console.error('Database seeding failed:', typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code) ? code : 'UNKNOWN');
       throw new Error('Failed to initialize research dataset.', { cause: error });
     }
   })();

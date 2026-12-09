@@ -404,12 +404,9 @@ export interface DailyBriefingResponse {
   crawlSummary: {
     enabled: boolean;
     scheduleHourUtc8: number;
-    lastRunAt: string | null;
-    lastRunPublished: number;
-    lastRunStatus: string | null;
-    lastRunFailedLeaders: number;
+    scheduledRun: { status: string; itemsPublished: number; leadersFailed: number } | null;
     lastPublishedAt: string | null;
-  };
+  } | null;
 }
 
 export interface LeaderCredibilityEntry {

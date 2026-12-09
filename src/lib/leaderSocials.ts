@@ -37,6 +37,17 @@ export const BACKFILL_X_HANDLES: Record<string, string> = {
   'Jared Isaacman': '@rookisaacman',
   'Kristalina Georgieva': '@KGeorgieva',
   'Ed Yardeni': '@yardeni',
+  'Marc Andreessen': '@pmarca',
+  'Michael Saylor': '@saylor',
+  'Brian Armstrong': '@brian_armstrong',
+  'Jeff Bezos': '@JeffBezos',
+  'Jennifer Doudna': '@doudna_lab',
+  'Albert Bourla': '@AlbertBourla',
+  'Roland Busch': '@BuschRo',
+  'Bill Ackman': '@BillAckman',
+  'Palmer Luckey': '@PalmerLuckey',
+  'Aravind Srinivas': '@AravSrinivas',
+  'Alexandr Wang': '@alexandr_wang',
 };
 
 function cleanHandle(handle: string): string {
@@ -622,6 +633,177 @@ const CURATED_LEADER_SOCIALS: Record<string, LeaderSocialLink[]> = {
       label: '华为心声社区/新闻',
       labelEn: 'Huawei News',
       url: 'https://www.huawei.com/en/news',
+    },
+  ],
+  'Duan Yongping': [
+    {
+      platform: 'blog',
+      label: '雪球访谈专栏',
+      labelEn: 'Xueqiu Profile',
+      url: 'https://xueqiu.com/',
+    },
+  ],
+  'Marc Andreessen': [
+    xLink('@pmarca'),
+    {
+      platform: 'blog',
+      label: 'a16z 专栏',
+      labelEn: 'a16z Essays',
+      url: 'https://a16z.com/author/marc-andreessen/',
+    },
+  ],
+  'Alex Karp': [
+    {
+      platform: 'blog',
+      label: 'Palantir 股东信',
+      labelEn: 'Palantir Letters',
+      url: 'https://www.palantir.com/q2-2026-letter/en/',
+    },
+  ],
+  'Michael Saylor': [
+    xLink('@saylor'),
+    {
+      platform: 'blog',
+      label: 'Strategy 官网',
+      labelEn: 'Strategy',
+      url: 'https://www.strategy.com/',
+    },
+  ],
+  'Stanley Druckenmiller': [
+    {
+      platform: 'blog',
+      label: 'Duquesne 公开洞察',
+      labelEn: 'Macro Insights',
+      url: 'https://www.bloomberg.com/search?query=Stanley%20Druckenmiller',
+    },
+  ],
+  'Brian Armstrong': [
+    xLink('@brian_armstrong'),
+    {
+      platform: 'blog',
+      label: 'Coinbase 博客',
+      labelEn: 'Coinbase Blog',
+      url: 'https://www.coinbase.com/blog',
+    },
+  ],
+  'Peter Thiel': [
+    {
+      platform: 'blog',
+      label: 'Founders Fund',
+      labelEn: 'Founders Fund',
+      url: 'https://foundersfund.com/',
+    },
+  ],
+  'Jeff Bezos': [
+    xLink('@JeffBezos'),
+    {
+      platform: 'blog',
+      label: 'Blue Origin',
+      labelEn: 'Blue Origin',
+      url: 'https://www.blueorigin.com/news',
+    },
+  ],
+  'Jennifer Doudna': [
+    xLink('@doudna_lab'),
+    {
+      platform: 'blog',
+      label: 'IGI 基因组研究所',
+      labelEn: 'Innovative Genomics Institute',
+      url: 'https://innovativegenomics.org/news/',
+    },
+  ],
+  'Larry Culp': [
+    {
+      platform: 'blog',
+      label: 'GE Aerospace 新闻',
+      labelEn: 'GE Aerospace News',
+      url: 'https://www.geaerospace.com/news',
+    },
+  ],
+  'Albert Bourla': [
+    xLink('@AlbertBourla'),
+    {
+      platform: 'blog',
+      label: 'Pfizer 新闻中心',
+      labelEn: 'Pfizer News',
+      url: 'https://www.pfizer.com/news',
+    },
+  ],
+  'Joe Dominguez': [
+    {
+      platform: 'blog',
+      label: 'Constellation 新闻',
+      labelEn: 'Constellation News',
+      url: 'https://www.constellationenergy.com/newsroom.html',
+    },
+  ],
+  'Roland Busch': [
+    xLink('@BuschRo'),
+    {
+      platform: 'blog',
+      label: 'Siemens 新闻中心',
+      labelEn: 'Siemens Press',
+      url: 'https://press.siemens.com/global/en',
+    },
+  ],
+  'Li Lu': [
+    {
+      platform: 'blog',
+      label: 'Himalaya Capital',
+      labelEn: 'Himalaya Capital',
+      url: 'https://www.himcap.com/',
+    },
+  ],
+  'Yang Zhilin': [
+    {
+      platform: 'blog',
+      label: '月之暗面 / Kimi',
+      labelEn: 'Moonshot AI',
+      url: 'https://www.moonshot.cn/',
+    },
+  ],
+  'Ken Griffin': [
+    {
+      platform: 'blog',
+      label: 'Citadel 新闻与洞察',
+      labelEn: 'Citadel News',
+      url: 'https://www.citadel.com/news-and-insights/',
+    },
+  ],
+  'Bill Ackman': [
+    xLink('@BillAckman'),
+    {
+      platform: 'blog',
+      label: 'Pershing Square',
+      labelEn: 'Pershing Square',
+      url: 'https://pershingsquareholdings.com/',
+    },
+  ],
+  'Palmer Luckey': [
+    xLink('@PalmerLuckey'),
+    {
+      platform: 'blog',
+      label: 'Anduril 新闻中心',
+      labelEn: 'Anduril Newsroom',
+      url: 'https://www.anduril.com/newsroom/',
+    },
+  ],
+  'Aravind Srinivas': [
+    xLink('@AravSrinivas'),
+    {
+      platform: 'blog',
+      label: 'Perplexity 博客',
+      labelEn: 'Perplexity Hub',
+      url: 'https://www.perplexity.ai/hub',
+    },
+  ],
+  'Alexandr Wang': [
+    xLink('@alexandr_wang'),
+    {
+      platform: 'blog',
+      label: 'Scale AI 博客',
+      labelEn: 'Scale AI Blog',
+      url: 'https://scale.com/blog',
     },
   ],
 };

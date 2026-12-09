@@ -151,48 +151,56 @@ async function youtubeCaptions(html: string, signal: AbortSignal) {
   }
 }
 
+// Explicit reprint credit makes the wrapper's publication date unsuitable as original evidence.
+const reprintCredit = /(?:^|[\r\n。.!?]\s*)(?:originally published (?:at|in|on|by)\b|republished (?:with permission|from)\b|(?:本文|原文|原稿)?\s*(?:转载自|转引自|最初发表于|首次发表于|原载于))/i;
+
 export async function readPublicSource(url: URL) {
   const signal = AbortSignal.timeout(12_000);
   const videoId = youtubeVideoId(url);
   const pageUrl = videoId ? new URL(`https://www.youtube.com/watch?v=${videoId}`) : url;
   const { body, mime } = await getPublicText(pageUrl, signal);
   if (!/html/.test(mime)) {
-    return { sourceTitle: '', publishedAt: '', author: '', rawText: body.trim().slice(0, MAX_SOURCE_TEXT) };
+    return { sourceTitle: '', publishedAt: '', verifiedPublishedAt: '', author: '', rawText: body.trim().slice(0, MAX_SOURCE_TEXT) };
   }
   const $ = load(body);
   const meta = (key: string) => $(`meta[property="${key}"], meta[name="${key}"], meta[itemprop="${key}"]`).first().attr('content')?.trim() ?? '';
   const sourceTitle = meta('og:title') || $('h1').first().text().trim() || $('title').first().text().trim();
-  const dateText = meta('article:published_time') || meta('datePublished') || meta('uploadDate') || meta('date')
-    || $('time[datetime][itemprop=datePublished]').first().attr('datetime') || '';
-  const publishedAt = z.iso.date().safeParse(dateText.slice(0, 10)).data ?? '';
+  const structuredDate = $('time[datetime][itemprop=datePublished]').first().attr('datetime')?.trim() ?? '';
+  const explicitDates = [meta('article:published_time'), meta('datePublished'), structuredDate, ...(videoId ? [meta('uploadDate')] : [])];
+  const verifiedDates = [...new Set(explicitDates.filter(value => value.length === 10 || Number.isFinite(Date.parse(value)))
+    .map(value => z.iso.date().safeParse(value.slice(0, 10)).data).filter(Boolean))];
+  const dateHint = explicitDates.find(Boolean) || meta('uploadDate') || meta('date');
+  const publishedAt = z.iso.date().safeParse(dateHint.slice(0, 10)).data ?? '';
   const author = meta('author') || $('[rel=author]').first().text().trim();
+  const dateEvidence = (context: string) => verifiedDates.length === 1 && !reprintCredit.test(context.trim()) ? verifiedDates[0] ?? '' : '';
+  const sourceCredit = [meta('og:description'), $('article header').first().text()].filter(Boolean).join('\n');
 
   if (videoId) {
-    return { sourceTitle, publishedAt, author: '', rawText: (await youtubeCaptions(body, signal)).slice(0, MAX_SOURCE_TEXT) };
+    return { sourceTitle, publishedAt, verifiedPublishedAt: dateEvidence(sourceCredit), author: '', rawText: (await youtubeCaptions(body, signal)).slice(0, MAX_SOURCE_TEXT) };
   }
 
   const trackSrc = $('track[kind=captions][src], track[kind=subtitles][src]').first().attr('src');
-  if (trackSrc) {
-    try {
-      const captions = await getPublicText(new URL(trackSrc, pageUrl), signal);
-      if (/^\s*WEBVTT\b|\d\d:\d\d:\d\d[,.]\d{3}\s+-->/.test(captions.body)) {
-        return { sourceTitle, publishedAt, author: '', rawText: captions.body.trim().slice(0, MAX_SOURCE_TEXT) };
-      }
-    } catch {
-      // A page can still provide a readable transcript when the caption track is unavailable.
-    }
-  }
-
   $('script, style, noscript, nav, header, footer, aside, form, svg').remove();
   const containers = $('article, [itemprop=articleBody], main, [role=main]').toArray();
   const container = containers.sort((a, b) => $(b).text().length - $(a).text().length)[0];
   const root = container ? $(container) : $('body');
   root.find('br, p, li, blockquote, h2, h3').after('\n');
   const rawText = root.text().split(/\r?\n/).map(line => line.replace(/\s+/g, ' ').trim()).filter(Boolean).join('\n');
+  const verifiedPublishedAt = dateEvidence(`${sourceCredit}\n${rawText.slice(0, MAX_SOURCE_TEXT)}`);
+  if (trackSrc) {
+    try {
+      const captions = await getPublicText(new URL(trackSrc, pageUrl), signal);
+      if (/^\s*WEBVTT\b|\d\d:\d\d:\d\d[,.]\d{3}\s+-->/.test(captions.body)) {
+        return { sourceTitle, publishedAt, verifiedPublishedAt, author: '', rawText: captions.body.trim().slice(0, MAX_SOURCE_TEXT) };
+      }
+    } catch {
+      // A page can still provide a readable transcript when the caption track is unavailable.
+    }
+  }
   const headerLines = rawText.split('\n', 45);
   const displayedDate = headerLines.find(line =>
     /^(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]* \d{1,2}, \d{4}$/i.test(line));
   const headerDate = displayedDate ? new Date(`${displayedDate} 12:00:00 UTC`) : null;
   const date = publishedAt || (headerDate && !Number.isNaN(headerDate.getTime()) ? headerDate.toISOString().slice(0, 10) : '');
-  return { sourceTitle, publishedAt: date, author, rawText: rawText.slice(0, MAX_SOURCE_TEXT) };
+  return { sourceTitle, publishedAt: date, verifiedPublishedAt, author, rawText: rawText.slice(0, MAX_SOURCE_TEXT) };
 }

@@ -1,8 +1,10 @@
 // Test-only harness: runs the real auto-crawl modules with a fake database, search provider and
 // source reader. Nothing here talks to PostgreSQL, Gemini or the public internet.
+import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 import { runInNewContext } from 'node:vm';
+import { AiServiceError } from '../src/lib/aiServiceError.ts';
 
 export interface HarnessLeader {
   id: string;
@@ -38,10 +40,16 @@ export interface HarnessOptions {
   leaders?: HarnessLeader[];
   config?: Record<string, unknown>;
   now?: string;
-  hasApiKey?: boolean;
+  hasApiKey?: boolean | (() => boolean | Promise<boolean>);
   failRunInsert?: boolean;
+  failCandidateInsert?: boolean | string;
+  failCandidateReview?: boolean;
+  embed?: () => Promise<null>;
+  existingRuns?: Array<Record<string, any>>;
+  existingCandidates?: Array<Record<string, any>>;
   search?: (params: { leaderName: string; today: string; lookbackDays: number }) => HarnessSearchResult | Promise<HarnessSearchResult>;
   sources?: Record<string, { rawText: string; publishedAt?: string; sourceTitle?: string; author?: string }>;
+  readSource?: (url: URL) => Promise<unknown>;
   redirects?: Record<string, string>;
 }
 
@@ -89,11 +97,12 @@ export function createHarness(options: HarnessOptions = {}) {
       company: 'Fixture Lab',
       title: 'Researcher',
       xHandle: null,
+      createdAt: new Date(index),
     }));
 
   const state = {
-    runs: [] as Array<Record<string, any>>,
-    candidates: [] as Array<Record<string, any>>,
+    runs: (options.existingRuns ?? []).map(row => ({ finishedAt: null, ...row })) as Array<Record<string, any>>,
+    candidates: (options.existingCandidates ?? []).map(row => ({ ...row })),
     viewpoints: [] as Array<Record<string, any>>,
     raws: [] as Array<Record<string, any>>,
     settings: new Map<string, string>(),
@@ -125,23 +134,27 @@ export function createHarness(options: HarnessOptions = {}) {
   const matches = (row: Record<string, any>, cond: any): boolean => {
     if (!cond) return true;
     if (cond.op === 'and') return cond.parts.every((part: any) => matches(row, part));
+    if (cond.op === 'or') return cond.parts.some((part: any) => matches(row, part));
     const field = String(cond.col).split('.')[1];
     if (cond.op === 'eq') return row[field] === cond.val;
     if (cond.op === 'in') return cond.vals.includes(row[field]);
+    if (cond.op === 'isNotNull') return row[field] != null;
     if (cond.op === 'lt') return new Date(row[field]).getTime() < new Date(cond.val).getTime();
+    if (cond.op === 'gte') return new Date(row[field]).getTime() >= new Date(cond.val).getTime();
     throw new Error(`Unsupported condition ${cond.op}`);
   };
 
-  const rowsFor = (name: string): Array<Record<string, any>> => {
-    if (name === 'auto_crawl_runs') return state.runs;
-    if (name === 'auto_crawl_candidates') return state.candidates;
-    if (name === 'atomic_viewpoints') return state.viewpoints;
-    if (name === 'raw_contents') return state.raws;
+  type Store = Pick<typeof state, 'runs' | 'candidates' | 'viewpoints' | 'raws' | 'settings' | 'updates'>;
+  const rowsFor = (name: string, store: Store): Array<Record<string, any>> => {
+    if (name === 'auto_crawl_runs') return store.runs;
+    if (name === 'auto_crawl_candidates') return store.candidates;
+    if (name === 'atomic_viewpoints') return store.viewpoints;
+    if (name === 'raw_contents') return store.raws;
     if (name === 'leaders') return leaders as Array<Record<string, any>>;
     throw new Error(`Unsupported select from ${name}`);
   };
 
-  const makeDb = () => {
+  const makeDb = (store: Store) => {
     const select = () => {
       const builder: Record<string, any> = {
         table: '',
@@ -150,17 +163,29 @@ export function createHarness(options: HarnessOptions = {}) {
         leftJoin() { return builder; },
         innerJoin() { return builder; },
         where(cond: any) { builder.cond = cond; return builder; },
-        orderBy() { return builder; },
-        limit() { return builder; },
+        orderBy(...orders: any[]) { builder.orders = orders; return builder; },
+        limit(count: number) { builder.limitCount = count; return builder; },
+        offset(count: number) { builder.offsetCount = count; return builder; },
+        for(strength: string) { assert.equal(strength, 'update'); return builder; },
         then(resolve: any, reject: any) {
           let rows: Array<Record<string, any>>;
           if (builder.table === 'system_settings') {
             const key = builder.cond?.val;
-            rows = state.settings.has(key) ? [{ key, value: state.settings.get(key) }] : [];
+            rows = store.settings.has(key) ? [{ key, value: store.settings.get(key) }] : [];
           } else {
-            rows = rowsFor(builder.table).filter((row) => matches(row, builder.cond));
+            rows = rowsFor(builder.table, store).filter((row) => matches(row, builder.cond));
           }
-          return Promise.resolve(rows.map((row) => ({ ...row }))).then(resolve, reject);
+          rows = [...rows].sort((a, b) => {
+            for (const { col, direction } of builder.orders ?? []) {
+              const field = String(col).split('.')[1];
+              if (a[field] < b[field]) return -direction;
+              if (a[field] > b[field]) return direction;
+            }
+            return 0;
+          });
+          const offset = builder.offsetCount ?? 0;
+          const end = builder.limitCount === undefined ? undefined : offset + builder.limitCount;
+          return Promise.resolve(rows.slice(offset, end).map(row => ({ ...row }))).then(resolve, reject);
         },
       };
       return builder;
@@ -172,28 +197,33 @@ export function createHarness(options: HarnessOptions = {}) {
         const write = () => {
           const id = `${name}-${++idSeq}`;
           if (name === 'system_settings') {
-            state.settings.set(row.key, row.value);
+            store.settings.set(row.key, row.value);
             return [{ id }];
           }
           if (name === 'auto_crawl_runs') {
             if (failRunInsert) throw new Error('temporary run insert failure');
-            state.runs.push({ ...row, id: `run-${++runSeq}`, startedAt: new Date(), finishedAt: null, errorMessage: null });
-            return [{ id: state.runs[state.runs.length - 1].id }];
+            store.runs.push({ leadersScanned: 0, leadersFailed: 0, itemsDiscovered: 0, itemsPublished: 0, itemsQueued: 0,
+              itemsDeduplicated: 0, itemsRejected: 0, details: [], startedAt: new Date(now), finishedAt: null, errorMessage: null,
+              ...structuredClone(row), id: `run-${++runSeq}` });
+            return [{ id: store.runs[store.runs.length - 1].id }];
           }
           if (name === 'auto_crawl_candidates') {
-            state.candidates.push({ ...row, id, createdAt: new Date() });
+            if (options.failCandidateInsert === true || options.failCandidateInsert === row.sourceUrl) {
+              throw new Error('simulated audit insert failure');
+            }
+            store.candidates.push({ ...row, id, createdAt: new Date(now) });
             return [{ id }];
           }
           if (name === 'raw_contents') {
-            state.raws.push({ ...row, id });
+            store.raws.push({ ...row, id });
             return [{ id }];
           }
           if (name === 'atomic_viewpoints') {
-            state.viewpoints.push({
+            store.viewpoints.push({
               ...row,
               id,
               quote: row.evidenceQuote,
-              rawUrl: state.raws.find((raw) => raw.id === row.rawContentId)?.sourceUrl ?? null,
+              rawUrl: store.raws.find((raw) => raw.id === row.rawContentId)?.sourceUrl ?? null,
             });
             return [{ id }];
           }
@@ -216,11 +246,15 @@ export function createHarness(options: HarnessOptions = {}) {
         return {
           where(cond: any) {
             const name = t.__table;
-            state.updates.push({ table: name, patch, cond });
-            for (const row of rowsFor(name)) {
-              if (matches(row, cond)) Object.assign(row, patch);
-            }
-            return Promise.resolve();
+            const write = () => {
+              if (name === 'auto_crawl_candidates' && patch.status === 'approved' && options.failCandidateReview) {
+                throw new Error('simulated approval audit failure');
+              }
+              store.updates.push({ table: name, patch, cond });
+              return rowsFor(name, store).filter(row => matches(row, cond)).map(row => Object.assign(row, structuredClone(patch)));
+            };
+            const commit = () => Promise.resolve().then(write);
+            return { returning: commit, then: (resolve: any, reject: any) => commit().then(resolve, reject) };
           },
         };
       },
@@ -231,18 +265,35 @@ export function createHarness(options: HarnessOptions = {}) {
       insert,
       update,
       execute: () => Promise.resolve(),
-      transaction: (fn: (tx: unknown) => Promise<unknown>) => fn(api),
+      async transaction(fn: (tx: unknown) => Promise<unknown>) {
+        // Commit only on success. Writes made on the outer handle aren't part of this draft.
+        const draft: Store = structuredClone({
+          runs: store.runs, candidates: store.candidates, viewpoints: store.viewpoints,
+          raws: store.raws, settings: store.settings, updates: store.updates,
+        });
+        const result = await fn(makeDb(draft));
+        Object.assign(store, draft);
+        return result;
+      },
     };
     return api;
   };
 
-  const db = makeDb();
+  const db = makeDb(state);
+  let workerHeld = false;
   const sources = options.sources ?? {};
   const redirects = options.redirects ?? {};
 
   const context: Record<string, unknown> = {
     ...tables,
     db,
+    AiServiceError,
+    tryAcquireAutoCrawlWorker: async () => {
+      if (workerHeld) return null;
+      workerHeld = true;
+      return { database: db, release: async () => { workerHeld = false; } };
+    },
+    autoCrawlConfigLock: 'config-lock',
     sourceIngestionLock: 'lock',
     URL,
     AbortSignal,
@@ -259,14 +310,17 @@ export function createHarness(options: HarnessOptions = {}) {
     and: (...parts: unknown[]) => ({ op: 'and', parts }),
     inArray: (col: unknown, vals: unknown[]) => ({ op: 'in', col, vals }),
     lt: (col: unknown, val: unknown) => ({ op: 'lt', col, val }),
-    asc: (col: unknown) => col,
-    desc: (col: unknown) => col,
+    gte: (col: unknown, val: unknown) => ({ op: 'gte', col, val }),
+    or: (...parts: unknown[]) => ({ op: 'or', parts }),
+    isNotNull: (col: unknown) => ({ op: 'isNotNull', col }),
+    asc: (col: unknown) => ({ col, direction: 1 }),
+    desc: (col: unknown) => ({ col, direction: -1 }),
     sql: () => 'sql',
     DOMAIN_TAGS: ['AI与世界模型'],
     ensureDatabaseSeeded: async () => {},
     invalidatePublicReadCache: () => {},
-    hasTextAi: async () => options.hasApiKey ?? true,
-    generateEmbedding: async () => null,
+    hasTextAi: async () => typeof options.hasApiKey === 'function' ? options.hasApiKey() : options.hasApiKey ?? true,
+    generateEmbedding: async () => options.embed ? options.embed() : null,
     discoverLeaderPublicVoicesWithSearch: async (params: any) => {
       state.searchCalls.push({ leaderName: params.leaderName, today: params.today, lookbackDays: params.lookbackDays });
       if (!options.search) return { items: [], groundingSources: [] };
@@ -274,9 +328,11 @@ export function createHarness(options: HarnessOptions = {}) {
     },
     readPublicSource: async (url: URL) => {
       state.readCalls.push(url.toString());
+      if (options.readSource) return options.readSource(url);
       const found = sources[url.toString()];
       if (!found) throw new Error('Source text unavailable');
-      return { sourceTitle: found.sourceTitle ?? '', publishedAt: found.publishedAt ?? '', author: found.author ?? '', rawText: found.rawText };
+      return { sourceTitle: found.sourceTitle ?? '', publishedAt: found.publishedAt ?? '', verifiedPublishedAt: found.publishedAt ?? '',
+        author: found.author ?? '', rawText: found.rawText };
     },
     fetch: async (input: string) => {
       const next = redirects[String(input)];
@@ -293,8 +349,6 @@ export function createHarness(options: HarnessOptions = {}) {
     'lib/autoCrawlPolicy.ts',
     'lib/autoCrawler.ts',
   ]);
-  runInNewContext('startAutoCrawlScheduler();', context, { filename: 'startAutoCrawlScheduler' });
-
   const flush = () => new Promise((resolve) => setImmediate(resolve));
 
   return {
@@ -303,9 +357,25 @@ export function createHarness(options: HarnessOptions = {}) {
     config: () => JSON.parse(state.settings.get('auto_crawl_config') ?? '{}'),
     run: (index = 0) => state.runs[index],
     recoverRunInsert() { failRunInsert = false; },
+    setTime(nextNow: string) { now = nextNow; },
+    async approve(id: string) {
+      return (context.approveAutoCrawlCandidate as (id: string, admin: string) => Promise<unknown>)(id, 'fixture-admin');
+    },
+    async reject(id: string) {
+      return (context.rejectAutoCrawlCandidate as (id: string, admin: string) => Promise<void>)(id, 'fixture-reviewer');
+    },
+    async approveSelected(ids: string[]) {
+      return (context.approveAllPendingAutoCrawlCandidates as (admin: string, ids: string[]) => Promise<any>)('fixture-admin', ids);
+    },
+    async readLogs(date: string, page = 1) {
+      const list = context.getAutoCrawlRunLogs as ((d: string, p: number) => Promise<any>) | undefined;
+      assert.ok(list, 'daily crawl log listing is not implemented yet');
+      return list(date, page);
+    },
     async tick(nextNow?: string) {
       if (nextNow) now = nextNow;
-      check?.();
+      if (check) check();
+      else runInNewContext('startAutoCrawlScheduler();', context, { filename: 'startAutoCrawlScheduler' });
       await flush();
       await flush();
       await flush();

@@ -135,8 +135,31 @@ export function PulseFeedView({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const loadedFeedUrl = useRef(initialCachedFeed ? feedUrl : null);
   const previousWatchFilter = useRef(watchFilterKey);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const todayIso = publicationDate(new Date());
+
+  useEffect(() => {
+    if (!active) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== '/' || e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      searchInputRef.current?.focus();
+      searchInputRef.current?.select();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [active]);
 
   useEffect(() => {
     if (previousWatchFilter.current !== watchFilterKey) {
@@ -338,6 +361,7 @@ export function PulseFeedView({
           <div className="relative flex-1 min-w-[220px]">
             <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
+              ref={searchInputRef}
               type="search"
               aria-label="搜索观点"
               value={search}
@@ -345,12 +369,25 @@ export function PulseFeedView({
                 setPage(1);
                 setSearch(e.target.value);
               }}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape' && !search) {
+                  searchInputRef.current?.blur();
+                }
+              }}
               placeholder={t(
                 '检索观点摘要、原声证据、关键词或大佬姓名…',
                 'Search summaries, verbatim quotes, keywords or leaders...'
               )}
-              className="w-full h-9 pl-9 pr-3 text-xs rounded-md bg-white dark:bg-[#11141B] border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600/25"
+              className="w-full h-9 pl-9 pr-9 text-xs rounded-md bg-white dark:bg-[#11141B] border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600/25"
             />
+            {!search && (
+              <kbd
+                aria-hidden="true"
+                className="hidden sm:inline-flex items-center justify-center px-1.5 py-0.5 text-[10px] font-mono text-slate-400 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+              >
+                /
+              </kbd>
+            )}
           </div>
 
           {/* Domain Select (replaces noisy 12-button scrolling strip) */}

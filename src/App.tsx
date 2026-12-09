@@ -1,6 +1,7 @@
 import React, { lazy, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Activity,
+  ArrowUp,
   Award,
   BookMarked,
   FlaskConical,
@@ -25,13 +26,21 @@ import type { LeaderRecord, ViewpointRecord } from './types/research.ts';
 import { PulseFeedView } from './components/PulseFeedView.tsx';
 import { LazyContent, LazyDialog } from './components/LazyContent.tsx';
 
-const HorizonMatrixView = lazy(() => import('./components/HorizonMatrixView.tsx').then(m => ({ default: m.HorizonMatrixView })));
-const CredibilityLeaderboardView = lazy(() => import('./components/CredibilityLeaderboardView.tsx').then(m => ({ default: m.CredibilityLeaderboardView })));
-const PaperProductBridgeView = lazy(() => import('./components/PaperProductBridgeView.tsx').then(m => ({ default: m.PaperProductBridgeView })));
-const LeaderProfileView = lazy(() => import('./components/LeaderProfileView.tsx').then(m => ({ default: m.LeaderProfileView })));
-const LeaderChatView = lazy(() => import('./components/LeaderChatView.tsx').then(m => ({ default: m.LeaderChatView })));
-const ThesisNotebookView = lazy(() => import('./components/ThesisNotebookView.tsx').then(m => ({ default: m.ThesisNotebookView })));
-const RagSearchView = lazy(() => import('./components/RagSearchView.tsx').then(m => ({ default: m.RagSearchView })));
+const loadHorizonMatrix = () => import('./components/HorizonMatrixView.tsx');
+const loadCredibilityLeaderboard = () => import('./components/CredibilityLeaderboardView.tsx');
+const loadPaperProductBridge = () => import('./components/PaperProductBridgeView.tsx');
+const loadLeaderProfile = () => import('./components/LeaderProfileView.tsx');
+const loadLeaderChat = () => import('./components/LeaderChatView.tsx');
+const loadThesisNotebook = () => import('./components/ThesisNotebookView.tsx');
+const loadRagSearch = () => import('./components/RagSearchView.tsx');
+
+const HorizonMatrixView = lazy(() => loadHorizonMatrix().then(m => ({ default: m.HorizonMatrixView })));
+const CredibilityLeaderboardView = lazy(() => loadCredibilityLeaderboard().then(m => ({ default: m.CredibilityLeaderboardView })));
+const PaperProductBridgeView = lazy(() => loadPaperProductBridge().then(m => ({ default: m.PaperProductBridgeView })));
+const LeaderProfileView = lazy(() => loadLeaderProfile().then(m => ({ default: m.LeaderProfileView })));
+const LeaderChatView = lazy(() => loadLeaderChat().then(m => ({ default: m.LeaderChatView })));
+const ThesisNotebookView = lazy(() => loadThesisNotebook().then(m => ({ default: m.ThesisNotebookView })));
+const RagSearchView = lazy(() => loadRagSearch().then(m => ({ default: m.RagSearchView })));
 const AdminPortalShell = lazy(() => import('./components/AdminPortalShell.tsx').then(m => ({ default: m.AdminPortalShell })));
 const AuthModal = lazy(() => import('./components/AuthModal.tsx').then(m => ({ default: m.AuthModal })));
 const EvidenceDrawer = lazy(() => import('./components/EvidenceDrawer.tsx').then(m => ({ default: m.EvidenceDrawer })));
@@ -39,6 +48,16 @@ const PkModal = lazy(() => import('./components/PkModal.tsx').then(m => ({ defau
 const SaveToNotebookModal = lazy(() => import('./components/SaveToNotebookModal.tsx').then(m => ({ default: m.SaveToNotebookModal })));
 
 type NavTab = 'pulse' | 'matrix' | 'credibility' | 'bridge' | 'leaders' | 'chat' | 'notebooks' | 'rag';
+
+const tabPrefetch: Partial<Record<NavTab, { chunk: () => Promise<unknown>; url?: string }>> = {
+  matrix: { chunk: loadHorizonMatrix, url: '/api/horizon-matrix?horizon=3y' },
+  credibility: { chunk: loadCredibilityLeaderboard, url: '/api/leaderboard/credibility' },
+  bridge: { chunk: loadPaperProductBridge, url: '/api/paper-product-bridges' },
+  leaders: { chunk: loadLeaderProfile },
+  chat: { chunk: loadLeaderChat },
+  notebooks: { chunk: loadThesisNotebook },
+  rag: { chunk: loadRagSearch },
+};
 
 const NAV_GROUPS: Array<{
   groupZh: string;
@@ -161,6 +180,17 @@ function WorkspaceShell({
   const [selectedLeaderId, setSelectedLeaderId] = useState<string | null>(null);
   const [chatLeaderId, setChatLeaderId] = useState<string | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [showBackToTop, setShowBackToTop] = useState(false);
+  const prefetchedTabs = useRef(new Set<NavTab>());
+
+  const prefetchTab = useCallback((tab: NavTab) => {
+    const prefetch = tabPrefetch[tab];
+    if (!prefetch || prefetchedTabs.current.has(tab)) return;
+    prefetchedTabs.current.add(tab);
+    // Speculative loads must not surface errors before the user opens a view.
+    void prefetch.chunk().catch(() => prefetchedTabs.current.delete(tab));
+    if (prefetch.url) void apiGet(prefetch.url).catch(() => {});
+  }, []);
 
   const evidenceRequest = useRef(0);
   const evidenceTrigger = useRef<HTMLElement | null>(null);
@@ -221,6 +251,29 @@ function WorkspaceShell({
   useLayoutEffect(() => {
     window.scrollTo({ top: activeTab === 'pulse' ? pulseScroll.current : 0, behavior: 'instant' });
   }, [activeTab]);
+
+  useEffect(() => {
+    let ticking = false;
+    const onScroll = () => {
+      if (ticking) return;
+      ticking = true;
+      window.requestAnimationFrame(() => {
+        setShowBackToTop(window.scrollY > 640);
+        ticking = false;
+      });
+    };
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return () => window.removeEventListener('scroll', onScroll);
+  }, []);
+
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileMenuOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mobileMenuOpen]);
 
   useEffect(() => {
     if (initialPendingChatLeaderId) {
@@ -369,6 +422,8 @@ function WorkspaceShell({
                   <button
                     key={item.id}
                     aria-current={active ? 'page' : undefined}
+                    onMouseEnter={() => prefetchTab(item.id)}
+                    onFocus={() => prefetchTab(item.id)}
                     onClick={() => {
                       navigateTab(item.id);
                       if (item.id !== 'leaders') setSelectedLeaderId(null);
@@ -638,6 +693,19 @@ function WorkspaceShell({
             </div>
           )}
         </div>
+      )}
+
+      {showBackToTop && (
+        <button
+          type="button"
+          onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
+          aria-label={t('回到顶部', 'Back to top')}
+          title={t('回到顶部', 'Back to top')}
+          className="fixed bottom-6 right-6 z-20 inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white/95 px-3 py-2 text-xs font-medium text-slate-700 shadow-md hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900/95 dark:text-slate-200"
+        >
+          <ArrowUp className="w-3.5 h-3.5" aria-hidden="true" />
+          <span className="hidden sm:inline">{t('顶部', 'Top')}</span>
+        </button>
       )}
 
       {/* Dialog chunks are not loaded until the corresponding action opens them. */}

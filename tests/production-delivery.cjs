@@ -7,6 +7,7 @@ const { resolve } = require('node:path');
 const { gunzipSync } = require('node:zlib');
 const { after, before, test } = require('node:test');
 const express = require('express');
+const { Pool } = require('pg');
 
 const dist = resolve(__dirname, '../dist');
 const portraitName = 'portrait_jensen_huang_1795855778701';
@@ -38,7 +39,7 @@ after(async () => {
   if (server) await new Promise((resolve, reject) => server.close(err => err ? reject(err) : resolve()));
 });
 
-function get(path, headers = {}, method = 'GET') {
+function get(path, headers = {}, method = 'GET', body) {
   return new Promise((resolve, reject) => {
     const req = request({ host: '127.0.0.1', port: server.address().port, path, headers, method }, res => {
       const chunks = [];
@@ -47,9 +48,121 @@ function get(path, headers = {}, method = 'GET') {
       res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
     });
     req.on('error', reject);
-    req.end();
+    req.end(body);
   });
 }
+
+async function authorization(role) {
+  const { signSessionToken } = await import('../src/lib/authCrypto.ts');
+  return { Authorization: `Bearer ${signSessionToken({
+    uid: 'fixture-delivery-session', email: null, phone: null, name: 'Fixture', role,
+    authProvider: role === 'admin' ? 'admin_passcode' : 'phone',
+  })}` };
+}
+
+test('health responds without accessing the database', async (t) => {
+  const blocked = () => { throw new Error('Database must not be used by the health probe'); };
+  const query = t.mock.method(Pool.prototype, 'query', blocked);
+  const connect = t.mock.method(Pool.prototype, 'connect', blocked);
+  const result = await get('/api/health');
+  assert.equal(result.status, 200);
+  assert.deepEqual(JSON.parse(result.body), { ok: true });
+  assert.equal(query.mock.callCount() + connect.mock.callCount(), 0);
+});
+
+test('public API validators span encodings and change when the public read is invalidated', async (t) => {
+  // Return the upstream seed fingerprint without contacting even a local database.
+  t.mock.method(Pool.prototype, 'connect', async () => ({ query: async () => ({ rows: [] }), release() {} }));
+  t.mock.method(Pool.prototype, 'query', async (query, params) => {
+    if (/from "system_settings"/i.test(query.text) && params?.[0] === 'seed_schema_fingerprint') {
+      return { rows: [['2026-12-08-recent-quarter-wave-1']] };
+    }
+    if (/select "id" from "leaders"/i.test(query.text)) return { rows: [['fixture-leader']] };
+    assert.fail(`Unexpected SQL: ${query.text}`);
+  });
+  const { cachedPublicRead, invalidatePublicReadCache } = await import('../src/lib/serverCache.ts');
+  t.after(invalidatePublicReadCache);
+  const name = 'Fixture leader '.repeat(90);
+  await cachedPublicRead('leaders:all', async () => [{ id: 'fixture-leader', name, viewpointCount: 1 }]);
+  const path = '/api/leaders';
+  const plain = await get(path, { 'Accept-Encoding': 'gzip;q=0, *;q=1' });
+  const compressed = await get(path, { 'Accept-Encoding': 'gzip' });
+  assert.equal(plain.status, 200);
+  assert.equal(plain.headers['content-encoding'], undefined);
+  assert.equal(compressed.headers['content-encoding'], 'gzip');
+  assert.deepEqual(gunzipSync(compressed.body), plain.body);
+  assert.match(plain.headers['cache-control'], /\bpublic\b.*\bno-cache\b/);
+  assert.match(plain.headers.vary, /Accept-Encoding/i);
+  assert.match(plain.headers.vary, /Authorization/i);
+  assert.ok(plain.headers.etag);
+  assert.equal(compressed.headers.etag, plain.headers.etag);
+  const conditional = { 'Accept-Encoding': 'gzip', 'If-None-Match': plain.headers.etag };
+  const unchanged = await get(path, conditional);
+  assert.equal(unchanged.status, 304);
+  assert.equal(unchanged.body.length, 0);
+
+  // The same invalidation is issued by auto-crawl after a publication transaction commits.
+  invalidatePublicReadCache();
+  await cachedPublicRead('leaders:all', async () => [{ id: 'fixture-leader', name, viewpointCount: 2 }]);
+  const updated = await get(path, { 'If-None-Match': plain.headers.etag });
+  assert.equal(updated.status, 200);
+  assert.notEqual(updated.headers.etag, plain.headers.etag);
+  assert.equal(JSON.parse(updated.body).leaders[0].viewpointCount, 2);
+
+  for (const headers of [await authorization('admin'), { Cookie: 'fixture=present' }]) {
+    const privateRead = await get(path, headers);
+    assert.equal(privateRead.status, 200);
+    assert.match(privateRead.headers['cache-control'], /\bprivate\b.*\bno-store\b/);
+  }
+});
+
+test('crawl logs are restricted to administrators and validate the Beijing date and page', async (t) => {
+  // Phone sessions resolve roles from the database. Only this fixture lookup is allowed.
+  t.mock.method(Pool.prototype, 'query', async (query, params) => {
+    assert.match(query.text, /from "users"/i);
+    assert.equal(params[0], 'fixture-delivery-session');
+    return { rows: [[1, params[0], null, '+14155550199', null, 'phone', 'user', 'Fixture', '2026-12-07T01:00:00Z']] };
+  });
+  const path = '/api/admin/auto-crawl/logs';
+  assert.equal((await get(path)).status, 401);
+  assert.equal((await get(path, await authorization('user'))).status, 403);
+  const headers = await authorization('admin');
+  for (const query of ['?date=2026-02-30', '?date=2026-12-07&date=2026-12-08', '?page=0', '?page=1.5', '?page=10001']) {
+    const result = await get(path + query, headers);
+    assert.equal(result.status, 400, query);
+    assert.match(result.headers['cache-control'], /no-store/);
+  }
+});
+
+test('the batch endpoint rejects empty or omitted selection before any database access', async () => {
+  const headers = await authorization('admin');
+  for (const body of ['{}', '{"ids":[]}']) {
+    const result = await get('/api/admin/auto-crawl/candidates/approve-all', {
+      ...headers, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body),
+    }, 'POST', body);
+    assert.equal(result.status, 400);
+  }
+});
+
+test('crawl actions do not return or log unexpected database messages', async (t) => {
+  const diagnostic = 'unhandled SQL detail: 不存在 fixture-db-credential';
+  t.mock.method(Pool.prototype, 'query', async () => { throw new Error(diagnostic); });
+  t.mock.method(Pool.prototype, 'connect', async () => { throw new Error(diagnostic); });
+  const logs = t.mock.method(console, 'error', () => {});
+  const headers = { ...await authorization('admin'), 'Content-Type': 'application/json', 'Content-Length': 2 };
+  for (const path of ['/run', '/candidates/00000000-0000-4000-8000-000000000010/approve']) {
+    const result = await get('/api/admin/auto-crawl' + path, headers, 'POST', '{}');
+    assert.equal(result.status, 500);
+    assert.doesNotMatch(result.body.toString(), /fixture-db-credential|failed query|unhandled SQL detail/i);
+  }
+  assert.doesNotMatch(logs.mock.calls.flatMap(call => call.arguments.map(String)).join('\n'), /fixture-db-credential/);
+});
+
+test('cloud notebook reads require auth and never masquerade as an empty library', async () => {
+  const result = await get('/api/notebooks');
+  assert.equal(result.status, 401);
+  assert.equal(JSON.parse(result.body).notebooks, undefined);
+});
 
 function mainAsset(ext) {
   return html.match(new RegExp(`(?:src|href)="(/assets/index-[^"]+\\.${ext})"`))[1];

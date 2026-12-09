@@ -75,15 +75,17 @@ const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 // The date printed on the source outranks the date the model claimed. A source outside the window
 // is reported rather than silently backdated into today's update.
 export function resolvePublishedDate(
-  claimed: string,
+  _claimed: string,
   source: string,
   window: { from: string; to: string }
-): { date: string | null; reason?: 'stale' | 'future' } {
-  const pick = ISO_DATE.test(source) ? source : ISO_DATE.test(claimed) ? claimed : null;
-  if (!pick) return { date: null, reason: 'stale' };
-  if (pick < window.from) return { date: null, reason: 'stale' };
-  if (pick > window.to) return { date: null, reason: 'future' };
-  return { date: pick };
+): { date: string | null; reason?: 'unverified' | 'stale' | 'future' } {
+  const timestamp = ISO_DATE.test(source) ? new Date(`${source}T00:00:00Z`) : null;
+  if (!timestamp || !Number.isFinite(timestamp.getTime()) || timestamp.toISOString().slice(0, 10) !== source) {
+    return { date: null, reason: 'unverified' };
+  }
+  if (source < window.from) return { date: null, reason: 'stale' };
+  if (source > window.to) return { date: null, reason: 'future' };
+  return { date: source };
 }
 
 export function sameSource(a: string, b: string): boolean {

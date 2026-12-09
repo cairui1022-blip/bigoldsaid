@@ -68,8 +68,13 @@ const discoveryInput = {
   today: '2026-12-07', lookbackDays: 1, domainTags: ['能源'],
 };
 
-function discoveryResponse(text: string) {
-  return Response.json({ choices: [{ finish_reason: 'stop', message: { content: text } }] });
+function discoveryResponse(text: string, searchStatus?: 'completed' | 'failed') {
+  return Response.json({ choices: [{ finish_reason: 'stop', message: { content: text,
+    ...(searchStatus && { server_tool_calls: [{ index: 0, calls: [{ index: 0, id: 'fixture-web-search',
+      status: searchStatus, type: 'deepseek_web_search', kind: 'search', action: { type: 'search', queries: ['fixture leader'] },
+      ...(searchStatus === 'completed' ? { sources: [] } : { error: { code: 'fixture-error' } }),
+    }] }] }),
+  } }] });
 }
 
 function verifiedRead() {
@@ -150,11 +155,56 @@ test('blank or malformed discovery output falls back to a usable Gemini result',
   assert.equal(generate.mock.callCount(), 2);
 });
 
+test('an empty DeepSeek result requires a completed web search, but not a source URL', async t => {
+  const f = await fixture(t, true);
+  await saveDeepSeekApiKey('fake-provider-key');
+  f.chat(attempt => discoveryResponse('[]', attempt === 1 ? undefined : attempt === 2 ? 'failed' : 'completed'), 'deepseek_web_search');
+  const fallback = t.mock.method(getGeminiClient().models, 'generateContent', async () => ({
+    text: '[]', candidates: [{ groundingMetadata: { webSearchQueries: ['fixture leader recent statements'] } }],
+  }));
+  for (let expectedFallbacks = 1; expectedFallbacks <= 2; expectedFallbacks++) {
+    assert.deepEqual(await discoverLeaderPublicVoicesWithSearch(discoveryInput), { items: [], groundingSources: [] });
+    assert.equal(fallback.mock.callCount(), expectedFallbacks);
+  }
+  assert.deepEqual(await discoverLeaderPublicVoicesWithSearch(discoveryInput), { items: [], groundingSources: [] });
+  assert.equal(fallback.mock.callCount(), 2, 'a completed search can have zero sources');
+});
+
+test('a server-side search yielding only malformed candidates fails over instead of reporting zero hits', async t => {
+  const f = await fixture(t, true);
+  await saveDeepSeekApiKey('fake-provider-key');
+  f.chat(() => discoveryResponse('[{}]', 'completed'), 'deepseek_web_search');
+  const fallback = t.mock.method(getGeminiClient().models, 'generateContent', async () => ({
+    text: '[]', candidates: [{ groundingMetadata: { webSearchQueries: ['fixture leader recent statements'] } }],
+  }));
+  assert.equal((await discoverLeaderPublicVoicesWithSearch(discoveryInput)).items.length, 0);
+  assert.equal(fallback.mock.callCount(), 1);
+});
+
+test('an ungrounded Gemini answer does not consume the scheduled daily slot', async t => {
+  await fixture(t, true);
+  let searchExecuted = false;
+  t.mock.method(getGeminiClient().models, 'generateContent', async () => ({
+    text: '[]', candidates: searchExecuted ? [{ groundingMetadata: { webSearchQueries: ['fixture leader'] } }] : [{}],
+  }));
+  const harness = createHarness({ search: params => discoverLeaderPublicVoicesWithSearch({ ...discoveryInput, ...params }) });
+  await harness.tick();
+  await harness.settle();
+  assert.equal(harness.run().status, 'failed');
+  assert.equal(harness.run().leadersScanned, 0);
+  assert.equal(harness.config().lastScheduledDate, undefined);
+  searchExecuted = true;
+  await harness.tick('2026-12-07T00:20:00Z');
+  await harness.settle();
+  assert.equal(harness.run(1).status, 'completed');
+  assert.equal(harness.run(1).retryOfRunId, harness.run().id);
+});
+
 test('blank responses from both providers leave the scheduled crawl free to retry that day', async t => {
   const f = await fixture(t, true);
   await saveDeepSeekApiKey('fake-provider-key');
   let outage = true;
-  f.chat(() => discoveryResponse(outage ? '' : '[]'), 'deepseek_web_search');
+  f.chat(() => discoveryResponse(outage ? '' : '[]', outage ? undefined : 'completed'), 'deepseek_web_search');
   const generate = t.mock.method(getGeminiClient().models, 'generateContent', async () => ({ text: '' }));
   const harness = createHarness({ search: params => discoverLeaderPublicVoicesWithSearch({ ...discoveryInput, ...params }) });
   await harness.tick();

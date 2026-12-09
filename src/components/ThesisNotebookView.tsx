@@ -40,6 +40,8 @@ export function ThesisNotebookView({
   const {
     notebooks,
     notebooksLoading,
+    notebooksLoadFailed,
+    refreshWorkspace,
     createNotebook,
     updateNotebook,
     deleteNotebook,
@@ -259,16 +261,28 @@ export function ThesisNotebookView({
               我的研报主题
             </span>
             <span className="font-mono tabular-nums text-slate-400">
-              {notebooks.length} 本 · {user ? '云端同步' : '本地保存'}
+              {notebooksLoadFailed ? (notebooksLoading ? '正在重试…' : '同步失败') : notebooksLoading ? '正在加载…' : `${notebooks.length} 本 · ${user ? '云端同步' : '本地保存'}`}
             </span>
           </div>
 
-          {notebooksLoading ? (
-            <div className="p-6 text-center text-xs text-slate-400">加载研报工作区...</div>
-          ) : notebooks.length === 0 ? (
-            <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
-              暂无研报主题，点击右上角「新建研报主题」开始沉淀。
+          {notebooksLoadFailed && (
+            <div role="alert" className="px-4 py-3 border-b border-rose-100 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 text-xs text-rose-700 dark:text-rose-300 space-y-1.5">
+              <p className="font-semibold">云端研报加载失败</p>
+              {notebooks.length > 0 && <p>目前显示上次成功加载的研报。</p>}
+              <button type="button" disabled={notebooksLoading} className="underline underline-offset-2 disabled:opacity-60"
+                onClick={() => void refreshWorkspace().catch(() => { /* Load errors are surfaced by the workspace. */ })}>
+                重试加载研报
+              </button>
             </div>
+          )}
+          {notebooks.length === 0 ? (
+            notebooksLoading ? (
+              <div role="status" className="p-6 text-center text-xs text-slate-500">加载研报工作区...</div>
+            ) : !notebooksLoadFailed && (
+              <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                暂无研报主题，点击右上角「新建研报主题」开始沉淀。
+              </div>
+            )
           ) : (
             <div className="divide-y divide-slate-200/80 dark:divide-slate-800">
               {notebooks.map((nb) => {
@@ -346,11 +360,11 @@ export function ThesisNotebookView({
 
         {/* Right: Active Notebook Canvas */}
         <section className="lg:col-span-8 space-y-5">
-          {!activeNotebook ? (
+          {!activeNotebook ? (!notebooksLoading && !notebooksLoadFailed && (
             <div className="p-12 text-center rounded-lg bg-white dark:bg-[#11141B] border border-slate-200 dark:border-slate-800 text-xs text-slate-500">
               请选择或创建一个研报主题开始归档。
             </div>
-          ) : (
+          )) : (
             <>
               {/* Notebook Header & Export Actions */}
               <div className="p-5 rounded-lg bg-white dark:bg-[#11141B] border border-slate-200 dark:border-slate-800 space-y-4">

@@ -35,6 +35,8 @@ import {
   BUFFETT_MUNGER_SOURCES,
 } from './seedBuffettMunger.ts';
 import { JUSTIN_SUN_2026_SOURCES } from './seedJustinSun2026.ts';
+import { WAVE6_LEADERS, WAVE6_SOURCES } from './seedWave6Expansion.ts';
+import { WAVE7_LEADERS, WAVE7_SOURCES } from './seedWave7Expansion.ts';
 import { BACKFILL_X_HANDLES } from '../lib/leaderSocials.ts';
 import { extractYouTubeVideoId, getYouTubeThumbnailUrl } from '../lib/format.ts';
 import { db } from './index.ts';
@@ -1213,6 +1215,8 @@ const reviewedSources: CoverageSource[] = [
   ...FRONTIER_WAVE5_SOURCES,
   ...BUFFETT_MUNGER_SOURCES,
   ...JUSTIN_SUN_2026_SOURCES,
+  ...WAVE6_SOURCES,
+  ...WAVE7_SOURCES,
   {
     leaderName: 'Jensen Huang',
     platform: 'filing',
@@ -1324,6 +1328,8 @@ export async function syncGlobalLeaders(): Promise<void> {
     ...FORECAST_WAVE2_LEADERS,
     ...FORECAST_WAVE4_LEADERS,
     ...BUFFETT_MUNGER_LEADERS,
+    ...WAVE6_LEADERS,
+    ...WAVE7_LEADERS,
   ].filter((g) => !leaderByName.has(g.name));
   if (missing.length > 0) {
     const inserted = await db

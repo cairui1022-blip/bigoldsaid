@@ -347,7 +347,7 @@ async function generateGeminiContent(
       return response;
     } catch (error) {
       lastError = error;
-      const errMsg = (error instanceof Error ? error.message : String(error))
+      const errMsg = validateResponse ? classifyGeminiError(error).code : (error instanceof Error ? error.message : String(error))
         .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED]')
         .replace(/key=[^&\s]+/gi, 'key=[REDACTED]')
         .slice(0, 260);
@@ -1342,16 +1342,43 @@ export interface DiscoverLeaderVoicesResult {
   groundingSources: Array<{ title: string; uri: string }>;
 }
 
-function parseDiscoveryItems(rawText: string | undefined): unknown[] {
+type DiscoveryRecord = Record<string, unknown> & { summary: string; evidenceQuote: string; sourceTitle: string; publishedAt: string };
+
+function parseDiscoveryItems(rawText: string | undefined): DiscoveryRecord[] {
   const text = (rawText ?? '').trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
   if (!text) throw new AiServiceError('采集模型未返回搜索结果，请稍后重试。', 502, 'EMPTY_RESPONSE');
   try {
     const parsed: unknown = JSON.parse(text);
-    if (Array.isArray(parsed)) return parsed;
+    if (Array.isArray(parsed)) {
+      const usable = parsed.slice(0, 3).flatMap((raw): DiscoveryRecord[] => {
+        if (!raw || typeof raw !== 'object') return [];
+        const rec = raw as Record<string, unknown>;
+        const summary = typeof rec.summary === 'string' ? rec.summary.trim() : '';
+        const evidenceQuote = typeof rec.evidenceQuote === 'string' ? rec.evidenceQuote.trim() : '';
+        const sourceTitle = typeof rec.sourceTitle === 'string' ? rec.sourceTitle.trim() : '';
+        const publishedAt = typeof rec.publishedAt === 'string' ? rec.publishedAt.trim() : '';
+        const day = /^\d{4}-\d{2}-\d{2}$/.test(publishedAt) ? new Date(`${publishedAt}T00:00:00Z`) : null;
+        return summary.length >= 10 && evidenceQuote.length >= 10 && sourceTitle && day
+          && Number.isFinite(day.getTime()) && day.toISOString().slice(0, 10) === publishedAt
+          ? [{ ...rec, summary, evidenceQuote, sourceTitle, publishedAt }] : [];
+      });
+      if (!parsed.length || usable.length) return usable;
+    }
   } catch {
     // Malformed search output is a failed search, not a successful zero-result scan.
   }
   throw new AiServiceError('采集模型返回格式异常，请稍后重试。', 502, 'MODEL_ERROR');
+}
+
+function validateDiscoveryResponse(response: TextGenerationResponse): void {
+  parseDiscoveryItems(response.text);
+  const candidate = response.candidates?.[0];
+  const metadata = candidate?.groundingMetadata;
+  const completed = response.webSearchCompleted ?? (metadata?.webSearchQueries?.some(query => typeof query === 'string' && query.trim())
+    || metadata?.groundingChunks?.some(chunk => /^https?:\/\//i.test(chunk.web?.uri ?? '')));
+  if (!completed || (candidate?.finishReason && candidate.finishReason !== FinishReason.STOP)) {
+    throw new AiServiceError('采集模型没有返回成功执行联网检索的凭据。', 502, 'MODEL_ERROR');
+  }
 }
 
 /**
@@ -1398,7 +1425,7 @@ export async function discoverLeaderPublicVoicesWithSearch(params: {
         tools: [{ googleSearch: {} }],
       },
     },
-    { timeoutMs: 45_000, allowFallbackModel: true, validateResponse: ({ text }) => parseDiscoveryItems(text) }
+    { timeoutMs: 45_000, allowFallbackModel: true, validateResponse: validateDiscoveryResponse }
   );
 
   const parsedItems = parseDiscoveryItems(response.text);
@@ -1416,21 +1443,8 @@ export async function discoverLeaderPublicVoicesWithSearch(params: {
   const validDomains = new Set<string>(params.domainTags);
 
   const items: DiscoveredPublicVoice[] = [];
-  for (const raw of parsedItems.slice(0, 3)) {
-    if (!raw || typeof raw !== 'object') continue;
-    const rec = raw as Record<string, unknown>;
-    const summary = typeof rec.summary === 'string' ? rec.summary.trim() : '';
-    const evidenceQuote = typeof rec.evidenceQuote === 'string' ? rec.evidenceQuote.trim() : '';
-    const sourceTitle = typeof rec.sourceTitle === 'string' ? rec.sourceTitle.trim() : '';
-    const publishedAt = typeof rec.publishedAt === 'string' ? rec.publishedAt.trim() : '';
-    if (summary.length < 10 || evidenceQuote.length < 10 || !sourceTitle) continue;
-    if (
-      !/^\d{4}-\d{2}-\d{2}$/.test(publishedAt) ||
-      publishedAt < sinceDate ||
-      publishedAt > params.today
-    ) {
-      continue;
-    }
+  for (const rec of parsedItems) {
+    const { summary, evidenceQuote, sourceTitle, publishedAt } = rec;
 
     const platform = (
       typeof rec.platform === 'string' && validPlatforms.has(rec.platform)

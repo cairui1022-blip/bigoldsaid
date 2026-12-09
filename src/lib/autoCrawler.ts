@@ -1,5 +1,5 @@
-import { and, asc, desc, eq, inArray, lt } from 'drizzle-orm';
-import { db, sourceIngestionLock } from '../db/index.ts';
+import { and, asc, desc, eq, gte, inArray, isNotNull, lt, or } from 'drizzle-orm';
+import { autoCrawlConfigLock, db, sourceIngestionLock, tryAcquireAutoCrawlWorker } from '../db/index.ts';
 import {
   atomicViewpoints,
   autoCrawlCandidates,
@@ -7,7 +7,9 @@ import {
   leaders,
   rawContents,
   systemSettings,
+  type AutoCrawlHoldReason,
   type AutoCrawlLeaderLog,
+  type AutoCrawlTarget,
 } from '../db/schema.ts';
 import { ensureDatabaseSeeded } from '../db/seed.ts';
 import { DOMAIN_TAGS, type PlatformType } from './constants.ts';
@@ -18,11 +20,12 @@ import {
   type DiscoveredPublicVoice,
 } from './gemini.ts';
 import { AiServiceError } from './aiServiceError.ts';
-import { manualPublicSourceUrl, sourceKey } from './sourceEvidence.ts';
+import { manualPublicSourceUrl, publicCrawlCitationUrl, sourceKey } from './sourceEvidence.ts';
 import { readPublicSource } from './readPublicSource.ts';
 import {
   AUTO_CRAWL_DEFAULTS_VERSION,
   MAX_LOOKBACK_DAYS,
+  SCHEDULE_RETRY_COOLDOWN_MS,
   decideScheduledRun,
   planRotationCoverage,
   resolveStoredPublishMode,
@@ -38,13 +41,35 @@ import {
   textSimilarity,
 } from './autoCrawlVerify.ts';
 import { invalidatePublicReadCache } from './serverCache.ts';
+import { beijingDayBounds, publicationDate } from './publicationWindow.ts';
 
 export const AUTO_CRAWL_CONFIG_KEY = 'auto_crawl_config';
 
 export type AutoCrawlPublishMode = 'auto_publish' | 'review_queue';
 
-/** Why a discovered statement was kept out of the public library. */
-export type AutoCrawlHoldReason = 'source_unreadable' | 'quote_not_found' | 'date_mismatch';
+const CRAWL_ACTION_ERRORS = {
+  busy: [409, '当前已有正在执行的采集任务，请等待本轮完成后再启动。'],
+  search_unavailable: [503, '联网采集服务暂不可用，请检查「AI 设置」后重试。'],
+  candidate_missing: [404, '待核验条目不存在。'],
+  already_reviewed: [409, '该条目已被处理或移除，请刷新待核验队列。'],
+  invalid_source: [422, '待核验条目没有有效的公开来源，不能直接上线。'],
+} as const;
+
+export class AutoCrawlActionError extends Error {
+  readonly code: keyof typeof CRAWL_ACTION_ERRORS;
+  readonly statusCode: number;
+
+  constructor(code: keyof typeof CRAWL_ACTION_ERRORS) {
+    const [statusCode, message] = CRAWL_ACTION_ERRORS[code];
+    super(message);
+    this.code = code;
+    this.statusCode = statusCode;
+  }
+}
+
+type CrawlDatabase = Pick<typeof db, 'select' | 'update' | 'insert' | 'execute'>;
+type CrawlWorkerDatabase = CrawlDatabase & Pick<typeof db, 'transaction'>;
+type CrawlRun = typeof autoCrawlRuns.$inferSelect;
 
 export interface AutoCrawlConfig {
   enabled: boolean;
@@ -125,46 +150,35 @@ function isSafePublicHttpUrl(rawUrl: string): URL | null {
  * treated as proof: the statement is checked against the source text afterwards.
  */
 async function resolveGroundingRedirect(candidateUrl: string): Promise<string | null> {
-  const initialParsed = isSafePublicHttpUrl(candidateUrl.trim());
-  if (!initialParsed) return null;
-
-  const isGroundingRedirect =
-    initialParsed.hostname === 'vertexaisearch.cloud.google.com' &&
-    initialParsed.pathname.includes('grounding-api-redirect');
-  if (!isGroundingRedirect) return initialParsed.toString();
-
+  const isGroundingRedirect = (url: URL) => url.hostname === 'vertexaisearch.cloud.google.com' &&
+    url.pathname.includes('grounding-api-redirect');
+  let current = isSafePublicHttpUrl(candidateUrl.trim());
   const requestHeaders = {
     'User-Agent':
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
   };
 
-  let currentUrl = initialParsed.toString();
-  const MAX_REDIRECT_HOPS = 5;
-  for (let hop = 0; hop < MAX_REDIRECT_HOPS; hop++) {
-    const hopParsed = isSafePublicHttpUrl(currentUrl);
-    if (!hopParsed) return null;
+  for (let hop = 0; current && hop <= 5; hop++) {
+    // Only contact the provider to unwrap its link. The publisher itself is only read through
+    // the DNS-pinned public reader using the same sanitized URL that can be cited.
+    if (!isGroundingRedirect(current)) return publicCrawlCitationUrl(current.href)?.href ?? null;
+    if (hop === 5) return null;
     try {
-      const res = await fetch(hopParsed.toString(), {
+      const res = await fetch(current.href, {
         method: 'HEAD',
         redirect: 'manual',
         headers: requestHeaders,
         signal: AbortSignal.timeout(6000),
       });
       res.body?.cancel().catch(() => {});
-      if (res.status < 300 || res.status >= 400) break;
       const location = res.headers.get('location');
-      if (!location) break;
-      const safeNext = isSafePublicHttpUrl(new URL(location, hopParsed).toString());
-      if (!safeNext) return null;
-      currentUrl = safeNext.toString();
+      if (res.status < 300 || res.status >= 400 || !location) return null;
+      current = isSafePublicHttpUrl(new URL(location, current).href);
     } catch {
       return null;
     }
   }
-
-  const finalUrl = isSafePublicHttpUrl(currentUrl);
-  if (!finalUrl || finalUrl.hostname === 'vertexaisearch.cloud.google.com') return null;
-  return finalUrl.toString();
+  return null;
 }
 
 interface VerifiedSource {
@@ -205,9 +219,9 @@ async function verifyCandidateSource(params: {
     return base;
   }
 
-  const date = resolvePublishedDate(params.claimedDate, page.publishedAt, params.window);
+  const date = resolvePublishedDate(params.claimedDate, page.verifiedPublishedAt, params.window);
   if (!date.date) {
-    return { ...base, readable: true, holdReason: 'date_mismatch' };
+    return { ...base, readable: true, holdReason: date.reason === 'unverified' ? 'date_unverified' : 'date_mismatch' };
   }
   if (!quoteFoundInSource(params.evidenceQuote, page.rawText)) {
     return { ...base, readable: true, publishedAt: date.date, holdReason: 'quote_not_found' };
@@ -242,7 +256,11 @@ function inferPlatformFromUrl(url: string, fallback: PlatformType): PlatformType
 
 export async function getAutoCrawlConfig(): Promise<AutoCrawlConfig> {
   await ensureDatabaseSeeded();
-  const rows = await db
+  return readAutoCrawlConfig(db);
+}
+
+async function readAutoCrawlConfig(database: CrawlDatabase): Promise<AutoCrawlConfig> {
+  const rows = await database
     .select({ value: systemSettings.value })
     .from(systemSettings)
     .where(eq(systemSettings.key, AUTO_CRAWL_CONFIG_KEY))
@@ -291,7 +309,13 @@ export async function getAutoCrawlConfig(): Promise<AutoCrawlConfig> {
 }
 
 export async function saveAutoCrawlConfig(patch: Partial<AutoCrawlConfig>): Promise<AutoCrawlConfig> {
-  const current = await getAutoCrawlConfig();
+  await ensureDatabaseSeeded();
+  return db.transaction(tx => writeAutoCrawlConfig(tx, patch));
+}
+
+async function writeAutoCrawlConfig(tx: CrawlDatabase, patch: Partial<AutoCrawlConfig>): Promise<AutoCrawlConfig> {
+  await tx.execute(autoCrawlConfigLock);
+  const current = await readAutoCrawlConfig(tx);
   const next: AutoCrawlConfig = {
     ...current,
     ...patch,
@@ -303,7 +327,7 @@ export async function saveAutoCrawlConfig(patch: Partial<AutoCrawlConfig>): Prom
   };
 
   const payload = JSON.stringify(next);
-  await db
+  await tx
     .insert(systemSettings)
     .values({
       key: AUTO_CRAWL_CONFIG_KEY,
@@ -321,10 +345,6 @@ export async function saveAutoCrawlConfig(patch: Partial<AutoCrawlConfig>): Prom
   return next;
 }
 
-export function isAutoCrawlRunning(): boolean {
-  return activeRunId !== null;
-}
-
 export function computeNextScheduledRunLabel(config: AutoCrawlConfig): string {
   if (!config.enabled) return '已暂停定时采集';
   const { date, hour } = nowUtc8Parts();
@@ -339,11 +359,7 @@ export function computeNextScheduledRunLabel(config: AutoCrawlConfig): string {
   return `今日 ${date} ${hh}:00 (北京时间)`;
 }
 
-/**
- * Publishes an auto-crawl candidate into raw_contents + atomic_viewpoints inside an advisory-locked
- * transaction with full duplicate protection.
- */
-async function persistViewpointFromCandidate(params: {
+type CandidateViewpointInput = {
   leaderId: string;
   platform: string;
   sourceTitle: string;
@@ -358,105 +374,112 @@ async function persistViewpointFromCandidate(params: {
   targetYear: number | null;
   reasoningPremise: string | null;
   createdByUid?: string | null;
-}): Promise<{ status: 'published' | 'duplicate'; viewpointId: string | null }> {
-  const embedding = await generateEmbedding(
-    `${params.summary}\n${params.evidenceQuote}\n${params.reasoningPremise ?? ''}`
-  ).catch(() => null);
+};
 
-  return db.transaction(async (tx) => {
-    await tx.execute(sourceIngestionLock);
+type CandidatePublication = { status: 'published' | 'duplicate'; viewpointId: string };
 
-    const canonicalKey = sourceKey(params.sourceUrl);
-    const quoteNorm = normalizeText(params.evidenceQuote);
+function embedCandidate(params: Pick<CandidateViewpointInput, 'summary' | 'evidenceQuote' | 'reasoningPremise'>) {
+  return generateEmbedding(`${params.summary}\n${params.evidenceQuote}\n${params.reasoningPremise ?? ''}`).catch(() => null);
+}
 
-    // Check existing viewpoints for this leader to prevent duplicates
-    const existingVps = await tx
-      .select({
-        id: atomicViewpoints.id,
-        summary: atomicViewpoints.summary,
-        quote: atomicViewpoints.evidenceQuote,
-        rawUrl: rawContents.sourceUrl,
-      })
-      .from(atomicViewpoints)
-      .leftJoin(rawContents, eq(atomicViewpoints.rawContentId, rawContents.id))
-      .where(eq(atomicViewpoints.leaderId, params.leaderId));
+/** Writes within the caller's transaction; the caller also commits the candidate audit. */
+async function publishCandidateViewpoint(
+  tx: CrawlDatabase, params: CandidateViewpointInput, embedding: number[] | null,
+): Promise<CandidatePublication> {
+  await tx.execute(sourceIngestionLock);
+  const canonicalKey = sourceKey(params.sourceUrl);
+  const quoteNorm = normalizeText(params.evidenceQuote);
 
-    for (const existing of existingVps) {
-      if (normalizeText(existing.quote) === quoteNorm) {
-        return { status: 'duplicate', viewpointId: existing.id };
-      }
-      if (existing.rawUrl && sourceKey(existing.rawUrl) === canonicalKey) {
-        if (jaccardSimilarity(existing.summary, params.summary) >= 0.45) {
-          return { status: 'duplicate', viewpointId: existing.id };
-        }
-      }
-      if (jaccardSimilarity(existing.summary, params.summary) >= 0.72) {
-        return { status: 'duplicate', viewpointId: existing.id };
-      }
+  const existingVps = await tx
+    .select({
+      id: atomicViewpoints.id,
+      summary: atomicViewpoints.summary,
+      quote: atomicViewpoints.evidenceQuote,
+      rawUrl: rawContents.sourceUrl,
+    })
+    .from(atomicViewpoints)
+    .leftJoin(rawContents, eq(atomicViewpoints.rawContentId, rawContents.id))
+    .where(eq(atomicViewpoints.leaderId, params.leaderId));
+
+  for (const existing of existingVps) {
+    if (
+      normalizeText(existing.quote) === quoteNorm ||
+      (existing.rawUrl && sourceKey(existing.rawUrl) === canonicalKey && jaccardSimilarity(existing.summary, params.summary) >= 0.45) ||
+      jaccardSimilarity(existing.summary, params.summary) >= 0.72
+    ) {
+      return { status: 'duplicate', viewpointId: existing.id };
     }
+  }
 
-    const pubDate = new Date(`${params.publishedAt}T00:00:00Z`);
-    const safePubDate = Number.isNaN(pubDate.getTime()) ? new Date() : pubDate;
+  const pubDate = new Date(`${params.publishedAt}T00:00:00Z`);
+  const safePubDate = Number.isNaN(pubDate.getTime()) ? new Date() : pubDate;
+  const [existingRaw] = await tx
+    .select({ id: rawContents.id, rawText: rawContents.rawText })
+    .from(rawContents)
+    .where(eq(rawContents.sourceUrl, params.sourceUrl))
+    .limit(1);
 
-    // Upsert raw_content by unique source_url
-    let rawId: string;
-    const existingRaw = await tx
-      .select({ id: rawContents.id, rawText: rawContents.rawText })
-      .from(rawContents)
-      .where(eq(rawContents.sourceUrl, params.sourceUrl))
-      .limit(1);
-
-    if (existingRaw[0]) {
-      rawId = existingRaw[0].id;
-      if (!existingRaw[0].rawText.includes(params.evidenceQuote)) {
-        await tx
-          .update(rawContents)
-          .set({ rawText: `${existingRaw[0].rawText}\n\n${params.evidenceQuote}` })
-          .where(eq(rawContents.id, rawId));
-      }
-    } else {
-      const [insertedRaw] = await tx
-        .insert(rawContents)
-        .values({
-          leaderId: params.leaderId,
-          platform: params.platform,
-          sourceUrl: params.sourceUrl,
-          title: params.sourceTitle,
-          rawText: params.evidenceQuote,
-          publishedAt: safePubDate,
-          status: 'processed',
-          createdByUid: params.createdByUid ?? 'system_auto_crawler',
-        })
-        .returning({ id: rawContents.id });
-      rawId = insertedRaw.id;
+  let rawId: string;
+  if (existingRaw) {
+    rawId = existingRaw.id;
+    if (!existingRaw.rawText.includes(params.evidenceQuote)) {
+      await tx.update(rawContents).set({ rawText: `${existingRaw.rawText}\n\n${params.evidenceQuote}` }).where(eq(rawContents.id, rawId));
     }
-
-    const [insertedVp] = await tx
-      .insert(atomicViewpoints)
+  } else {
+    const [insertedRaw] = await tx
+      .insert(rawContents)
       .values({
         leaderId: params.leaderId,
-        rawContentId: rawId,
-        summary: params.summary,
-        evidenceQuote: params.evidenceQuote,
-        evidenceTranslation: params.evidenceTranslation,
-        sourceCitation: params.sourceTitle,
-        viewpointType: params.viewpointType,
-        domainTag: params.domainTag,
-        timeHorizon: params.timeHorizon,
-        targetYear: params.targetYear,
-        reasoningPremise: params.reasoningPremise,
-        sourceDateVerified: true,
-        embedding,
+        platform: params.platform,
+        sourceUrl: params.sourceUrl,
+        title: params.sourceTitle,
+        rawText: params.evidenceQuote,
         publishedAt: safePubDate,
+        status: 'processed',
+        createdByUid: params.createdByUid ?? 'system_auto_crawler',
       })
-      .returning({ id: atomicViewpoints.id });
+      .returning({ id: rawContents.id });
+    rawId = insertedRaw.id;
+  }
 
-    invalidatePublicReadCache();
-    return { status: 'published', viewpointId: insertedVp.id };
+  const [insertedVp] = await tx
+    .insert(atomicViewpoints)
+    .values({
+      leaderId: params.leaderId,
+      rawContentId: rawId,
+      summary: params.summary,
+      evidenceQuote: params.evidenceQuote,
+      evidenceTranslation: params.evidenceTranslation,
+      sourceCitation: params.sourceTitle,
+      viewpointType: params.viewpointType,
+      domainTag: params.domainTag,
+      timeHorizon: params.timeHorizon,
+      targetYear: params.targetYear,
+      reasoningPremise: params.reasoningPremise,
+      sourceDateVerified: true,
+      embedding,
+      publishedAt: safePubDate,
+    })
+    .returning({ id: atomicViewpoints.id });
+  return { status: 'published', viewpointId: insertedVp.id };
+}
+
+async function persistViewpointFromCandidate(
+  params: CandidateViewpointInput, database: CrawlWorkerDatabase,
+  afterPublish: (tx: CrawlDatabase, viewpointId: string) => Promise<void>,
+): Promise<CandidatePublication> {
+  const embedding = await embedCandidate(params);
+  const result = await database.transaction(async tx => {
+    const publication = await publishCandidateViewpoint(tx, params, embedding);
+    if (publication.status === 'published') await afterPublish(tx, publication.viewpointId);
+    return publication;
   });
+  if (result.status === 'published') invalidatePublicReadCache();
+  return result;
 }
 
 async function isDuplicateAgainstExisting(
+  database: CrawlDatabase,
   leaderId: string,
   canonicalUrl: string,
   item: DiscoveredPublicVoice
@@ -464,31 +487,26 @@ async function isDuplicateAgainstExisting(
   const urlKey = sourceKey(canonicalUrl);
   const quoteNorm = normalizeText(item.evidenceQuote);
 
-  const [existingVps, existingCands] = await Promise.all([
-    db
-      .select({
-        summary: atomicViewpoints.summary,
-        quote: atomicViewpoints.evidenceQuote,
-        rawUrl: rawContents.sourceUrl,
-      })
-      .from(atomicViewpoints)
-      .leftJoin(rawContents, eq(atomicViewpoints.rawContentId, rawContents.id))
-      .where(eq(atomicViewpoints.leaderId, leaderId)),
-    db
-      .select({
-        summary: autoCrawlCandidates.summary,
-        quote: autoCrawlCandidates.evidenceQuote,
-        sourceUrl: autoCrawlCandidates.sourceUrl,
-        status: autoCrawlCandidates.status,
-      })
-      .from(autoCrawlCandidates)
-      .where(
-        and(
-          eq(autoCrawlCandidates.leaderId, leaderId),
-          inArray(autoCrawlCandidates.status, ['pending', 'approved', 'auto_published'])
-        )
-      ),
-  ]);
+  const existingVps = await database
+    .select({
+      summary: atomicViewpoints.summary,
+      quote: atomicViewpoints.evidenceQuote,
+      rawUrl: rawContents.sourceUrl,
+    })
+    .from(atomicViewpoints)
+    .leftJoin(rawContents, eq(atomicViewpoints.rawContentId, rawContents.id))
+    .where(eq(atomicViewpoints.leaderId, leaderId));
+  const existingCands = await database
+    .select({
+      summary: autoCrawlCandidates.summary,
+      quote: autoCrawlCandidates.evidenceQuote,
+      sourceUrl: autoCrawlCandidates.sourceUrl,
+    })
+    .from(autoCrawlCandidates)
+    .where(and(
+      eq(autoCrawlCandidates.leaderId, leaderId),
+      inArray(autoCrawlCandidates.status, ['pending', 'approved', 'auto_published'])
+    ));
 
   for (const existing of existingVps) {
     if (normalizeText(existing.quote) === quoteNorm) return true;
@@ -518,122 +536,200 @@ export interface StartAutoCrawlOptions {
   adminUid?: string;
 }
 
-/**
- * Starts an auto-crawl run in the background (returning the newly created run row immediately)
- * so the Admin UI can poll live progress without HTTP request timeouts.
- */
-export async function startAutoCrawlRun(options: StartAutoCrawlOptions): Promise<{
+type LatestScheduledRun = Pick<CrawlRun, 'id' | 'startedAt' | 'finishedAt' | 'status' | 'leadersFailed' | 'errorMessage' | 'lookbackDays' | 'targets' | 'details' | 'rotationNextOffset'>;
+
+async function latestScheduledRun(database: CrawlDatabase): Promise<LatestScheduledRun | null> {
+  const [run] = await database.select().from(autoCrawlRuns)
+    .where(eq(autoCrawlRuns.trigger, 'scheduled'))
+    .orderBy(desc(autoCrawlRuns.startedAt), desc(autoCrawlRuns.id)).limit(1);
+  return run ?? null;
+}
+
+function completedScheduleDate(run: LatestScheduledRun | null): string | null {
+  return run?.status === 'completed' && !run.leadersFailed && !run.errorMessage && run.finishedAt
+    ? publicationDate(run.startedAt) : null;
+}
+
+function incompleteTargets(run: LatestScheduledRun) {
+  if (!run.targets) return null; // No record of which people were never started in an older run.
+  const completed = new Set(run.details.filter(detail => detail.status === 'completed').map(detail => detail.leaderId));
+  return run.targets.filter(target => !completed.has(target.leaderId));
+}
+
+async function finishCrawl(database: CrawlWorkerDatabase, run: {
+  id: string; startedAt: Date; rotationNextOffset: number | null;
+}, patch: Partial<CrawlRun>) {
+  await database.transaction(async (tx) => {
+    if (patch.status === 'completed' && !patch.errorMessage && run.rotationNextOffset != null) {
+      await writeAutoCrawlConfig(tx, {
+        roundRobinOffset: run.rotationNextOffset,
+        lastScheduledDate: publicationDate(run.startedAt),
+      });
+    }
+    await tx.update(autoCrawlRuns).set({ ...patch, finishedAt: new Date() }).where(eq(autoCrawlRuns.id, run.id));
+  });
+  invalidatePublicReadCache();
+}
+
+async function recoverInterruptedCrawls(database: CrawlWorkerDatabase, now: Date) {
+  // This session owns the worker lock. The grace period is only for pre-upgrade rows without
+  // checkpoints. It is not a substitute for stopping old schedulers before the upgrade.
+  const inactive = await database.select().from(autoCrawlRuns).where(and(
+    eq(autoCrawlRuns.status, 'running'),
+    or(isNotNull(autoCrawlRuns.targets), lt(autoCrawlRuns.startedAt, staleRunCutoff(now)))
+  ));
+  for (const run of inactive) {
+    if (run.targets?.length && incompleteTargets(run)?.length === 0) {
+      await finishCrawl(database, run, { status: 'completed', errorMessage: null });
+    } else {
+      const next = run.trigger === 'manual' ? '手动任务不会自动补跑，可按需再次触发。' : '仅在定时采集可用时补跑未完成人物。';
+      await finishCrawl(database, run, { status: 'interrupted', errorMessage: `上次采集异常中断。已保留保存成功的结果。${next}` });
+    }
+  }
+}
+
+/** Manual requests return the recorded run immediately; the same worker owns scheduled runs. */
+export async function startAutoCrawlRun(options: StartAutoCrawlOptions) {
+  const started = await launchAutoCrawl(options);
+  if (!started) throw new AutoCrawlActionError('busy');
+  return started;
+}
+
+async function launchAutoCrawl(options: StartAutoCrawlOptions): Promise<{
   runId: string;
   mode: AutoCrawlPublishMode;
   targetLeaderCount: number;
-}> {
-  if (!(await hasTextAi())) {
-    throw new AiServiceError('AI 服务尚未配置。请在「AI 设置」中配置 DeepSeek API Key 后重试。', 503, 'NO_API_KEY');
-  }
-  if (activeRunId) {
-    throw new Error('当前已有正在执行的采集任务，请等待本轮完成后再启动。');
-  }
-
+} | null> {
+  if (activeRunId) return null;
   await ensureDatabaseSeeded();
-  const config = await getAutoCrawlConfig();
-  const mode: AutoCrawlPublishMode = options.mode ?? config.publishMode;
+  const worker = await tryAcquireAutoCrawlWorker();
+  if (!worker) return null;
+  const { database } = worker;
+  let handedOff = false;
+  try {
+    const scheduled = options.trigger === 'scheduled';
+    await recoverInterruptedCrawls(database, new Date());
+    const [legacyRunning] = await database.select({ id: autoCrawlRuns.id }).from(autoCrawlRuns)
+      .where(eq(autoCrawlRuns.status, 'running')).limit(1);
+    if (legacyRunning) return null;
 
-  const allLeaders = await db
-    .select({
-      id: leaders.id,
-      name: leaders.name,
-      nameCn: leaders.nameCn,
-      company: leaders.company,
-      title: leaders.title,
-      xHandle: leaders.xHandle,
-    })
-    .from(leaders)
-    .orderBy(asc(leaders.createdAt), asc(leaders.name));
+    const config = await readAutoCrawlConfig(database);
+    const previous = scheduled ? await latestScheduledRun(database) : null;
+    const successDate = completedScheduleDate(previous);
+    const available = await hasTextAi();
+    const failedAt = previous && !successDate && previous.status !== 'interrupted'
+      ? previous.finishedAt?.getTime() ?? null : null;
+    const shouldSkip = (now: Date) => scheduled && decideScheduledRun({
+      enabled: config.enabled,
+      hasApiKey: available,
+      activeRunId,
+      scheduleHourUtc8: config.scheduleHourUtc8,
+      lastScheduledDate: successDate,
+      now,
+      lastAttemptAt: Math.max(lastScheduleAttemptAt ?? -Infinity, failedAt ?? -Infinity),
+      retryCooldownMs: SCHEDULE_RETRY_COOLDOWN_MS,
+    }).action === 'skip';
+    if (shouldSkip(new Date())) return null;
+    if (!scheduled && !available) throw new AutoCrawlActionError('search_unavailable');
 
-  const explicitSelection = Boolean(options.leaderIds && options.leaderIds.length > 0);
-  const focusSet = new Set(config.focusLeaderIds);
-  const rotationPool = config.focusLeaderIds.length > 0 ? allLeaders.filter((l) => focusSet.has(l.id)) : allLeaders;
-
-  // A scheduled pass must come back to everybody before their statements leave the lookback window.
-  // Manual runs keep exactly what the operator asked for.
-  const coverage =
-    options.trigger === 'scheduled' && !explicitSelection
-      ? planRotationCoverage({
-          scopeCount: rotationPool.length,
-          configuredBatch: config.leadersPerRun,
-          configuredLookback: config.lookbackDays,
-        })
-      : null;
-  const lookbackDays = Math.max(
-    1,
-    Math.min(MAX_LOOKBACK_DAYS, coverage?.lookbackDays ?? options.lookbackDays ?? config.lookbackDays)
-  );
-  const batchSize = coverage?.batchSize ?? Math.max(1, Math.min(20, options.leadersCount ?? config.leadersPerRun));
-
-  let selectedLeaders: typeof allLeaders = [];
-  let advanceRoundRobin = false;
-
-  if (explicitSelection) {
-    const idSet = new Set(options.leaderIds);
-    selectedLeaders = allLeaders.filter((l) => idSet.has(l.id)).slice(0, 20);
-  } else if (rotationPool.length > 0) {
-    const start = config.roundRobinOffset % rotationPool.length;
-    for (let i = 0; i < Math.min(batchSize, rotationPool.length); i++) {
-      selectedLeaders.push(rotationPool[(start + i) % rotationPool.length]);
+    const mode = options.mode ?? config.publishMode;
+    const allLeaders = await database.select({
+      id: leaders.id, name: leaders.name, nameCn: leaders.nameCn,
+      company: leaders.company, title: leaders.title, xHandle: leaders.xHandle,
+    }).from(leaders).orderBy(asc(leaders.createdAt), asc(leaders.name), asc(leaders.id));
+    const focusSet = new Set(config.focusLeaderIds);
+    const rotationPool = focusSet.size ? allLeaders.filter(leader => focusSet.has(leader.id)) : allLeaders;
+    const coverage = scheduled ? planRotationCoverage({
+      scopeCount: rotationPool.length, configuredBatch: config.leadersPerRun,
+      configuredLookback: config.lookbackDays,
+    }) : null;
+    const batchSize = coverage?.batchSize ?? Math.max(1, Math.min(20, options.leadersCount ?? config.leadersPerRun));
+    const explicit = new Set(options.leaderIds ?? []);
+    const retry = previous && !successDate ? previous : null;
+    const priorTargets = retry ? incompleteTargets(retry) : null;
+    const retryIds = new Set(priorTargets?.map(target => target.leaderId)
+      ?? retry?.details.filter(detail => detail.error).map(detail => detail.leaderId));
+    const retryLeaders = allLeaders.filter(leader => retryIds.has(leader.id));
+    let selectedLeaders: typeof allLeaders;
+    if (retryLeaders.length > 0) {
+      selectedLeaders = retryLeaders;
+    } else if (explicit.size > 0) {
+      selectedLeaders = allLeaders.filter(leader => explicit.has(leader.id)).slice(0, 20);
+    } else {
+      const start = config.roundRobinOffset % Math.max(1, rotationPool.length);
+      selectedLeaders = Array.from({ length: Math.min(batchSize, rotationPool.length) },
+        (_, i) => rotationPool[(start + i) % rotationPool.length]);
     }
-    advanceRoundRobin = true;
+    const rotationNextOffset = scheduled
+      ? retryLeaders.length > 0
+        ? retry?.rotationNextOffset ?? config.roundRobinOffset
+        : (config.roundRobinOffset + selectedLeaders.length) % Math.max(1, rotationPool.length)
+      : null;
+    const startedAt = new Date();
+    if (shouldSkip(startedAt)) return null;
+    if (scheduled) lastScheduleAttemptAt = startedAt.getTime();
+    // Group the actual attempt (not its preparation) under one Beijing day and keep the original
+    // publication range accessible when a retry starts on a later day.
+    const today = publicationDate(startedAt);
+    const elapsedDays = retry && retryLeaders.length > 0
+      ? Math.max(0, (Date.parse(today) - Date.parse(publicationDate(retry.startedAt))) / 86_400_000) : 0;
+    const lookbackDays = Math.min(MAX_LOOKBACK_DAYS, Math.max(
+      1, coverage?.lookbackDays ?? options.lookbackDays ?? config.lookbackDays,
+      retryLeaders.length ? (retry?.lookbackDays ?? 1) + elapsedDays : 1,
+    ));
+    const [run] = await database.insert(autoCrawlRuns).values({
+      trigger: options.trigger, mode, status: 'running', startedAt, lookbackDays,
+      targets: selectedLeaders.map<AutoCrawlTarget>(leader => ({
+        leaderId: leader.id, leaderName: leader.name, leaderNameCn: leader.nameCn,
+      })),
+      retryOfRunId: retry?.id ?? null, rotationNextOffset,
+    }).returning({ id: autoCrawlRuns.id });
+
+    handedOff = true;
+    activeRunId = run.id;
+    invalidatePublicReadCache();
+    if (scheduled) console.log(`[AutoCrawl] Started daily crawl for ${today} (${mode}).`);
+    void executeAutoCrawlRun({
+      database, runId: run.id, startedAt, mode, lookbackDays, selectedLeaders,
+      rotationNextOffset, adminUid: options.adminUid,
+    }).finally(async () => {
+      try { await worker.release(); }
+      finally { activeRunId = null; }
+    }).catch(() => console.error('[AutoCrawl] Could not write a run checkpoint; the scheduler will recover it.'));
+    return { runId: run.id, mode, targetLeaderCount: selectedLeaders.length };
+  } finally {
+    if (!handedOff) await worker.release();
   }
+}
 
-  const [runRow] = await db
-    .insert(autoCrawlRuns)
-    .values({
-      trigger: options.trigger,
-      mode,
-      status: 'running',
-      leadersScanned: 0,
-      leadersFailed: 0,
-      lookbackDays,
-      itemsDiscovered: 0,
-      itemsPublished: 0,
-      itemsQueued: 0,
-      itemsDeduplicated: 0,
-      itemsRejected: 0,
-      details: [],
-    })
-    .returning({ id: autoCrawlRuns.id });
-
-  activeRunId = runRow.id;
-
-  // Launch background execution safely
-  void executeAutoCrawlRun({
-    runId: runRow.id,
-    trigger: options.trigger,
-    mode,
-    lookbackDays,
-    selectedLeaders,
-    advanceRoundRobin,
-    nextOffset: (config.roundRobinOffset + selectedLeaders.length) % Math.max(1, rotationPool.length),
-    adminUid: options.adminUid,
-  });
-
+function runProgress(details: AutoCrawlLeaderLog[]) {
   return {
-    runId: runRow.id,
-    mode,
-    targetLeaderCount: selectedLeaders.length,
+    leadersScanned: details.filter(d => d.status === 'completed').length,
+    leadersFailed: details.filter(d => d.status === 'failed').length,
+    itemsDiscovered: details.reduce((n, d) => n + d.discovered, 0),
+    itemsPublished: details.reduce((n, d) => n + d.published, 0),
+    itemsQueued: details.reduce((n, d) => n + d.queued, 0),
+    itemsDeduplicated: details.reduce((n, d) => n + d.deduplicated, 0),
+    itemsRejected: details.reduce((n, d) => n + d.rejected, 0),
+    details,
   };
 }
 
-// A scheduled pass that produced no usable data must not count as "today done". Release the day's
-// slot (behind the retry cooldown) so the scheduler can try again later the same Beijing day.
-async function releaseScheduledSlotAfterFailure(trigger: 'scheduled' | 'manual'): Promise<void> {
-  if (trigger !== 'scheduled') return;
-  lastScheduleAttemptAt = Date.now();
-  await saveAutoCrawlConfig({ lastScheduledDate: null });
-}
+const CRAWL_AI_ERRORS: Record<AiServiceError['code'], string> = {
+  NO_API_KEY: '联网采集服务暂不可用，请检查 AI 设置。',
+  AUTH_ERROR: '检索服务授权失败，请检查 AI 设置。',
+  RATE_LIMIT: '检索服务限流或达到配额。',
+  OVERLOADED: '检索服务繁忙。',
+  TIMEOUT: '人物检索超时。',
+  NETWORK_ERROR: '无法连接检索服务。',
+  MODEL_ERROR: '检索服务返回异常。',
+  EMPTY_RESPONSE: '检索服务未返回有效结果。',
+};
 
 async function executeAutoCrawlRun(params: {
+  database: CrawlWorkerDatabase;
   runId: string;
-  trigger: 'scheduled' | 'manual';
+  startedAt: Date;
   mode: AutoCrawlPublishMode;
   lookbackDays: number;
   selectedLeaders: Array<{
@@ -644,36 +740,19 @@ async function executeAutoCrawlRun(params: {
     title: string;
     xHandle: string | null;
   }>;
-  advanceRoundRobin: boolean;
-  nextOffset: number;
+  rotationNextOffset: number | null;
   adminUid?: string;
 }): Promise<void> {
-  const today = nowUtc8Parts().date;
-  const minAllowedPublishedAt = shiftDateDays(today, -Math.max(1, Math.min(MAX_LOOKBACK_DAYS, params.lookbackDays)));
+  const { database } = params;
+  const run = { id: params.runId, startedAt: params.startedAt, rotationNextOffset: params.rotationNextOffset };
+  const today = publicationDate(params.startedAt);
+  const minAllowedPublishedAt = shiftDateDays(today, -params.lookbackDays);
   const window = { from: minAllowedPublishedAt, to: today };
   const details: AutoCrawlLeaderLog[] = [];
-  let leadersScanned = 0;
-  let leadersFailed = 0;
-  let itemsDiscovered = 0;
-  let itemsPublished = 0;
-  let itemsQueued = 0;
-  let itemsDeduplicated = 0;
-  let itemsRejected = 0;
 
-  const persistProgress = async () => {
-    await db
-      .update(autoCrawlRuns)
-      .set({
-        leadersScanned,
-        leadersFailed,
-        itemsDiscovered,
-        itemsPublished,
-        itemsQueued,
-        itemsDeduplicated,
-        itemsRejected,
-        details,
-      })
-      .where(eq(autoCrawlRuns.id, params.runId));
+  const persistProgress = async (query: CrawlDatabase = database, override?: AutoCrawlLeaderLog) => {
+    const snapshot = override ? details.map(log => log.leaderId === override.leaderId ? override : log) : details;
+    await query.update(autoCrawlRuns).set(runProgress(snapshot)).where(eq(autoCrawlRuns.id, run.id));
   };
 
   try {
@@ -682,12 +761,17 @@ async function executeAutoCrawlRun(params: {
         leaderId: leader.id,
         leaderName: leader.name,
         leaderNameCn: leader.nameCn,
+        status: 'running',
+        sourceChecks: [],
         discovered: 0,
         published: 0,
         queued: 0,
         deduplicated: 0,
         rejected: 0,
       };
+      details.push(log);
+      await persistProgress();
+      let searched = false;
 
       try {
         const result = await discoverLeaderPublicVoicesWithSearch({
@@ -700,7 +784,9 @@ async function executeAutoCrawlRun(params: {
           lookbackDays: params.lookbackDays,
           domainTags: DOMAIN_TAGS,
         });
-        leadersScanned += 1;
+        searched = true;
+        log.discovered = result.items.length;
+        await persistProgress();
 
         // Grounding links are only used to identify the item's own source, never as a substitute.
         const resolvedChunks: Array<{ title: string; url: string }> = [];
@@ -711,9 +797,6 @@ async function executeAutoCrawlRun(params: {
           }
         }
 
-        log.discovered = result.items.length;
-        itemsDiscovered += result.items.length;
-
         for (const item of result.items) {
           // Hard publication-date freshness gate: never ingest historical dates outside lookback window
           if (
@@ -722,7 +805,6 @@ async function executeAutoCrawlRun(params: {
             item.publishedAt > today
           ) {
             log.rejected += 1;
-            itemsRejected += 1;
             continue;
           }
 
@@ -734,13 +816,11 @@ async function executeAutoCrawlRun(params: {
           const candidateUrl = claimedUrl ?? matched?.url ?? null;
           if (!candidateUrl) {
             log.rejected += 1;
-            itemsRejected += 1;
             continue;
           }
 
-          if (await isDuplicateAgainstExisting(leader.id, candidateUrl, item)) {
+          if (await isDuplicateAgainstExisting(database, leader.id, candidateUrl, item)) {
             log.deduplicated += 1;
-            itemsDeduplicated += 1;
             continue;
           }
 
@@ -750,6 +830,7 @@ async function executeAutoCrawlRun(params: {
             claimedDate: item.publishedAt,
             window,
           });
+          log.sourceChecks!.push({ host: new URL(verified.url).hostname, outcome: verified.holdReason ?? 'verified' });
           const publishedAt = verified.publishedAt ?? item.publishedAt;
           const inferredPlatform = inferPlatformFromUrl(candidateUrl, item.platform);
           const canPublish = params.mode === 'auto_publish' && verified.quoteVerified;
@@ -774,13 +855,11 @@ async function executeAutoCrawlRun(params: {
           };
 
           if (!canPublish) {
-            await db.insert(autoCrawlCandidates).values({
-              ...shared,
-              status: 'pending',
-              holdReason: verified.holdReason,
+            await database.transaction(async tx => {
+              await tx.insert(autoCrawlCandidates).values({ ...shared, status: 'pending', holdReason: verified.holdReason });
+              await persistProgress(tx, { ...log, queued: log.queued + 1 });
             });
             log.queued += 1;
-            itemsQueued += 1;
             continue;
           }
 
@@ -799,72 +878,47 @@ async function executeAutoCrawlRun(params: {
             targetYear: item.targetYear,
             reasoningPremise: item.reasoningPremise,
             createdByUid: params.adminUid ?? 'system_auto_crawler',
+          }, database, async (tx, viewpointId) => {
+            await tx.insert(autoCrawlCandidates).values({
+              ...shared,
+              status: 'auto_published',
+              holdReason: null,
+              publishedViewpointId: viewpointId,
+              reviewedByUid: params.adminUid ?? 'system_auto_crawler',
+              reviewedAt: new Date(),
+            });
+            await persistProgress(tx, { ...log, published: log.published + 1 });
           });
 
-          if (pubRes.status === 'duplicate') {
-            log.deduplicated += 1;
-            itemsDeduplicated += 1;
-            continue;
-          }
-
-          await db.insert(autoCrawlCandidates).values({
-            ...shared,
-            status: 'auto_published',
-            holdReason: null,
-            publishedViewpointId: pubRes.viewpointId,
-            reviewedByUid: params.adminUid ?? 'system_auto_crawler',
-            reviewedAt: new Date(),
-          });
-
-          log.published += 1;
-          itemsPublished += 1;
+          if (pubRes.status === 'duplicate') log.deduplicated += 1;
+          else log.published += 1;
         }
-      } catch (leaderErr) {
-        leadersFailed += 1;
-        log.error = leaderErr instanceof Error ? leaderErr.message : '检索失败';
+        log.status = 'completed';
+      } catch (error) {
+        log.status = 'failed';
+        log.error = error instanceof AiServiceError ? CRAWL_AI_ERRORS[error.code]
+          : searched ? '原文处理或入库失败。' : '检索请求失败。';
       }
 
-      details.push(log);
-
-      // Persist incremental progress so the Admin UI sees live updates
       await persistProgress();
     }
-
-    if (params.advanceRoundRobin) {
-      await saveAutoCrawlConfig({ roundRobinOffset: params.nextOffset });
-    }
-
-    const outcome = summarizeRunOutcome({
-      targeted: params.selectedLeaders.length,
-      scanned: leadersScanned,
-      failed: leadersFailed,
+  } catch {
+    await finishCrawl(database, run, {
+      ...runProgress(details), status: 'failed', errorMessage: '任务未能继续，请检查采集服务及数据库状态。',
     });
+    return;
+  }
 
-    await db
-      .update(autoCrawlRuns)
-      .set({
-        status: outcome.status,
-        errorMessage: outcome.errorMessage,
-        leadersScanned,
-        leadersFailed,
-        itemsDiscovered,
-        itemsPublished,
-        itemsQueued,
-        itemsDeduplicated,
-        itemsRejected,
-        details,
-        finishedAt: new Date(),
-      })
-      .where(eq(autoCrawlRuns.id, params.runId));
+  const progress = runProgress(details);
+  const outcome = summarizeRunOutcome({
+    targeted: params.selectedLeaders.length, scanned: progress.leadersScanned, failed: progress.leadersFailed,
+    saved: progress.itemsPublished + progress.itemsQueued,
+  });
+  // If this transaction fails, keep the "running" checkpoint. The next worker can finalize it
+  // without redoing completed people, or retry only the unfinished ones.
+  await finishCrawl(database, run, { ...progress, ...outcome });
 
-    if (outcome.status === 'failed') {
-      await releaseScheduledSlotAfterFailure(params.trigger);
-    }
-
-    invalidatePublicReadCache();
-
-    // Auto-precipitate today's AI morning briefing snapshot when new voices are published
-    if (itemsPublished > 0) {
+  if (progress.itemsPublished > 0) {
       void (async () => {
         try {
           if (!(await hasTextAi())) return;
@@ -912,125 +966,115 @@ async function executeAutoCrawlRun(params: {
             sourceCount: briefing.recentHighlights.length,
           });
           console.log(`[AutoCrawl] Auto-refreshed daily AI briefing snapshot for ${briefing.date}.`);
-        } catch (briefErr) {
-          console.warn('[AutoCrawl] Auto daily briefing refresh skipped:', briefErr);
+        } catch {
+          console.warn('[AutoCrawl] Auto daily briefing refresh skipped.');
         }
       })();
-    }
-  } catch (fatalErr) {
-    await db
-      .update(autoCrawlRuns)
-      .set({
-        status: 'failed',
-        errorMessage: fatalErr instanceof Error ? fatalErr.message : '采集任务异常中断',
-        leadersScanned,
-        leadersFailed,
-        itemsDiscovered,
-        itemsPublished,
-        itemsQueued,
-        itemsDeduplicated,
-        itemsRejected,
-        details,
-        finishedAt: new Date(),
-      })
-      .where(eq(autoCrawlRuns.id, params.runId));
-    await releaseScheduledSlotAfterFailure(params.trigger);
-  } finally {
-    if (activeRunId === params.runId) {
-      activeRunId = null;
-    }
   }
 }
 
-export async function approveAutoCrawlCandidate(
-  candidateId: string,
-  adminUid: string
-): Promise<{ status: 'published' | 'duplicate'; viewpointId: string | null }> {
-  const rows = await db
-    .select()
-    .from(autoCrawlCandidates)
-    .where(eq(autoCrawlCandidates.id, candidateId))
-    .limit(1);
+export async function approveAutoCrawlCandidate(candidateId: string, adminUid: string): Promise<CandidatePublication> {
+  const [snapshot] = await db.select().from(autoCrawlCandidates).where(eq(autoCrawlCandidates.id, candidateId)).limit(1);
+  if (!snapshot) throw new AutoCrawlActionError('candidate_missing');
+  if (snapshot.status !== 'pending') throw new AutoCrawlActionError('already_reviewed');
+  const embedding = await embedCandidate(snapshot); // No upstream call while a row is locked.
 
-  const cand = rows[0];
-  if (!cand) {
-    throw new Error('待审条目不存在');
-  }
-  if (cand.status !== 'pending') {
-    return { status: 'duplicate', viewpointId: cand.publishedViewpointId };
-  }
+  const publication = await db.transaction(async tx => {
+    const [candidate] = await tx.select().from(autoCrawlCandidates)
+      .where(eq(autoCrawlCandidates.id, candidateId)).limit(1).for('update');
+    if (!candidate) throw new AutoCrawlActionError('candidate_missing');
+    if (candidate.status !== 'pending') throw new AutoCrawlActionError('already_reviewed');
+    const sourceUrl = publicCrawlCitationUrl(candidate.sourceUrl)?.href;
+    if (!sourceUrl) throw new AutoCrawlActionError('invalid_source');
 
-  const result = await persistViewpointFromCandidate({
-    leaderId: cand.leaderId,
-    platform: cand.platform,
-    sourceTitle: cand.sourceTitle,
-    sourceUrl: cand.sourceUrl,
-    publishedAt: cand.publishedAt,
-    summary: cand.summary,
-    evidenceQuote: cand.evidenceQuote,
-    evidenceTranslation: cand.evidenceTranslation,
-    domainTag: cand.domainTag,
-    viewpointType: cand.viewpointType,
-    timeHorizon: cand.timeHorizon,
-    targetYear: cand.targetYear,
-    reasoningPremise: cand.reasoningPremise,
-    createdByUid: adminUid,
-  });
-
-  await db
-    .update(autoCrawlCandidates)
-    .set({
+    const result = await publishCandidateViewpoint(tx, { ...candidate, sourceUrl, createdByUid: adminUid }, embedding);
+    await tx.update(autoCrawlCandidates).set({
       status: 'approved',
       holdReason: null,
+      sourceUrl,
       publishedViewpointId: result.viewpointId,
       reviewedByUid: adminUid,
       reviewedAt: new Date(),
-    })
-    .where(eq(autoCrawlCandidates.id, candidateId));
-
-  return result;
+    }).where(eq(autoCrawlCandidates.id, candidateId));
+    return result;
+  });
+  if (publication.status === 'published') invalidatePublicReadCache();
+  return publication;
 }
 
 export async function rejectAutoCrawlCandidate(candidateId: string, adminUid: string): Promise<void> {
-  await db
-    .update(autoCrawlCandidates)
-    .set({
-      status: 'rejected',
-      reviewedByUid: adminUid,
-      reviewedAt: new Date(),
-    })
-    .where(and(eq(autoCrawlCandidates.id, candidateId), eq(autoCrawlCandidates.status, 'pending')));
+  const [updated] = await db.update(autoCrawlCandidates).set({
+    status: 'rejected',
+    reviewedByUid: adminUid,
+    reviewedAt: new Date(),
+  }).where(and(eq(autoCrawlCandidates.id, candidateId), eq(autoCrawlCandidates.status, 'pending')))
+    .returning({ id: autoCrawlCandidates.id });
+  if (!updated) throw new AutoCrawlActionError('already_reviewed');
 }
 
-export async function approveAllPendingAutoCrawlCandidates(
-  adminUid: string,
-  ids?: string[]
-): Promise<{ approved: number; duplicates: number }> {
+export async function approveAllPendingAutoCrawlCandidates(adminUid: string, ids: string[]) {
+  if (!ids?.length) return { approved: 0, duplicates: 0, skipped: 0 };
   const pendingRows = await db
     .select({ id: autoCrawlCandidates.id })
     .from(autoCrawlCandidates)
-    .where(
-      ids && ids.length > 0
-        ? and(eq(autoCrawlCandidates.status, 'pending'), inArray(autoCrawlCandidates.id, ids))
-        : eq(autoCrawlCandidates.status, 'pending')
-    )
+    .where(and(eq(autoCrawlCandidates.status, 'pending'), inArray(autoCrawlCandidates.id, ids)))
     .orderBy(asc(autoCrawlCandidates.createdAt));
 
   let approved = 0;
   let duplicates = 0;
+  let skipped = new Set(ids).size - pendingRows.length;
   for (const row of pendingRows) {
-    const res = await approveAutoCrawlCandidate(row.id, adminUid);
-    if (res.status === 'published') approved += 1;
-    else duplicates += 1;
+    try {
+      const res = await approveAutoCrawlCandidate(row.id, adminUid);
+      if (res.status === 'published') approved += 1;
+      else duplicates += 1;
+    } catch (error) {
+      if (!(error instanceof AutoCrawlActionError) || !['candidate_missing', 'already_reviewed', 'invalid_source'].includes(error.code)) throw error;
+      skipped += 1;
+    }
   }
-  return { approved, duplicates };
+  return { approved, duplicates, skipped };
+}
+
+function visibleCrawlRun(row: CrawlRun) {
+  const { rotationNextOffset: _offset, ...run } = row;
+  if (run.targets) return run;
+  // Older records may contain raw provider errors or SQL from before safe error categories.
+  return {
+    ...run,
+    errorMessage: run.errorMessage ? '历史任务有异常，未保留可展示的错误分类。' : null,
+    details: run.details.map(detail => ({ ...detail, error: detail.error ? '历史任务采集失败，原因未知。' : undefined })),
+  };
+}
+
+export async function getAutoCrawlRunLogs(date = publicationDate(new Date()), page = 1) {
+  await ensureDatabaseSeeded();
+  const { start, end } = beijingDayBounds(date);
+  const pageSize = 15;
+  const rows = await db.select().from(autoCrawlRuns).where(and(
+    gte(autoCrawlRuns.startedAt, start), lt(autoCrawlRuns.startedAt, end),
+  )).orderBy(desc(autoCrawlRuns.startedAt), desc(autoCrawlRuns.id))
+    .limit(pageSize + 1).offset((page - 1) * pageSize);
+  const displayed = rows.slice(0, pageSize);
+  const previousIds = [...new Set(displayed.flatMap(run => run.retryOfRunId ? [run.retryOfRunId] : []))];
+  const previousRuns = previousIds.length ? await db
+    .select({ id: autoCrawlRuns.id, startedAt: autoCrawlRuns.startedAt })
+    .from(autoCrawlRuns).where(inArray(autoCrawlRuns.id, previousIds)) : [];
+  const previousDates = new Map(previousRuns.map(run => [run.id, publicationDate(run.startedAt)]));
+  return {
+    date, page, hasNext: rows.length > pageSize,
+    runs: displayed.map(row => ({
+      ...visibleCrawlRun(row), retryOfDate: previousDates.get(row.retryOfRunId ?? '') ?? null,
+    })),
+  };
 }
 
 export async function getAutoCrawlDashboardState() {
   await ensureDatabaseSeeded();
-  const [config, runs, candidates] = await Promise.all([
-    getAutoCrawlConfig(),
-    db.select().from(autoCrawlRuns).orderBy(desc(autoCrawlRuns.startedAt)).limit(15),
+  const [storedConfig, scheduledRun, runs, candidates, hasApiKey] = await Promise.all([
+    readAutoCrawlConfig(db),
+    latestScheduledRun(db),
+    db.select().from(autoCrawlRuns).orderBy(desc(autoCrawlRuns.startedAt), desc(autoCrawlRuns.id)).limit(1),
     db
       .select({
         id: autoCrawlCandidates.id,
@@ -1064,18 +1108,24 @@ export async function getAutoCrawlDashboardState() {
       .from(autoCrawlCandidates)
       .innerJoin(leaders, eq(autoCrawlCandidates.leaderId, leaders.id))
       .where(eq(autoCrawlCandidates.status, 'pending'))
-      .orderBy(desc(autoCrawlCandidates.createdAt))
-      .limit(100),
+      .orderBy(desc(autoCrawlCandidates.createdAt), desc(autoCrawlCandidates.id))
+      .limit(101),
+    hasTextAi(),
   ]);
+  const config = { ...storedConfig, lastScheduledDate: completedScheduleDate(scheduledRun) };
+  const currentRunId = runs[0]?.status === 'running' ? runs[0].id : null;
 
   return {
     config,
-    isRunning: isAutoCrawlRunning(),
-    activeRunId,
-    hasApiKey: await hasTextAi(),
-    nextScheduledRunLabel: computeNextScheduledRunLabel(config),
-    runs,
-    pendingCandidates: candidates,
+    isRunning: currentRunId !== null,
+    activeRunId: currentRunId,
+    hasApiKey,
+    nextScheduledRunLabel: config.enabled && !hasApiKey ? '联网采集服务暂不可用' : computeNextScheduledRunLabel(config),
+    runs: runs.map(visibleCrawlRun),
+    hasMorePending: candidates.length > 100,
+    pendingCandidates: candidates.slice(0, 100).map(candidate => ({
+      ...candidate, sourceUrl: publicCrawlCitationUrl(candidate.sourceUrl)?.href ?? '',
+    })),
   };
 }
 
@@ -1086,48 +1136,19 @@ export async function getAutoCrawlDashboardState() {
 export function startAutoCrawlScheduler(): void {
   if (schedulerTimer) return;
 
-  // Clean up any stale running jobs left over from a previous process restart
-  void db
-    .update(autoCrawlRuns)
-    .set({
-      status: 'failed',
-      errorMessage: '服务重启导致上一次后台采集未完成，已自动重置状态。',
-      finishedAt: new Date(),
-    })
-    .where(and(eq(autoCrawlRuns.status, 'running'), lt(autoCrawlRuns.startedAt, staleRunCutoff(new Date()))))
-    .catch(() => {});
-
   const checkSchedule = async () => {
     if (scheduleCheckInFlight) return;
     scheduleCheckInFlight = true;
     try {
-      const config = await getAutoCrawlConfig();
-      const now = new Date();
-      const decision = decideScheduledRun({
-        enabled: config.enabled,
-        hasApiKey: await hasTextAi(),
-        activeRunId,
-        scheduleHourUtc8: config.scheduleHourUtc8,
-        lastScheduledDate: config.lastScheduledDate,
-        now,
-        lastAttemptAt: lastScheduleAttemptAt,
-      });
-      if (decision.action === 'skip') return;
-
-      const date = nowUtc8Parts(now).date;
-      lastScheduleAttemptAt = now.getTime();
-      await startAutoCrawlRun({ trigger: 'scheduled' });
-      // Only a run that actually started counts as served. A failed start stays retryable today.
-      await saveAutoCrawlConfig({ lastScheduledDate: date });
-      lastScheduleAttemptAt = null;
-      console.log(`[AutoCrawl] Started daily scheduled crawl for ${date} (${config.publishMode}).`);
-    } catch (err) {
-      console.error('[AutoCrawl] Scheduled check failed, will retry:', err);
+      await launchAutoCrawl({ trigger: 'scheduled' });
+    } catch {
+      console.error('[AutoCrawl] Scheduled check failed; will retry.');
     } finally {
       scheduleCheckInFlight = false;
     }
   };
 
+  void checkSchedule();
   schedulerTimer = setInterval(() => {
     void checkSchedule();
   }, 60_000);

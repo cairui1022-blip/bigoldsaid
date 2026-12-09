@@ -19,6 +19,7 @@ import { DOMAIN_TAGS, type BridgeStage } from '../lib/constants.ts';
 import { currentForecastAsOf, forecastResearchInput } from '../lib/forecastTimeline.ts';
 import { forecastResearchNotice, formatDateShort, type ForecastResearchNotice, type ForecastResearchPreview } from '../lib/format.ts';
 import { matchesLeaderQuery } from '../lib/leaderSearch.ts';
+import { beijingDayBounds, publicationDate } from '../lib/publicationWindow.ts';
 import { localizeDomain, useLanguage } from '../context/LanguageContext.tsx';
 import { useAuth } from '../context/AuthContext.tsx';
 import { useResearchWorkspace } from '../context/ResearchWorkspaceContext.tsx';
@@ -42,8 +43,9 @@ interface DailyBriefingPanelProps {
 
 type BriefingTab = 'overview' | 'calendar' | 'conflicts' | 'heat';
 
-const LAST_READ_KEY = 'bigold_briefing_last_read_v1';
+const READ_IDS_PREFIX = 'bigold_briefing_read_items_v2:';
 const PANEL_EXPANDED_KEY = 'bigold_briefing_expanded_v1';
+const UNREAD_PREVIEW_SIZE = 6;
 
 const BRIDGE_STAGE_LABELS: Record<BridgeStage, string> = {
   theoretical: '理论突破',
@@ -52,17 +54,49 @@ const BRIDGE_STAGE_LABELS: Record<BridgeStage, string> = {
   mass_deployment: '规模化部署',
 };
 
-function readInitialLastRead(): string | null {
+type ReadBriefingIds = Record<string, string>;
+
+function loadReadIds(storageKey: string): ReadBriefingIds {
   try {
-    const val = localStorage.getItem(LAST_READ_KEY);
-    if (val && !Number.isNaN(Date.parse(val))) return val;
-    // First-time visitor: set 1 day ago to align with the daily 24h publication window
-    const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-    localStorage.setItem(LAST_READ_KEY, oneDayAgo);
-    return oneDayAgo;
+    const stored: unknown = JSON.parse(localStorage.getItem(storageKey) ?? '{}');
+    if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return {};
+    return Object.fromEntries(Object.entries(stored).filter(([, day]) => typeof day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(day)));
   } catch {
-    return null;
+    return {};
   }
+}
+
+function BriefingCrawlStatus({ crawl, replay }: { crawl: DailyBriefingResponse['crawlSummary']; replay: boolean }) {
+  const { t } = useLanguage();
+  if (!crawl) return <span className="text-[11px] text-slate-500">{t('采集状态暂不可用', 'Crawl status unavailable')}</span>;
+  const day = replay ? '当日' : '本日';
+  const run = crawl.scheduledRun;
+  let outcome: string;
+  switch (run?.status) {
+    case 'running': outcome = t(`${day}定时采集进行中`, 'Scheduled crawl in progress'); break;
+    case 'failed': outcome = t(`${day}定时采集失败`, 'Scheduled crawl failed'); break;
+    case 'interrupted': outcome = t(`${day}定时采集中断`, 'Scheduled crawl interrupted'); break;
+    case 'completed':
+      outcome = run.leadersFailed > 0
+        ? t(`${day}定时采集部分失败（${run.leadersFailed} 位人物）`, `Scheduled crawl partially failed (${run.leadersFailed} people)`)
+        : run.itemsPublished > 0
+          ? t(`${day}定时采集完成，本轮发布 ${run.itemsPublished} 条`, `Scheduled crawl complete (${run.itemsPublished} published)`)
+          : t(`${day}定时采集完成，本轮无新增`, 'Scheduled crawl complete (no new publications)');
+      break;
+    default: outcome = run
+      ? t(`${day}定时采集状态未知`, 'Scheduled crawl status unknown')
+      : t(`${day}没有定时采集记录`, 'No scheduled crawl recorded for this date');
+  }
+  const hour = String(crawl.scheduleHourUtc8).padStart(2, '0');
+  return (
+    <div className="flex flex-wrap gap-x-2.5 gap-y-1 text-[11px] text-slate-500 dark:text-slate-400">
+      {!replay && <span>{crawl.enabled ? t(`每日 ${hour}:00 定时采集`, `Scheduled daily at ${hour}:00 UTC+8`) : t('定时采集已暂停', 'Scheduled crawl paused')}</span>}
+      <span className={run?.status === 'failed' || run?.status === 'interrupted' || (run?.leadersFailed ?? 0) > 0 ? 'text-amber-700 dark:text-amber-400' : ''}>{outcome}</span>
+      {crawl.lastPublishedAt && (
+        <span>{t('全站最近自动发布：', 'Last automatic publication: ')}<time dateTime={crawl.lastPublishedAt}>{publicationDate(new Date(crawl.lastPublishedAt))}</time></span>
+      )}
+    </div>
+  );
 }
 
 export function DailyBriefingPanel({
@@ -95,7 +129,10 @@ export function DailyBriefingPanel({
   });
   const [activeTab, setActiveTab] = useState<BriefingTab>('overview');
   const [selectedDate, setSelectedDate] = useState<string>('');
-  const [lastReadAt, setLastReadAt] = useState<string | null>(() => readInitialLastRead());
+  const [expandedUnreadKey, setExpandedUnreadKey] = useState<string | null>(null);
+  const [readReceipt, setReadReceipt] = useState<{ key: string; ids: ReadBriefingIds } | null>(null);
+  const readKey = `${READ_IDS_PREFIX}${user ? `account:${user.uid}` : 'guest'}`;
+  const readIds = useMemo(() => readReceipt?.key === readKey ? readReceipt.ids : loadReadIds(readKey), [readReceipt, readKey]);
   const [editingWatchlist, setEditingWatchlist] = useState(false);
   const [watchlistSearch, setWatchlistSearch] = useState('');
 
@@ -103,11 +140,11 @@ export function DailyBriefingPanel({
   const briefingUrl = useMemo(() => {
     const params = new URLSearchParams({ scope: 'explicit' });
     if (selectedDate) params.set('date', selectedDate);
-    if (lastReadAt && !selectedDate) params.set('since', lastReadAt);
+    else params.set('unread', 'recent');
     if (followedLeaderIds.length > 0) params.set('leaderIds', followedLeaderIds.join(','));
     if (followedDomains.length > 0) params.set('domains', followedDomains.join(','));
     return `/api/daily-briefing?${params}`;
-  }, [selectedDate, lastReadAt, followedLeaderIds, followedDomains]);
+  }, [selectedDate, followedLeaderIds, followedDomains]);
   const requestKey = JSON.stringify([scopeKey, briefingUrl]);
   const [loaded, setLoaded] = useState<{
     key: string; result?: DailyBriefingResponse; error?: string;
@@ -123,10 +160,15 @@ export function DailyBriefingPanel({
   const current = loaded?.key === requestKey ? loaded : null;
   const aiKey = current?.result && JSON.stringify([scopeKey, current.result.date]);
   const currentAi = aiRequest?.key === aiKey ? aiRequest : null;
+  const unreadItems = current?.result?.newItems.filter(item => !Object.hasOwn(readIds, item.id)) ?? [];
   const data = current?.result
-    ? { ...current.result, aiSnapshot: currentAi?.snapshot ?? current.result.aiSnapshot }
+    ? { ...current.result, newItems: unreadItems, unreadCount: unreadItems.length, aiSnapshot: currentAi?.snapshot ?? current.result.aiSnapshot }
     : null;
   const error = current?.error;
+  const hasUnread = !selectedDate && unreadItems.length > 0;
+  const unreadExpanded = expandedUnreadKey === requestKey;
+  const unreadNeedsExpansion = hasUnread && unreadItems.length > UNREAD_PREVIEW_SIZE;
+  const canMarkRead = hasUnread && watchlistLoaded && activeTab === 'overview' && expanded && (!unreadNeedsExpansion || unreadExpanded);
   const aiGenerating = Boolean(aiRequest?.pending);
   const aiError = currentAi?.error;
 
@@ -162,13 +204,19 @@ export function DailyBriefingPanel({
   };
 
   const handleMarkAllRead = () => {
-    const nowIso = new Date().toISOString();
+    if (!data || !canMarkRead) return;
+    const cutoff = publicationDate(new Date(beijingDayBounds(data.date).start.getTime() - 86_400_000));
+    const previous = { ...loadReadIds(readKey), ...readIds };
+    const ids = Object.fromEntries([
+      ...Object.entries(previous).filter(([, day]) => day >= cutoff),
+      ...data.newItems.map(item => [item.id, data.date]),
+    ]);
     try {
-      localStorage.setItem(LAST_READ_KEY, nowIso);
+      localStorage.setItem(readKey, JSON.stringify(ids));
     } catch {
-      // Ignore storage errors
+      // The current session can still retain the receipt if storage is unavailable.
     }
-    setLastReadAt(nowIso);
+    setReadReceipt({ key: readKey, ids });
   };
 
   const handleGenerateAiBriefing = async () => {
@@ -263,20 +311,6 @@ export function DailyBriefingPanel({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {data && data.unreadCount > 0 && !selectedDate && (
-            <button
-              type="button"
-              onClick={handleMarkAllRead}
-              className="h-7 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#11141B] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
-            >
-              <CheckCheck className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-              {t('全部标为已读', 'Mark read')}
-              <span className="font-mono tabular-nums text-blue-700 dark:text-blue-400">
-                {data.unreadCount}
-              </span>
-            </button>
-          )}
-
           <button
             type="button"
             onClick={() => setEditingWatchlist((v) => !v)}
@@ -641,48 +675,21 @@ export function DailyBriefingPanel({
                   <div className="px-5 py-4 space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                       <span className="font-semibold text-slate-800 dark:text-slate-200">
-                        {data.newItems.length > 0 && !selectedDate
+                        {hasUnread
                           ? t(
-                              `近 1 天新发布未读重点（${data.newItems.length} 条 · 仅限昨日至今日发布）`,
-                              `Unread Published in Last 24h (${data.newItems.length})`
+                              `近 1 天新发布未读（${data.newItems.length} 条 · 仅限昨日至今日发布）`,
+                              `Unread published statements (${data.newItems.length})`
                             )
                           : t(
-                              `近 1 天新发布公开发言（${data.recentHighlights.length} 条 · 昨日至今日）`,
-                              `Published in Last 24h (${data.recentHighlights.length})`
+                              `近 1 天新发布公开发言（${data.recentHighlights.length} 条）`,
+                              `Recently published statements (${data.recentHighlights.length})`
                             )}
                       </span>
-                      <span className="text-[11px] font-mono tabular-nums text-slate-400">
-                        {data.crawlSummary.enabled
-                          ? t(
-                              `每日 ${String(data.crawlSummary.scheduleHourUtc8).padStart(2, '0')}:00 抓取即更新`,
-                              `Auto-crawl daily ${String(data.crawlSummary.scheduleHourUtc8).padStart(2, '0')}:00 UTC+8`
-                            )
-                          : t('定时巡检已暂停', 'Auto-crawl paused')}
-                        {data.crawlSummary.lastRunStatus === 'failed'
-                          ? ` · ${data.crawlSummary.enabled
-                              ? t('最近一次采集失败，正在重试', 'Last crawl failed, retrying')
-                              : t('最近一次采集失败', 'Last crawl failed')}`
-                          : (data.crawlSummary.lastRunFailedLeaders ?? 0) > 0
-                            ? ` · ${t(
-                                `${data.crawlSummary.lastRunFailedLeaders} 位人物采集失败`,
-                                `${data.crawlSummary.lastRunFailedLeaders} leaders failed`
-                              )}`
-                            : data.crawlSummary.lastPublishedAt
-                              ? ` · ${t('最近更新', 'Updated')} ${formatDateShort(data.crawlSummary.lastPublishedAt)}`
-                              : data.crawlSummary.lastRunAt
-                                ? ` · ${t('最近巡检', 'Last')} ${formatDateShort(data.crawlSummary.lastRunAt)}${t(
-                                    '（暂无新增）',
-                                    ' (no new items)'
-                                  )}`
-                                : ''}
-                      </span>
                     </div>
+                    <BriefingCrawlStatus crawl={data.crawlSummary} replay={Boolean(selectedDate)} />
 
                     {(() => {
-                      const displayItems =
-                        data.newItems.length > 0 && !selectedDate
-                          ? data.newItems
-                          : data.recentHighlights;
+                      const displayItems = hasUnread ? data.newItems : data.recentHighlights;
                       if (displayItems.length === 0) {
                         return (
                           <div className="rounded-md border border-dashed border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/30 px-4 py-4 text-xs text-slate-500 dark:text-slate-400">
@@ -694,8 +701,8 @@ export function DailyBriefingPanel({
                         );
                       }
                       return (
-                        <div className="divide-y divide-slate-200/70 dark:divide-slate-800/80">
-                          {displayItems.slice(0, 6).map((vp) => (
+                        <div id={hasUnread ? 'daily-briefing-unread-list' : undefined} className="divide-y divide-slate-200/70 dark:divide-slate-800/80">
+                          {(hasUnread && unreadExpanded ? displayItems : displayItems.slice(0, UNREAD_PREVIEW_SIZE)).map((vp) => (
                             <div
                               key={vp.id}
                               className="py-2.5 first:pt-0 last:pb-0 flex items-start justify-between gap-3"
@@ -716,7 +723,7 @@ export function DailyBriefingPanel({
                                   <span className="font-mono tabular-nums">
                                     {vp.sourcePublishedDate || formatDateShort(vp.publishedAt)}
                                   </span>
-                                  {data.newItems.some((n) => n.id === vp.id) && !selectedDate && (
+                                  {hasUnread && (
                                     <>
                                       <span aria-hidden="true">·</span>
                                       <span className="font-medium text-blue-700 dark:text-blue-400">
@@ -745,6 +752,24 @@ export function DailyBriefingPanel({
                         </div>
                       );
                     })()}
+                    {hasUnread && (
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        {unreadNeedsExpansion && (
+                          <button type="button" aria-controls="daily-briefing-unread-list" aria-expanded={unreadExpanded}
+                            onClick={() => setExpandedUnreadKey(unreadExpanded ? null : requestKey)}
+                            className="h-8 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800">
+                            {unreadExpanded ? t('收起未读列表', 'Collapse unread list') : t(`展开全部 ${data.newItems.length} 条未读`, `Show all ${data.newItems.length} unread`)}
+                          </button>
+                        )}
+                        {canMarkRead && (
+                          <button type="button" onClick={handleMarkAllRead}
+                            className="h-8 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800">
+                            <CheckCheck aria-hidden="true" className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                            {t('全部标为已读', 'Mark all shown as read')}
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
                 </div>
               )}

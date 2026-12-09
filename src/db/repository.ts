@@ -1,7 +1,8 @@
-import { and, asc, count, desc, eq, gt, gte, inArray, like, lt, lte, ne, or, sql } from 'drizzle-orm';
+import { and, asc, count, desc, eq, gte, inArray, like, lt, lte, ne, or, sql } from 'drizzle-orm';
 import { db, sourceIngestionLock } from './index.ts';
 import {
   atomicViewpoints,
+  autoCrawlCandidates,
   autoCrawlRuns,
   leaderChatMessages,
   leaders,
@@ -36,7 +37,8 @@ import { publicEvidenceUrl, manualPublicSourceUrl, sourceKey } from '../lib/sour
 import { compareCredibilityRates, credibilityRates } from '../lib/credibility.ts';
 import { dateDetailsError, sameDateDetails, type DateDetails } from '../lib/viewpointDates.ts';
 import { rememberSeedQuoteKey } from '../lib/viewpointSeedIdentity.ts';
-import { publicationDate, publicationWindow } from '../lib/publicationWindow.ts';
+import { beijingDayBounds, publicationDate, publicationWindow } from '../lib/publicationWindow.ts';
+import { selectBriefingUnread } from '../lib/briefingUnread.ts';
 import { hasReviewEvidence } from '../lib/format.ts';
 import {
   buildForecastTimeline,
@@ -487,21 +489,23 @@ function viewpointsCacheKey(
   });
 }
 
-async function readViewpoints(filters: ViewpointFilters, pagination?: { limit: number; offset: number }): Promise<{ viewpoints: ViewpointRecord[]; total: number }> {
+async function readViewpoints(filters: ViewpointFilters, pagination?: { limit: number; offset: number }): Promise<{ viewpoints: ViewpointRecord[]; total: number; readStartedAt: string }> {
   await ensureDatabaseSeeded();
   const { verification, ...scope } = filters;
   const asOf = verification ? currentForecastAsOf() : '';
   const key = `vps:${asOf}:${viewpointsCacheKey(filters, pagination)}`;
   return cachedPublicRead(key, async () => {
+    const readStartedAt = new Date().toISOString();
     if (verification) {
-      if (scope.viewpointType && !['all', 'prediction'].includes(scope.viewpointType)) return { viewpoints: [], total: 0 };
+      if (scope.viewpointType && !['all', 'prediction'].includes(scope.viewpointType)) return { viewpoints: [], total: 0, readStartedAt };
       // The effective outcome can be from an archived, editorially verified review.
       // Filter the cached prediction scope before slicing so totals and pages agree with the cards.
-      const { viewpoints } = await readViewpoints({ ...scope, viewpointType: 'prediction' });
-      const matches = viewpoints.filter(v => matchesForecastReviewFilter(v, verification, asOf));
+      const source = await readViewpoints({ ...scope, viewpointType: 'prediction' });
+      const matches = source.viewpoints.filter(v => matchesForecastReviewFilter(v, verification, asOf));
       return {
         viewpoints: pagination ? matches.slice(pagination.offset, pagination.offset + pagination.limit) : matches,
         total: matches.length,
+        readStartedAt: source.readStartedAt,
       };
     }
     const condition = viewpointQuery(filters);
@@ -521,7 +525,7 @@ async function readViewpoints(filters: ViewpointFilters, pagination?: { limit: n
       .orderBy(...order);
     if (!pagination) {
       const rows = await query;
-      return { viewpoints: rows.map(toViewpointRecord), total: rows.length };
+      return { viewpoints: rows.map(toViewpointRecord), total: rows.length, readStartedAt };
     }
     const [rows, [result]] = await Promise.all([
       query.limit(pagination.limit).offset(pagination.offset),
@@ -530,7 +534,7 @@ async function readViewpoints(filters: ViewpointFilters, pagination?: { limit: n
         .leftJoin(rawContents, eq(atomicViewpoints.rawContentId, rawContents.id))
         .where(condition),
     ]);
-    return { viewpoints: rows.map(toViewpointRecord), total: result.total };
+    return { viewpoints: rows.map(toViewpointRecord), total: result.total, readStartedAt };
   });
 }
 
@@ -538,8 +542,9 @@ export async function listViewpoints(filters: ViewpointFilters): Promise<Viewpoi
   return (await readViewpoints(filters)).viewpoints;
 }
 
-export function listViewpointPage(filters: ViewpointFilters, limit: number, offset: number) {
-  return readViewpoints(filters, { limit, offset });
+export async function listViewpointPage(filters: ViewpointFilters, limit: number, offset: number) {
+  const { viewpoints, total } = await readViewpoints(filters, { limit, offset });
+  return { viewpoints, total };
 }
 
 export async function listViewpointReviewDrafts(): Promise<ViewpointRecord[]> {
@@ -754,28 +759,33 @@ export async function getPkComparison(params: {
 }): Promise<PkComparisonResponse | null> {
   try {
     await ensureDatabaseSeeded();
-    const allLeaders = await listLeaders();
-    const leaderA = allLeaders.find((l) => l.id === params.leaderAId);
-    const leaderB = allLeaders.find((l) => l.id === params.leaderBId);
-    if (!leaderA || !leaderB) return null;
-
     const filterDomain = params.domainTag && params.domainTag !== 'all' ? params.domainTag : null;
-    const viewpointsA = await listViewpoints({
-      leaderIds: [leaderA.id],
-      domainTag: filterDomain,
-    });
-    const viewpointsB = await listViewpoints({
-      leaderIds: [leaderB.id],
-      domainTag: filterDomain,
-    });
+    const cacheKey = `pk:${params.leaderAId}:${params.leaderBId}:${filterDomain ?? 'all'}`;
+    return await cachedPublicRead(cacheKey, async () => {
+      const allLeaders = await listLeaders();
+      const leaderA = allLeaders.find((l) => l.id === params.leaderAId);
+      const leaderB = allLeaders.find((l) => l.id === params.leaderBId);
+      if (!leaderA || !leaderB) return null;
 
-    return {
-      domainTag: (filterDomain ?? 'all') as DomainTag | 'all',
-      leaderA,
-      leaderB,
-      viewpointsA,
-      viewpointsB,
-    };
+      const [viewpointsA, viewpointsB] = await Promise.all([
+        listViewpoints({
+          leaderIds: [leaderA.id],
+          domainTag: filterDomain,
+        }),
+        listViewpoints({
+          leaderIds: [leaderB.id],
+          domainTag: filterDomain,
+        }),
+      ]);
+
+      return {
+        domainTag: (filterDomain ?? 'all') as DomainTag | 'all',
+        leaderA,
+        leaderB,
+        viewpointsA,
+        viewpointsB,
+      };
+    });
   } catch (error) {
     console.error('getPkComparison failed:', error);
     throw new Error('加载双人 PK 对比失败。', { cause: error });
@@ -2077,19 +2087,51 @@ function detectConflictPairs(vps: ViewpointRecord[], maxPairs = 4): DailyConflic
   return scoredPairs.slice(0, maxPairs).map((x) => x.pair);
 }
 
+async function dailyBriefingCrawlSummary(date: string): Promise<DailyBriefingResponse['crawlSummary']> {
+  const { start, end } = beijingDayBounds(date);
+  try {
+    const [[configRow], [scheduledRun], [latestPublication]] = await Promise.all([
+      db.select({ value: systemSettings.value }).from(systemSettings)
+        .where(eq(systemSettings.key, 'auto_crawl_config')).limit(1),
+      db.select({
+        status: autoCrawlRuns.status,
+        itemsPublished: autoCrawlRuns.itemsPublished,
+        leadersFailed: autoCrawlRuns.leadersFailed,
+      }).from(autoCrawlRuns).where(and(
+        eq(autoCrawlRuns.trigger, 'scheduled'),
+        gte(autoCrawlRuns.startedAt, start), lt(autoCrawlRuns.startedAt, end),
+      )).orderBy(desc(autoCrawlRuns.startedAt), desc(autoCrawlRuns.id)).limit(1),
+      // Use the recorded publication time, not when the crawl happened to finish.
+      db.select({ publishedAt: autoCrawlCandidates.reviewedAt }).from(autoCrawlCandidates).where(and(
+        eq(autoCrawlCandidates.status, 'auto_published'), lt(autoCrawlCandidates.reviewedAt, end),
+      )).orderBy(desc(autoCrawlCandidates.reviewedAt)).limit(1),
+    ]);
+    const config = configRow ? JSON.parse(configRow.value) as { enabled?: unknown; scheduleHourUtc8?: unknown } : {};
+    const hour = config.scheduleHourUtc8;
+    return {
+      enabled: config.enabled !== false,
+      scheduleHourUtc8: typeof hour === 'number' && Number.isInteger(hour) && hour >= 0 && hour <= 23 ? hour : 8,
+      scheduledRun: scheduledRun ?? null,
+      lastPublishedAt: latestPublication?.publishedAt?.toISOString() ?? null,
+    };
+  } catch {
+    return null; // A read failure is not evidence that there was no run.
+  }
+}
+
 export async function buildDailyBriefing(params: {
   date?: string;
   since?: string;
+  includeRecentUnread?: boolean;
   leaderIds?: string[];
   domains?: DomainTag[];
 }): Promise<DailyBriefingResponse> {
   try {
     await ensureDatabaseSeeded();
     const today = publicationDate(new Date());
-    const targetDate =
-      params.date && /^\d{4}-\d{2}-\d{2}$/.test(params.date) && params.date <= today
-        ? params.date
-        : today;
+    const { start } = beijingDayBounds(params.date ?? today);
+    const targetDate = params.date && Number.isFinite(start.getTime()) && params.date <= today && publicationDate(start) === params.date
+      ? params.date : today;
 
     const leaderIdsSorted = params.leaderIds?.length ? [...params.leaderIds].sort() : null;
     const domainsSorted = params.domains?.length ? [...params.domains].sort() : null;
@@ -2101,44 +2143,15 @@ export async function buildDailyBriefing(params: {
     })}`;
 
     const core = await cachedPublicRead(cacheKey, async () => {
-      const [allVps, bridges, savedSnapshot, savedDates, crawlConfigRow, latestRunRow, latestPublishedRow] =
-        await Promise.all([
-          listViewpoints({}),
-          listPaperProductBridges({}),
-          isDefaultScope ? getSavedDailyBriefingSnapshot(targetDate) : Promise.resolve(null),
-          listSavedDailyBriefingDates(10),
-          db
-            .select({ value: systemSettings.value })
-            .from(systemSettings)
-            .where(eq(systemSettings.key, 'auto_crawl_config'))
-            .limit(1)
-            .then((r) => r[0] ?? null)
-            .catch(() => null),
-          db
-            .select({
-              status: autoCrawlRuns.status,
-              finishedAt: autoCrawlRuns.finishedAt,
-              startedAt: autoCrawlRuns.startedAt,
-              itemsPublished: autoCrawlRuns.itemsPublished,
-              leadersFailed: autoCrawlRuns.leadersFailed,
-            })
-            .from(autoCrawlRuns)
-            .orderBy(desc(autoCrawlRuns.startedAt))
-            .limit(1)
-            .then((r) => r[0] ?? null)
-            .catch(() => null),
-          db
-            .select({
-              finishedAt: autoCrawlRuns.finishedAt,
-              startedAt: autoCrawlRuns.startedAt,
-            })
-            .from(autoCrawlRuns)
-            .where(and(eq(autoCrawlRuns.status, 'completed'), gt(autoCrawlRuns.itemsPublished, 0)))
-            .orderBy(desc(autoCrawlRuns.startedAt))
-            .limit(1)
-            .then((r) => r[0] ?? null)
-            .catch(() => null),
-        ]);
+      // An existing viewpoints cache hit keeps its own cutoff; this response cannot
+      // acknowledge a newer time range than the viewpoint list actually read.
+      const [{ viewpoints: allVps, readStartedAt: generatedAt }, bridges, savedSnapshot, savedDates, crawlSummary] = await Promise.all([
+        readViewpoints({}),
+        listPaperProductBridges({}),
+        isDefaultScope ? getSavedDailyBriefingSnapshot(targetDate) : Promise.resolve(null),
+        listSavedDailyBriefingDates(10),
+        dailyBriefingCrawlSummary(targetDate),
+      ]);
 
       const leaderSet = leaderIdsSorted ? new Set(leaderIdsSorted) : null;
       const domainSet = domainsSorted ? new Set(domainsSorted) : null;
@@ -2314,24 +2327,6 @@ export async function buildDailyBriefing(params: {
         ),
       ].slice(0, 4);
 
-      // Crawl summary (factual read-only)
-      let crawlEnabled = true;
-      let scheduleHourUtc8 = 8;
-      if (crawlConfigRow?.value) {
-        try {
-          const parsedCfg = JSON.parse(crawlConfigRow.value) as {
-            enabled?: boolean;
-            scheduleHourUtc8?: number;
-          };
-          if (typeof parsedCfg.enabled === 'boolean') crawlEnabled = parsedCfg.enabled;
-          if (typeof parsedCfg.scheduleHourUtc8 === 'number') {
-            scheduleHourUtc8 = parsedCfg.scheduleHourUtc8;
-          }
-        } catch {
-          // Ignore malformed config
-        }
-      }
-
       // Historical replay dates: today + saved AI snapshot dates + recent active viewpoint dates
       const recentActiveDates: string[] = [];
       for (const vp of allVps) {
@@ -2355,7 +2350,7 @@ export async function buildDailyBriefing(params: {
         verifiedAsOf,
         response: {
           date: targetDate,
-          generatedAt: new Date().toISOString(),
+          generatedAt,
           timeZone: 'Asia/Shanghai',
           scopeSummary,
           aiAvailable: false,
@@ -2385,42 +2380,19 @@ export async function buildDailyBriefing(params: {
             commercialSignal: b.commercialSignal,
             paperViewpoint: b.paperViewpoint,
           })),
-          crawlSummary: {
-            enabled: crawlEnabled,
-            scheduleHourUtc8,
-            lastRunAt: latestRunRow?.finishedAt
-              ? latestRunRow.finishedAt.toISOString()
-              : latestRunRow?.startedAt
-                ? latestRunRow.startedAt.toISOString()
-                : null,
-            lastRunPublished: latestRunRow?.itemsPublished ?? 0,
-            lastRunStatus: latestRunRow?.status ?? null,
-            lastRunFailedLeaders: latestRunRow?.leadersFailed ?? 0,
-            lastPublishedAt: latestPublishedRow?.finishedAt
-              ? latestPublishedRow.finishedAt.toISOString()
-              : latestPublishedRow?.startedAt
-                ? latestPublishedRow.startedAt.toISOString()
-                : null,
-          },
+          crawlSummary,
         } satisfies DailyBriefingResponse,
       };
     });
 
-    // Compute per-visitor unread items strictly within the last 1 day of original publication
-    // so historical backfills inserted today never pollute daily updates.
-    let newItems: ViewpointRecord[] = [];
-    if (params.since && !Number.isNaN(Date.parse(params.since))) {
-      const sinceMs = Date.parse(params.since);
-      const sinceDate = publicationDate(new Date(sinceMs));
-      const cutoff24h = shiftCalendarDay(targetDate, -1);
-      newItems = core.verifiedAsOf
-        .filter((v) => {
-          const pubDate = effectiveDateKey(v);
-          if (pubDate < cutoff24h) return false;
-          return pubDate > sinceDate || Date.parse(v.createdAt) > sinceMs;
-        })
-        .slice(0, 12);
-    }
+    // Older clients may still send a timestamp. Current clients get the recent IDs and mark only
+    // the entries actually shown, even if later rows committed with an older transaction timestamp.
+    const newItems = selectBriefingUnread(core.verifiedAsOf, effectiveDateKey, {
+      since: params.since,
+      oldestPublicationDate: shiftCalendarDay(targetDate, -1),
+      generatedAt: core.response.generatedAt,
+      includeRecent: params.includeRecentUnread && targetDate === today,
+    });
 
     return {
       ...core.response,

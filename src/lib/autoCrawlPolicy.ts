@@ -76,20 +76,22 @@ export function summarizeRunOutcome(input: {
   targeted: number;
   scanned: number;
   failed: number;
+  saved?: number;
 }): { status: 'completed' | 'failed'; errorMessage: string | null } {
   if (input.targeted <= 0) {
     return { status: 'failed', errorMessage: '本轮没有可采集的人物，请检查人物库或指定的采集范围。' };
   }
   if (input.scanned <= 0) {
+    const saved = input.saved ? `；已保存 ${input.saved} 条已发布或待核验结果` : '';
     return {
       status: 'failed',
-      errorMessage: `全部 ${input.failed || input.targeted} 位人物检索失败，本轮没有取到任何数据，请查看下方人物明细。`,
+      errorMessage: `本轮 ${input.targeted} 位人物均未完成采集${saved}，请查看人物明细。`,
     };
   }
   if (input.failed > 0) {
     return {
       status: 'completed',
-      errorMessage: `${input.failed}/${input.targeted} 位人物检索失败，本轮结果不完整，失败人物会在下一轮重新采集。`,
+      errorMessage: `${input.failed}/${input.targeted} 位人物采集未完成，本轮结果不完整，请查看人物明细。`,
     };
   }
   return { status: 'completed', errorMessage: null };

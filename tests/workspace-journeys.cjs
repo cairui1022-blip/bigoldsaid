@@ -20,7 +20,7 @@ const bookKey = 'listen_leaders_guest_notebooks_v1';
 const earlierId = '/api/viewpoints/earlier-fixture';
 const vpUrl = `/api/viewpoints/${vp.id}`;
 const snapshot = { date: dates[0], headline: '原范围的 AI 晨报', bullets: ['原范围样本'], watchItem: '', generatedAt: now, sourceCount: 1 };
-const brief = (date = dates[0], domains = '', crawl = {}) => ({ date, generatedAt: now, timeZone: 'Asia/Shanghai', scopeSummary: `简报范围 ${date} ${domains}`.trim(), availableDates: dates, aiAvailable: true, aiSnapshot: null, unreadCount: 0, recent24hCount: 0, recent72hCount: 0, newItems: [], recentHighlights: [], forecastCalendar: { upcoming30d: [], upcoming30dTotal: 0, overdueUnverified: [], overdueUnverifiedTotal: 0, recentlyVerified: [] }, conflictRadar: [], stanceShifts: [{ leaderId: leader.id, leaderName: leader.name, domainTag: domain, earlierYear: 2025, laterYear: 2026, earlierViewpointId: 'earlier-fixture', earlierSummary: 'Earlier stance', laterSummary: 'Later stance', viewpointId: vp.id, shiftAnalysis: '' }], domainHeat: [], bridgeAlerts: [], crawlSummary: { enabled: true, scheduleHourUtc8: 8, lastRunAt: now, lastRunPublished: 2, lastRunStatus: 'completed', lastRunFailedLeaders: 0, lastPublishedAt: now, ...crawl } });
+const brief = (date = dates[0], domains = '', crawl = {}) => ({ date, generatedAt: now, timeZone: 'Asia/Shanghai', scopeSummary: `简报范围 ${date} ${domains}`.trim(), availableDates: dates, aiAvailable: true, aiSnapshot: null, unreadCount: 0, recent24hCount: 0, recent72hCount: 0, newItems: [], recentHighlights: [], forecastCalendar: { upcoming30d: [], upcoming30dTotal: 0, overdueUnverified: [], overdueUnverifiedTotal: 0, recentlyVerified: [] }, conflictRadar: [], stanceShifts: [{ leaderId: leader.id, leaderName: leader.name, domainTag: domain, earlierYear: 2025, laterYear: 2026, earlierViewpointId: 'earlier-fixture', earlierSummary: 'Earlier stance', laterSummary: 'Later stance', viewpointId: vp.id, shiftAnalysis: '' }], domainHeat: [], bridgeAlerts: [], crawlSummary: { enabled: true, scheduleHourUtc8: 8, scheduledRun: { status: 'completed', itemsPublished: 2, leadersFailed: 0 }, lastPublishedAt: now, ...crawl } });
 const full = { ...vp, source: { ...vp.source, rawText: `Before. ${vp.evidenceQuote} After.` } };
 const show = (page, s) => page.getByText(s, { exact: true }).waitFor();
 const button = (page, name) => page.getByRole('button', { name, exact: true });
@@ -425,49 +425,299 @@ journey('feed corrects page number when the total shrinks', async page => {
   return ok(route, { viewpoints: [vp], total: feedTotal });
 } });
 
-journey('home briefing surfaces a failed crawl instead of pretending data is fresh', async page => {
-  await page.goto(origin, { waitUntil: 'domcontentloaded' });
-  await show(page, '每日 08:00 抓取即更新 · 最近一次采集失败，正在重试');
-}, { '/api/daily-briefing': (route, url) => ok(route, brief(url.searchParams.get('date') || undefined, '', { lastRunStatus: 'failed', lastRunPublished: 0, lastPublishedAt: null })) });
-
-journey('a paused crawler reports the failure without promising a retry', async page => {
-  await page.goto(origin, { waitUntil: 'domcontentloaded' });
-  await show(page, '定时巡检已暂停 · 最近一次采集失败');
+journey('the briefing separates the selected day’s scheduled outcome from the most recent publication', async page => {
+  await home(page);
+  await show(page, '本日定时采集失败');
+  await show(page, '全站最近自动发布：2026-12-07');
   assert.equal(await page.getByText('正在重试', { exact: false }).count(), 0);
-}, { '/api/daily-briefing': (route, url) => ok(route, brief(url.searchParams.get('date') || undefined, '', { enabled: false, lastRunStatus: 'failed', lastRunPublished: 0, lastPublishedAt: null })) });
+  const picker = page.getByLabel('选择早报日期');
+  await picker.selectOption(dates[1]);
+  await show(page, '当日定时采集完成，本轮无新增');
+  await show(page, '全站最近自动发布：2026-12-05');
+  assert.equal(await page.getByText('每日 08:00 定时采集', { exact: true }).count(), 0);
+  await picker.selectOption(dates[2]);
+  await show(page, '当日没有定时采集记录');
+  assert.equal(await page.getByText('全站最近自动发布：2026-12-07', { exact: true }).count(), 0);
+}, { '/api/daily-briefing': (route, url) => {
+  const date = url.searchParams.get('date') || dates[0];
+  const states = {
+    [dates[0]]: { scheduledRun: { status: 'failed', itemsPublished: 0, leadersFailed: 3 } },
+    [dates[1]]: { scheduledRun: { status: 'completed', itemsPublished: 0, leadersFailed: 0 }, lastPublishedAt: '2026-12-05T09:00:00+08:00' },
+    [dates[2]]: { scheduledRun: null, lastPublishedAt: null },
+  };
+  return ok(route, brief(date, '', states[date]));
+} });
+
+journey('a paused crawler reports failure without promising a retry', async page => {
+  await home(page);
+  await show(page, '定时采集已暂停');
+  await show(page, '本日定时采集失败');
+  assert.equal(await page.getByText('正在重试', { exact: false }).count(), 0);
+}, { '/api/daily-briefing': (route, url) => ok(route, brief(url.searchParams.get('date') || undefined, '', { enabled: false, scheduledRun: { status: 'failed', itemsPublished: 0, leadersFailed: 1 }, lastPublishedAt: null })) });
+
+const unreadItems = Array.from({ length: 13 }, (_, i) => ({ ...vp, id: `unread-${i+1}`, summary: `未读样本 ${i+1}` }));
+const lateUnread = { ...vp, id: 'unread-late', createdAt: '2026-12-07T00:59:00.000Z', summary: '晚提交的未读观点' };
+let latePublished = false;
+journey('expanding and acknowledging a briefing does not mark an unseen late commit as read', async page => {
+  await page.addInitScript(() => {
+    const key = 'bigold_briefing_last_read_v1';
+    if (!localStorage.getItem(key)) localStorage.setItem(key, '2026-12-06T13:00:00.000Z');
+  });
+  await home(page);
+  await button(page, '未读样本 6').waitFor();
+  assert.equal(await button(page, '未读样本 7').isVisible(), false);
+  assert.equal(await page.getByRole('button', { name: /全部标为已读/ }).isVisible(), false);
+  await button(page, '展开全部 13 条未读').click();
+  await button(page, '未读样本 13').waitFor();
+  await button(page, '全部标为已读').click();
+  await button(page, '全部标为已读').waitFor({ state: 'hidden' });
+  latePublished = true;
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await button(page, '晚提交的未读观点').waitFor();
+  assert.equal(await button(page, '未读样本 1').count(), 0, 'only the visible IDs were saved and stay read after reload');
+}, { '/api/daily-briefing': (route, url) => {
+  // Emulate the old API's cursor: the later commit predates the timestamp advanced by the client.
+  const markedByTime = url.searchParams.get('since') === '2026-12-07T01:00:00.000Z';
+  const items = markedByTime ? [] : latePublished ? [lateUnread, ...unreadItems] : unreadItems;
+  return ok(route, { ...brief(), newItems: items, unreadCount: items.length });
+} });
+
+journey('a failed notebook load is not an empty library and has a working retry', async page => {
+  await home(page);
+  await signIn(page);
+  await button(page, '个人研报本').click();
+  const alert = page.getByRole('alert').filter({ hasText: '云端研报加载失败' });
+  await alert.waitFor();
+  assert.equal(await page.getByText(/暂无研报主题/).count(), 0);
+  await alert.getByRole('button', { name: '重试加载研报' }).click();
+  await page.getByRole('button', { name: /云端研报本样本/ }).waitFor();
+  await alert.waitFor({ state: 'hidden' });
+}, { '/api/notebooks': (() => { let reads = 0; return route => ++reads === 1 ? fail(route, '模拟研报失败') : ok(route, { notebooks: [notebook] }); })() });
+
+journey('a legacy unauthenticated notebook response is a load failure, not grounds to create a starter', async page => {
+  await home(page);
+  await signIn(page);
+  await button(page, '个人研报本').click();
+  const alert = page.getByRole('alert').filter({ hasText: '云端研报加载失败' });
+  await alert.waitFor();
+  assert.equal(await page.getByText(/暂无研报主题/).count(), 0);
+  await alert.getByRole('button', { name: '重试加载研报' }).click();
+  await page.getByRole('button', { name: /云端研报本样本/ }).waitFor();
+}, { '/api/notebooks': (() => {
+  let reads = 0;
+  return (route, _url, req) => req.method() !== 'GET'
+    ? ok(route, { notebook: { ...notebook, title: '误创建的空研报' } })
+    : ++reads === 1 ? ok(route, { notebooks: [], persisted: false }) : ok(route, { notebooks: [notebook], persisted: true });
+})() });
+
+journey('retry can finish initializing an empty cloud library after the starter write fails', async page => {
+  await home(page);
+  await signIn(page);
+  await button(page, '个人研报本').click();
+  const retry = page.getByRole('button', { name: '重试加载研报' });
+  await retry.click();
+  await page.getByRole('button', { name: /云端研报本样本/ }).waitFor();
+  await retry.waitFor({ state: 'hidden' });
+}, { '/api/notebooks': (() => {
+  let writes = 0;
+  return (route, url, req) => req.method() === 'GET'
+    ? ok(route, { notebooks: [] })
+    : ++writes === 1 ? fail(route, '模拟首本保存失败') : ok(route, { notebook });
+})() });
+
+journey('a watchlist failure does not hide successfully loaded cloud notebooks', async page => {
+  await home(page);
+  await signIn(page);
+  await button(page, '个人研报本').click();
+  await page.getByRole('button', { name: /云端研报本样本/ }).waitFor();
+  assert.equal(await page.getByText('云端研报加载失败', { exact: true }).count(), 0);
+}, { '/api/watchlist': route => fail(route, '模拟关注加载失败') });
 
 const adminRun = (over = {}) => ({ id: 'run-1', trigger: 'scheduled', mode: 'auto_publish', status: 'completed', leadersScanned: 6, leadersFailed: 0, lookbackDays: 3, itemsDiscovered: 4, itemsPublished: 3, itemsQueued: 1, itemsDeduplicated: 0, itemsRejected: 0, errorMessage: null, details: [], startedAt: now, finishedAt: now, ...over });
 const adminCandidate = { id: 'cand-1', runId: 'run-partial', leaderId: leader.id, leaderName: leader.name, leaderNameCn: null, leaderCompany: leader.company, leaderAvatarUrl: null, leaderAvatarInitials: 'FL', leaderAvatarTone: 'blue', status: 'pending', platform: 'x', sourceTitle: 'Fixture post', sourceUrl: 'https://example.com/post', urlVerified: false, contentVerified: false, holdReason: 'source_unreadable', publishedAt: dates[0], summary: '待核验样本', evidenceQuote: 'A quoted excerpt.', evidenceTranslation: null, domainTag: domain, viewpointType: 'prediction', timeHorizon: 'none', targetYear: null, reasoningPremise: null, publishedViewpointId: null, createdAt: now };
+const adminLogRecords = [
+  adminRun({ id: 'run-failed', status: 'failed', leadersScanned: 0, leadersFailed: 6, itemsDiscovered: 0, itemsPublished: 0, itemsQueued: 0, errorMessage: '全部 6 位人物检索失败。' }),
+  adminRun({ id: 'run-partial', leadersScanned: 4, leadersFailed: 2, errorMessage: '2/6 位人物采集未完成。' }),
+  adminRun({ id: 'run-retry', retryOfRunId: 'previous-try-fixture', retryOfDate: dates[1], itemsPublished: 0, finishedAt: `${dates[0]}T09:01:40+08:00`,
+    targets: [{ leaderId: leader.id, leaderName: leader.name, leaderNameCn: null }],
+    details: [{ leaderId: leader.id, leaderName: leader.name, leaderNameCn: null, status: 'completed', discovered: 1, published: 0, queued: 1, deduplicated: 0, rejected: 0, sourceChecks: [{ host: 'x.com', outcome: 'date_unverified' }] }],
+  }),
+];
 const adminState = {
   config: { enabled: true, publishMode: 'auto_publish', scheduleHourUtc8: 8, leadersPerRun: 6, lookbackDays: 1, roundRobinOffset: 0, lastScheduledDate: dates[0], focusLeaderIds: [], defaultsVersion: 2 },
   isRunning: false, activeRunId: null, hasApiKey: true, nextScheduledRunLabel: '明天 08:00（UTC+8）',
-  runs: [
-    adminRun({ id: 'run-failed', status: 'failed', leadersScanned: 0, leadersFailed: 6, itemsDiscovered: 0, itemsPublished: 0, itemsQueued: 0, errorMessage: '全部 6 位人物检索失败，本轮没有取到任何数据，请查看下方人物明细。' }),
-    adminRun({ id: 'run-partial', leadersScanned: 4, leadersFailed: 2, errorMessage: '2/6 位人物检索失败，本轮结果不完整，失败人物会在下一轮重新采集。' }),
-  ],
-  pendingCandidates: [adminCandidate],
+  runs: [adminLogRecords[0]],
+  hasMorePending: true,
+  pendingCandidates: [adminCandidate, { ...adminCandidate, id: 'cand-2', summary: '不处理这条样本' }],
 };
-journey('admin console defaults to crawl-and-publish and surfaces failed runs and held candidates', async page => {
-  await page.goto(`${origin}/admin`, { waitUntil: 'domcontentloaded' });
-  await page.getByLabel('管理员口令 / 密码').fill('fixture-admin-passcode');
-  const unlocked = response(page, '/api/admin/auth/login', 'POST');
-  await button(page, '验证并进入管理端').click();
-  await unlocked;
-  await show(page, '抓取即更新（原文核对通过）');
-  await page.getByRole('heading', { name: /待核验队列（人工确认）/ }).waitFor();
-  await show(page, '原文打不开（登录墙 / 反爬 / 死链）');
-  await show(page, '采集失败');
-  await show(page, '部分失败');
-  await show(page, '失败 2');
-  await page.getByText('回溯 3 天', { exact: false }).first().waitFor();
-  await button(page, '人工确认全部上线 (1)').waitFor();
-}, {
+const adminAuth = {
   '/api/admin/auth/status': route => ok(route, { mode: 'claimed', authenticatedAsAdmin: false }),
   '/api/admin/auth/login': route => ok(route, { token: 'admin-token', user: { uid: 'admin-fixture', name: '管理员', phone: null, email: null, role: 'admin', authProvider: 'admin_passcode' } }),
+};
+async function openAdminCrawl(page) {
+  await page.clock.setFixedTime(new Date(now));
+  await page.goto(`${origin}/admin`, { waitUntil: 'domcontentloaded' });
+  await page.getByLabel('管理员口令 / 密码').fill('fixture-admin-passcode');
+  await button(page, '验证并进入管理端').click();
+  await show(page, '抓取即更新（原文核对通过）');
+}
+
+journey('admin can approve only the explicitly checked candidates', async page => {
+  await openAdminCrawl(page);
+  await page.getByRole('heading', { name: /待核验队列（人工确认）/ }).waitFor();
+  await page.getByText('原文打不开（登录墙 / 反爬 / 死链）', { exact: true }).first().waitFor();
+  const batch = page.getByRole('button', { name: /确认所选上线/ });
+  assert.equal(await batch.isDisabled(), true);
+  await page.getByRole('checkbox', { name: '选择待核验条目：待核验样本' }).check();
+  const sent = page.waitForRequest(r => new URL(r.url()).pathname.endsWith('/approve-all'));
+  await batch.click();
+  assert.deepEqual((await sent).postDataJSON(), { ids: ['cand-1'] });
+  assert.equal(await page.getByText('不处理这条样本', { exact: true }).isVisible(), true);
+}, {
+  ...adminAuth,
   '/api/admin/auto-crawl/status': route => ok(route, adminState),
+  '/api/admin/auto-crawl/logs': route => ok(route, { date: dates[0], page: 1, hasNext: false, runs: [] }),
+  '/api/admin/auto-crawl/candidates/approve-all': route => ok(route, { approved: 1, duplicates: 0 }),
+});
+
+const pastLogs = hold();
+journey('daily logs expose actual checks, pagination and retry details, and ignore older date responses', async page => {
+  await openAdminCrawl(page);
+  const logs = page.getByRole('region', { name: '每日抓取同步日志' });
+  const picker = logs.getByLabel('日志日期（北京时间）');
+  assert.equal(await picker.inputValue(), dates[0]);
+  await logs.getByText('部分失败', { exact: true }).waitFor();
+  await logs.getByText('采集失败', { exact: true }).waitFor();
+  await logs.getByText('已完成 · 无新增发布', { exact: true }).click();
+  await logs.getByText('x.com', { exact: true }).waitFor();
+  await logs.getByText('无法核实原文发布日期', { exact: true }).waitFor();
+  await logs.getByText('1 分 40 秒', { exact: true }).waitFor();
+  await logs.getByRole('button', { name: `查看原轮次日期 ${dates[1]}` }).waitFor();
+
+  await logs.getByRole('button', { name: '下一页' }).click();
+  await logs.getByText('第 2 页', { exact: true }).waitFor();
+  await logs.getByText('已中断', { exact: true }).waitFor();
+  await logs.getByRole('button', { name: '上一页' }).click();
+  await logs.getByText('第 1 页', { exact: true }).waitFor();
+  const requestForPast = page.waitForRequest(r => new URL(r.url()).searchParams.get('date') === dates[1]);
+  const late = page.waitForResponse(r => new URL(r.url()).searchParams.get('date') === dates[1]);
+  await picker.fill(dates[1]);
+  await requestForPast;
+  await picker.fill(dates[2]);
+  await logs.getByText('该日没有抓取记录。', { exact: true }).waitFor();
+  pastLogs.resolve();
+  await (await late).finished();
+  await painted(page);
+  assert.equal(await logs.getByText('部分失败', { exact: true }).isVisible(), false);
+  assert.equal(await logs.getByText('该日没有抓取记录。', { exact: true }).isVisible(), true);
+}, {
+  ...adminAuth,
+  '/api/admin/auto-crawl/status': route => ok(route, adminState),
+  '/api/admin/auto-crawl/logs': async (route, url) => {
+    const date = url.searchParams.get('date');
+    const page = Number(url.searchParams.get('page'));
+    if (date === dates[1]) await pastLogs.promise;
+    const runs = date === dates[2] ? [] : page === 2 ? [adminRun({ status: 'interrupted' })] : adminLogRecords;
+    return ok(route, { date, page, hasNext: page === 1 && date === dates[0], runs });
+  },
+}, { width: 390, height: 740 });
+
+let liveLogPhase = 'running';
+const liveRun = adminRun({ id: 'live-run', status: 'running', finishedAt: null, itemsPublished: 0 });
+journey('live crawl logs poll and a refresh error preserves the last good record', async page => {
+  await page.clock.install({ time: new Date(now) });
+  await openAdminCrawl(page);
+  const logs = page.getByRole('region', { name: '每日抓取同步日志' });
+  await logs.getByText('执行中', { exact: true }).waitFor();
+  liveLogPhase = 'error';
+  await page.clock.fastForward(3000);
+  const stale = logs.getByRole('alert').filter({ hasText: '当前显示上次成功加载的记录' });
+  await stale.waitFor();
+  assert.equal(await logs.getByText('执行中', { exact: true }).isVisible(), true);
+  liveLogPhase = 'completed';
+  await logs.getByRole('button', { name: '刷新日志' }).click();
+  await logs.getByText('已完成', { exact: true }).waitFor();
+  assert.equal(await stale.count(), 0);
+}, {
+  ...adminAuth,
+  '/api/admin/auto-crawl/status': route => ok(route, { ...adminState, isRunning: true, activeRunId: liveRun.id, runs: [liveRun] }),
+  '/api/admin/auto-crawl/logs': route => liveLogPhase === 'error'
+    ? fail(route, '模拟日志加载失败')
+    : ok(route, { date: dates[0], page: 1, hasNext: false,
+      runs: [liveLogPhase === 'running' ? liveRun : { ...liveRun, status: 'completed', finishedAt: now, itemsPublished: 3 }],
+    }),
 });
 
 const matrixScript = '**/assets/HorizonMatrixView-*.js';
+
+journey('focusing the timeline navigation preloads its chunk without changing the selected tab', async page => {
+  await home(page);
+  const transfer = page.waitForRequest(req => /\/assets\/HorizonMatrixView-[^/]+\.js$/.test(new URL(req.url()).pathname), { timeout: 2500 });
+  await button(page, '预测时间线').focus();
+  await transfer;
+  assert.equal(new URL(page.url()).searchParams.has('tab'), false);
+  assert.equal(await page.getByText(`简报范围 ${dates[0]}`, { exact: true }).isVisible(), true);
+});
+
+journey('a rejected hover preload leaves the current page and error handling intact', async page => {
+  await page.route(matrixScript, route => route.abort());
+  await home(page);
+  const transfer = page.waitForEvent('requestfailed', { predicate: req => /\/assets\/HorizonMatrixView-[^/]+\.js$/.test(new URL(req.url()).pathname), timeout: 2500 });
+  const timeline = button(page, '预测时间线');
+  await timeline.hover();
+  await transfer;
+  await painted(page);
+  assert.equal(new URL(page.url()).searchParams.has('tab'), false);
+  await timeline.click();
+  await page.getByRole('alert').filter({ hasText: '暂时无法打开此内容。' }).waitFor();
+});
+
+journey('the slash shortcut focuses opinion search without intercepting typing', async page => {
+  await home(page);
+  const search = page.getByRole('searchbox', { name: '搜索观点' });
+  await page.keyboard.press('/');
+  assert.equal(await search.evaluate(el => el === document.activeElement), true);
+  await page.keyboard.press('/');
+  assert.equal(await search.inputValue(), '/');
+});
+
+journey('slash does not move focus out of the sign-in dialog', async page => {
+  await home(page);
+  await button(page, '登录 / 手机号注册').click();
+  const dialog = page.getByRole('dialog', { name: '登录研究账号' });
+  const google = dialog.getByRole('button', { name: /Google/ });
+  await google.focus();
+  await page.keyboard.press('/');
+  assert.equal(await google.evaluate(el => el === document.activeElement), true);
+});
+
+journey('the leaderboard expands only the reviewed rows visible after filtering', async page => {
+  await home(page);
+  await button(page, '预测信用榜').click();
+  await button(page, 'Five Reviews').waitFor();
+  await button(page, 'Four Reviews').waitFor();
+  await button(page, '正式上榜(≥5)').click();
+  await button(page, 'Four Reviews').waitFor({ state: 'hidden' });
+  await button(page, '展开全部明细').click();
+  await show(page, 'Five Reviews prediction');
+  await button(page, '全部').click();
+  await button(page, 'Four Reviews').waitFor();
+  assert.equal(await page.getByText('Four Reviews prediction', { exact: true }).count(), 0);
+}, {
+  '/api/leaderboard/credibility': route => ok(route, {
+    asOf: dates[0],
+    summary: {
+      totalLeaders: 2, leadersWithTrackRecord: 2, totalReviewedPredictions: 9,
+      totalFulfilled: 9, totalPartiallyMet: 0, totalDelayed: 0, totalFalsified: 0, totalOverdueUnverified: 0,
+    },
+    entries: [['Five Reviews', 5], ['Four Reviews', 4]].map(([name, count]) => ({
+      leader: { ...leader, id: name, name }, totalPredictions: count, upcomingCount: 0, totalReviewed: count,
+      fulfilled: count, partiallyMet: 0, delayed: 0, falsified: 0, overdueUnverified: 0,
+      accuracyRate: count >= 5 ? 100 : null, delayRate: count >= 5 ? 0 : null,
+      reviewedItems: [{ viewpoint: { ...vp, id: name, summary: `${name} prediction` }, statusLabel: '已兑现', date: dates[0], note: 'Fixture review', url: 'https://example.com/review' }],
+    })),
+  }),
+});
 
 journey('first visit loads the timeline chunk on demand and Back restores Pulse', async page => {
   const requestPaths = [];

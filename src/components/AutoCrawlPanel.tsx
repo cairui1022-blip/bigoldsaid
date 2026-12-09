@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Check,
   CheckCheck,
-  ChevronDown,
   Clock,
   ExternalLink,
   Globe,
@@ -21,6 +20,7 @@ import {
   VIEWPOINT_TYPE_LABELS,
 } from '../lib/format.ts';
 import { matchesLeaderQuery } from '../lib/leaderSearch.ts';
+import { publicationDate } from '../lib/publicationWindow.ts';
 import { publicEvidenceUrl } from '../lib/sourceEvidence.ts';
 import type {
   LeaderRecord,
@@ -28,6 +28,7 @@ import type {
   TimeHorizon,
   ViewpointType,
 } from '../types/research.ts';
+import { AutoCrawlRunLog, HOLD_REASON_LABELS, type AutoCrawlRunRecord } from './AutoCrawlRunLog.tsx';
 import { LeaderAvatar } from './LeaderAvatar.tsx';
 
 type PublishMode = 'auto_publish' | 'review_queue';
@@ -42,37 +43,6 @@ interface AutoCrawlConfig {
   lastScheduledDate: string | null;
   focusLeaderIds: string[];
   defaultsVersion?: number;
-}
-
-interface AutoCrawlLeaderLog {
-  leaderId: string;
-  leaderName: string;
-  leaderNameCn: string | null;
-  discovered: number;
-  published: number;
-  queued: number;
-  deduplicated: number;
-  rejected: number;
-  error?: string;
-}
-
-interface AutoCrawlRunRecord {
-  id: string;
-  trigger: 'scheduled' | 'manual' | string;
-  mode: PublishMode | string;
-  status: 'running' | 'completed' | 'failed' | string;
-  leadersScanned: number;
-  leadersFailed?: number;
-  lookbackDays?: number;
-  itemsDiscovered: number;
-  itemsPublished: number;
-  itemsQueued: number;
-  itemsDeduplicated: number;
-  itemsRejected: number;
-  errorMessage: string | null;
-  details: AutoCrawlLeaderLog[] | null;
-  startedAt: string;
-  finishedAt: string | null;
 }
 
 interface AutoCrawlCandidateRecord {
@@ -112,6 +82,7 @@ interface AutoCrawlDashboardState {
   hasApiKey: boolean;
   nextScheduledRunLabel: string;
   runs: AutoCrawlRunRecord[];
+  hasMorePending: boolean;
   pendingCandidates: AutoCrawlCandidateRecord[];
 }
 
@@ -119,20 +90,6 @@ interface AutoCrawlPanelProps {
   leaders: LeaderRecord[];
   onDataChanged: () => void;
 }
-
-function formatDateTimeBeijing(iso: string | null | undefined): string {
-  if (!iso) return '—';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  const utc8 = new Date(d.getTime() + 8 * 60 * 60 * 1000);
-  return `${utc8.toISOString().slice(0, 10)} ${utc8.toISOString().slice(11, 16)}`;
-}
-
-const HOLD_REASON_LABELS: Record<string, string> = {
-  source_unreadable: '原文打不开（登录墙 / 反爬 / 死链）',
-  quote_not_found: '页面里找不到这段原话',
-  date_mismatch: '原文日期不在采集窗口内',
-};
 
 function holdReasonLabel(reason: string | null | undefined): string {
   if (!reason) return '等待人工确认';
@@ -142,8 +99,10 @@ function holdReasonLabel(reason: string | null | undefined): string {
 export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) {
   const [state, setState] = useState<AutoCrawlDashboardState | null>(null);
   const [loading, setLoading] = useState(true);
+  const [statusError, setStatusError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [logRefreshVersion, setLogRefreshVersion] = useState(0);
 
   // Config draft fields
   const [enabled, setEnabled] = useState(true);
@@ -163,10 +122,15 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
 
   // Review queue action states
   const [busyCandidateId, setBusyCandidateId] = useState<string | null>(null);
-  const [approvingAll, setApprovingAll] = useState(false);
+  const [approvingSelected, setApprovingSelected] = useState(false);
+  const [candidateSelection, setCandidateSelection] = useState<string[]>([]);
+  const pending = state?.pendingCandidates;
+  const selectedPendingIds = pending?.filter(candidate => candidateSelection.includes(candidate.id)).map(candidate => candidate.id) ?? [];
 
   const wasRunningRef = useRef(false);
   const initializedDraftRef = useRef(false);
+  const statusRequestRef = useRef(0);
+  const statusInFlightRef = useRef(false);
 
   const syncDraftFromConfig = useCallback((cfg: AutoCrawlConfig) => {
     setEnabled(cfg.enabled);
@@ -178,12 +142,16 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
   }, []);
 
   const loadStatus = useCallback(
-    async (silent = false) => {
+    async (silent = false, skipIfBusy = false) => {
+      if (skipIfBusy && statusInFlightRef.current) return;
+      const request = ++statusRequestRef.current;
+      statusInFlightRef.current = true;
       if (!silent) setLoading(true);
       try {
-        const res = await apiGet<AutoCrawlDashboardState>('/api/admin/auto-crawl/status');
+        const res = await apiGet<AutoCrawlDashboardState>('/api/admin/auto-crawl/status', { fresh: true });
+        if (request !== statusRequestRef.current) return;
         setState(res);
-        setError(null);
+        setStatusError(null);
         if (!initializedDraftRef.current) {
           syncDraftFromConfig(res.config);
           initializedDraftRef.current = true;
@@ -204,10 +172,9 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
         }
         wasRunningRef.current = res.isRunning;
       } catch (err) {
-        if (!silent) {
-          setError(err instanceof Error ? err.message : '加载自动采集状态失败');
-        }
+        if (request === statusRequestRef.current) setStatusError(err instanceof Error ? err.message : '加载自动采集状态失败');
       } finally {
+        if (request === statusRequestRef.current) statusInFlightRef.current = false;
         if (!silent) setLoading(false);
       }
     },
@@ -218,12 +185,11 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
     void loadStatus(false);
   }, [loadStatus]);
 
-  // Poll every 2.5s while a run is actively executing
+  // Also detect a scheduled run that starts while this page is already open.
   useEffect(() => {
-    if (!state?.isRunning) return;
     const timer = window.setInterval(() => {
-      void loadStatus(true);
-    }, 2500);
+      if (!document.hidden) void loadStatus(true, true);
+    }, state?.isRunning ? 2500 : 15_000);
     return () => window.clearInterval(timer);
   }, [state?.isRunning, loadStatus]);
 
@@ -241,7 +207,11 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
         lookbackDays,
         focusLeaderIds,
       });
+      // A status poll sent before this mutation may still return the previous configuration.
+      statusRequestRef.current += 1;
+      statusInFlightRef.current = false;
       setState(updated);
+      setStatusError(null);
       syncDraftFromConfig(updated.config);
       setNotice('每日定时采集策略已保存生效。');
     } catch (err) {
@@ -268,6 +238,7 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
         lookbackDays,
       });
       wasRunningRef.current = true;
+      setLogRefreshVersion(version => version + 1);
       setNotice(
         `已启动即时联网采集（目标 ${res.targetLeaderCount} 位大佬，模式：${
           res.mode === 'auto_publish' ? '抓取即更新' : '先审后发'
@@ -296,10 +267,10 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
       } else {
         setNotice('该条观点与库内已有原声高度重复，已自动去重归档。');
       }
-      await loadStatus(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : '审核上线失败');
     } finally {
+      await loadStatus(true);
       setBusyCandidateId(null);
     }
   };
@@ -314,36 +285,39 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
         {}
       );
       setNotice('已驳回并移出待核验队列。');
-      await loadStatus(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : '驳回条目失败');
     } finally {
+      await loadStatus(true);
       setBusyCandidateId(null);
     }
   };
 
-  const handleApproveAll = async () => {
-    setApprovingAll(true);
+  const handleApproveSelected = async () => {
+    if (selectedPendingIds.length === 0) return;
+    setApprovingSelected(true);
     setError(null);
     setNotice(null);
     try {
-      const res = await apiPost<{ approved: number; duplicates: number }>(
+      const res = await apiPost<{ approved: number; duplicates: number; skipped?: number }>(
         '/api/admin/auto-crawl/candidates/approve-all',
-        {}
+        { ids: selectedPendingIds }
       );
+      setCandidateSelection([]);
       if (res.approved > 0) {
         onDataChanged();
       }
       setNotice(
         `批量处理完成：成功上线 ${res.approved} 条新观点${
           res.duplicates > 0 ? `，自动跳过 ${res.duplicates} 条重复项` : ''
-        }。`
+        }${res.skipped ? `，另有 ${res.skipped} 条已处理或暂不能上线` : ''}。`
       );
-      await loadStatus(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : '批量上线失败');
     } finally {
-      setApprovingAll(false);
+      // Some selected items can be processed even if a later one fails.
+      await loadStatus(true);
+      setApprovingSelected(false);
     }
   };
 
@@ -382,17 +356,21 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
     [state]
   );
 
-  if (loading && !state) {
-    return (
-      <div className="py-12 flex items-center justify-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-        <Loader2 className="w-4 h-4 animate-spin" />
-        正在加载每日自动联网采集引擎状态…
-      </div>
-    );
-  }
-
   return (
     <div className="space-y-6">
+      <AutoCrawlRunLog activeRunDate={activeRun ? publicationDate(new Date(activeRun.startedAt)) : null} refreshVersion={logRefreshVersion} />
+      {statusError && (
+        <div role="alert" className="p-3 rounded-lg border border-rose-200 dark:border-rose-900/60 text-xs text-rose-700 dark:text-rose-300 flex flex-wrap items-center gap-3">
+          <span>{statusError}</span>
+          <button type="button" className="font-semibold underline" onClick={() => void loadStatus()}>重试加载采集状态</button>
+        </div>
+      )}
+      {!state && loading && (
+        <p role="status" className="py-8 flex items-center justify-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+          <Loader2 className="w-4 h-4 animate-spin" /> 正在加载每日自动联网采集引擎状态…
+        </p>
+      )}
+      {state && <>
       {/* Top KPI Summary Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <div className="p-4 rounded-lg bg-white dark:bg-[#11141B] border border-slate-200 dark:border-slate-800">
@@ -431,7 +409,7 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
             待核验队列
           </div>
           <div className="mt-1.5 text-xl font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100">
-            {state?.pendingCandidates.length ?? 0}
+            {state.pendingCandidates.length}{state.hasMorePending ? '+' : ''}
             <span className="text-xs font-normal text-slate-500 dark:text-slate-400 ml-1">条</span>
           </div>
           <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
@@ -448,7 +426,7 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
             <span className="text-xs font-normal text-slate-500 dark:text-slate-400 ml-1">位大佬</span>
           </div>
           <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 font-mono">
-            下轮游标 #{(state?.config.roundRobinOffset ?? 0) + 1} · 历史执行 {state?.runs.length ?? 0} 次
+            下轮游标 #{state.config.roundRobinOffset + 1}
           </div>
         </div>
       </div>
@@ -520,7 +498,7 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
               <span className="font-semibold text-slate-600 dark:text-slate-300">{activeRun.itemsDeduplicated}</span>
             </div>
             <div className="px-2.5 py-1.5 rounded bg-white/80 dark:bg-slate-900/70 border border-blue-100 dark:border-blue-900/40">
-              <span className="text-[10px] text-slate-500 block">过期/死链拦截</span>
+              <span className="text-[10px] text-slate-500 block">已过滤</span>
               <span className="font-semibold text-amber-700 dark:text-amber-400">{activeRun.itemsRejected}</span>
             </div>
           </div>
@@ -541,7 +519,7 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
                 每日定时联网采集配置
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                按北京时间每日自动联网巡检公开新闻、官方博客、X/微博、访谈与论文，自动解析原声、打开原文核对原话与日期并去重；核对通过即直接更新首页。
+                按北京时间定时轮询人物，联网检索公开新闻、社媒、访谈与论文，并核对原话及发布日期。默认核对通过即更新首页。
               </p>
             </div>
 
@@ -900,28 +878,29 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
             <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
               待核验队列（人工确认）
               <span className="ml-2 text-xs font-mono font-normal text-slate-500 dark:text-slate-400">
-                ({state?.pendingCandidates.length ?? 0} 条待处理)
+                （显示 {state.pendingCandidates.length} 条{state.hasMorePending ? '，还有更多' : ''}）
               </span>
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              默认「抓取即更新」：原文核对通过的已自动上线，无需人工点通过。这里只留核对不上的条目（原文打不开 / 找不到原话 / 日期不符）以及「先审后发」模式的抓取结果，请打开来源人工确认后再上线。
+              核对通过的新动态默认直接上线。这里只留未通过原文或日期核验的条目，以及「先审后发」模式的结果；请确认来源后再上线。
+              {state.hasMorePending && ' 当前只显示最近 100 条，其余记录会在处理后依次显示。'}
             </p>
           </div>
 
-          {(state?.pendingCandidates.length ?? 0) > 0 && (
+          {state.pendingCandidates.length > 0 && (
             <button
               type="button"
-              disabled={approvingAll}
-              onClick={() => void handleApproveAll()}
+              disabled={approvingSelected || busyCandidateId !== null || selectedPendingIds.length === 0}
+              onClick={() => void handleApproveSelected()}
               className="inline-flex items-center gap-1.5 px-3.5 h-8 text-xs font-medium rounded-md bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-50 transition-colors"
-              title="以人工判断为准，跳过自动核验结果，全部写入主库"
+              title="仅上线明确勾选并经人工确认的条目"
             >
-              {approvingAll ? (
+              {approvingSelected ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
               ) : (
                 <CheckCheck className="w-3.5 h-3.5" />
               )}
-              人工确认全部上线 ({state?.pendingCandidates.length})
+              确认所选上线 ({selectedPendingIds.length})
             </button>
           )}
         </div>
@@ -935,6 +914,7 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
             {state.pendingCandidates.map((cand) => {
               const safeUrl = publicEvidenceUrl(cand.sourceUrl)?.toString() ?? null;
               const isBusy = busyCandidateId === cand.id;
+              const actionsDisabled = busyCandidateId !== null || approvingSelected;
               const platformLabel =
                 PLATFORM_LABELS[cand.platform as PlatformType] ?? cand.platform;
               const typeLabel =
@@ -946,6 +926,14 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
                 <div key={cand.id} className="p-5 space-y-3">
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div className="flex items-center gap-2.5 min-w-0">
+                      <input
+                        type="checkbox"
+                        aria-label={`选择待核验条目：${cand.summary}`}
+                        checked={selectedPendingIds.includes(cand.id)}
+                        disabled={actionsDisabled}
+                        onChange={() => toggleIdInList(cand.id, setCandidateSelection, 100)}
+                        className="h-4 w-4 shrink-0 accent-blue-600"
+                      />
                       <LeaderAvatar
                         name={cand.leaderName}
                         avatarUrl={cand.leaderAvatarUrl}
@@ -984,7 +972,7 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
                     <div className="flex items-center gap-2 shrink-0">
                       <button
                         type="button"
-                        disabled={isBusy}
+                        disabled={actionsDisabled}
                         onClick={() => void handleRejectCandidate(cand.id)}
                         className="inline-flex items-center gap-1 px-2.5 h-8 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
                       >
@@ -993,7 +981,7 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
                       </button>
                       <button
                         type="button"
-                        disabled={isBusy}
+                        disabled={actionsDisabled}
                         onClick={() => void handleApproveCandidate(cand.id)}
                         className="inline-flex items-center gap-1 px-3 h-8 text-xs font-medium rounded-md bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:bg-slate-800 dark:hover:bg-white disabled:opacity-50"
                       >
@@ -1066,126 +1054,7 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
         )}
       </div>
 
-      {/* Recent Crawl Runs Audit Log */}
-      <div className="rounded-lg bg-white dark:bg-[#11141B] border border-slate-200 dark:border-slate-800 overflow-hidden">
-        <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-            最近自动采集执行记录
-          </h3>
-          <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-            保留最近 15 次
-          </span>
-        </div>
-
-        {!state || state.runs.length === 0 ? (
-          <div className="px-5 py-8 text-center text-xs text-slate-500 dark:text-slate-400">
-            尚无自动采集执行记录。
-          </div>
-        ) : (
-          <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
-            {state.runs.map((run) => {
-              const failedLeaders = run.leadersFailed ?? 0;
-              const partialFailure = run.status === 'completed' && failedLeaders > 0;
-              const statusText =
-                run.status === 'completed'
-                  ? partialFailure
-                    ? '部分失败'
-                    : '已完成'
-                  : run.status === 'running'
-                    ? '执行中'
-                    : run.status === 'failed'
-                      ? '采集失败'
-                      : '异常中止';
-              const statusColor =
-                run.status === 'completed'
-                  ? partialFailure
-                    ? 'text-amber-700 dark:text-amber-400'
-                    : 'text-emerald-700 dark:text-emerald-400'
-                  : run.status === 'running'
-                    ? 'text-blue-700 dark:text-blue-400'
-                    : 'text-rose-700 dark:text-rose-400';
-
-              return (
-                <details key={run.id} className="group">
-                  <summary className="px-5 py-3 flex flex-wrap items-center justify-between gap-3 cursor-pointer hover:bg-slate-50/70 dark:hover:bg-slate-900/40 list-none">
-                    <div className="flex flex-wrap items-center gap-2.5 text-xs">
-                      <ChevronDown className="w-3.5 h-3.5 text-slate-400 transition-transform group-open:rotate-180" />
-                      <span className="font-mono text-slate-700 dark:text-slate-300">
-                        {formatDateTimeBeijing(run.startedAt)}
-                      </span>
-                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                        {run.trigger === 'scheduled' ? '每日定时' : '手动触发'}
-                      </span>
-                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                        · {run.mode === 'auto_publish' ? '抓取即更新' : '先审后发'}
-                      </span>
-                      {typeof run.lookbackDays === 'number' && run.lookbackDays > 0 && (
-                        <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                          · 回溯 {run.lookbackDays} 天
-                        </span>
-                      )}
-                      <span className={`text-[11px] font-medium ${statusColor}`}>{statusText}</span>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-400">
-                      <span>成功检索 {run.leadersScanned}</span>
-                      {failedLeaders > 0 && (
-                        <span className="text-rose-700 dark:text-rose-400">失败 {failedLeaders}</span>
-                      )}
-                      <span>发现 {run.itemsDiscovered}</span>
-                      <span className="text-emerald-700 dark:text-emerald-400">
-                        已更新 {run.itemsPublished}
-                      </span>
-                      <span className="text-blue-700 dark:text-blue-400">
-                        待核验 {run.itemsQueued}
-                      </span>
-                      <span>去重 {run.itemsDeduplicated}</span>
-                      <span>拦截 {run.itemsRejected}</span>
-                    </div>
-                  </summary>
-
-                  <div className="px-5 pb-4 pt-1 bg-slate-50/50 dark:bg-slate-900/30 space-y-2">
-                    {run.errorMessage && (
-                      <p className="text-xs text-rose-600 dark:text-rose-400">
-                        错误信息：{run.errorMessage}
-                      </p>
-                    )}
-                    {Array.isArray(run.details) && run.details.length > 0 ? (
-                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                        {run.details.map((d) => (
-                          <div
-                            key={`${run.id}-${d.leaderId}`}
-                            className="p-2.5 rounded border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-[#11141B] text-[11px] space-y-1"
-                          >
-                            <div className="font-medium text-slate-900 dark:text-slate-100 truncate">
-                              {d.leaderNameCn ? `${d.leaderNameCn} (${d.leaderName})` : d.leaderName}
-                            </div>
-                            {d.error ? (
-                              <div className="text-rose-600 dark:text-rose-400 truncate" title={d.error}>
-                                检索异常：{d.error}
-                              </div>
-                            ) : (
-                              <div className="font-mono text-slate-500 dark:text-slate-400 flex flex-wrap gap-2">
-                                <span>发现 {d.discovered}</span>
-                                <span>已更新 {d.published}</span>
-                                <span>待核验 {d.queued}</span>
-                                <span>去重 {d.deduplicated}</span>
-                                <span>拦截 {d.rejected}</span>
-                              </div>
-                            )}
-                          </div>
-                        ))}
-                      </div>
-                    ) : (
-                      <p className="text-[11px] text-slate-400">暂无分人物明细。</p>
-                    )}
-                  </div>
-                </details>
-              );
-            })}
-          </div>
-        )}
-      </div>
+      </>}
     </div>
   );
 }

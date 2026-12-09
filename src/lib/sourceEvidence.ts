@@ -19,6 +19,22 @@ export function manualPublicSourceUrl(value: string | null | undefined): URL | n
     ? url : null;
 }
 
+// Cite the same public link that the crawler verifies. Keep common resource identifiers, not
+// arbitrary query parameters or fragments that may carry access credentials.
+export function publicCrawlCitationUrl(value: string | null | undefined): URL | null {
+  const url = manualPublicSourceUrl(value);
+  if (!url) return null;
+  const host = url.hostname.toLowerCase().replace(/\.$/, '');
+  const isYouTube = ['youtube.com', 'www.youtube.com', 'm.youtube.com'].includes(host);
+  for (const [key, identifier] of [...url.searchParams]) {
+    const videoId = isYouTube && key === 'v' && /^[\w-]{11}$/.test(identifier);
+    const publicId = /^(id|p|article_?id|story_?id|post_?id|item_?id)$/i.test(key) && /^(\d{1,20}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.test(identifier);
+    if (!videoId && !publicId) url.searchParams.delete(key);
+  }
+  url.hash = '';
+  return url;
+}
+
 export function sourceKey(value: string) {
   const url = publicEvidenceUrl(value);
   if (!url) return value;
@@ -39,4 +55,3 @@ export function sourceKey(value: string) {
   url.searchParams.sort();
   return `${host}${url.port ? `:${url.port}` : ''}${url.pathname.replace(/\/+$/, '')}${url.search}`;
 }
-

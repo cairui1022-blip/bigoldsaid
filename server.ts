@@ -23,7 +23,9 @@ const gzipAsync = promisify(gzip);
 import {
   approveAllPendingAutoCrawlCandidates,
   approveAutoCrawlCandidate,
+  AutoCrawlActionError,
   getAutoCrawlDashboardState,
+  getAutoCrawlRunLogs,
   rejectAutoCrawlCandidate,
   saveAutoCrawlConfig,
   startAutoCrawlRun,
@@ -301,7 +303,12 @@ const AutoCrawlRunBodySchema = z.object({
 });
 
 const AutoCrawlBatchApproveSchema = z.object({
-  ids: z.array(z.string().uuid()).max(100).optional(),
+  ids: z.array(z.string().uuid()).min(1).max(100),
+});
+
+const AutoCrawlLogsQuerySchema = z.object({
+  date: z.iso.date().optional(),
+  page: z.string().regex(/^[1-9]\d{0,3}$/).transform(Number).optional(),
 });
 
 async function startServer() {
@@ -323,31 +330,46 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '6mb' }));
 
-  // Lightweight gzip compression for JSON API responses >= 1 KB
+  // Only anonymous reads on these routes may be stored and revalidated.
+  const publicApiReads = new Set([
+    '/leaders', '/viewpoints', '/horizon-matrix', '/leaderboard/credibility',
+    '/paper-product-bridges', '/daily-briefing', '/digest/weekly', '/pk',
+  ]);
   app.use('/api', (req, res, next) => {
     res.vary('Accept-Encoding');
-    if (req.acceptsEncodings('gzip', 'identity') !== 'gzip') {
-      return next();
+    const wantsGzip = req.acceptsEncodings('gzip', 'identity') === 'gzip';
+    const publicRoute = (req.method === 'GET' || req.method === 'HEAD') && (
+      publicApiReads.has(req.path) || /^\/(?:leaders|viewpoints)\/[a-f\d-]{36}$/i.test(req.path)
+    );
+    if (publicRoute) {
+      res.vary('Authorization');
+      res.vary('Cookie');
     }
+    const anonymousRead = publicRoute && !req.headers.authorization && !req.headers.cookie &&
+      !(req.path === '/digest/weekly' && req.query.withAi === '1');
     const origJson = res.json.bind(res);
     res.json = ((body: unknown) => {
       if (res.headersSent) return res;
-      const jsonStr = JSON.stringify(body);
-      if (typeof jsonStr !== 'string' || Buffer.byteLength(jsonStr, 'utf8') < 1024) {
-        return origJson(body);
+      const revalidate = anonymousRead && res.statusCode === 200 && !res.hasHeader('Cache-Control');
+      if (!res.hasHeader('Cache-Control')) {
+        // Revalidate on the next request so a newly committed crawl can be read immediately.
+        res.set('Cache-Control', revalidate ? 'public, no-cache' : 'private, no-store');
       }
-      const rawBuf = Buffer.from(jsonStr, 'utf8');
-      gzipAsync(rawBuf, { level: 6 })
-        .then((compressed) => {
-          if (res.headersSent) return;
-          res.setHeader('Content-Type', 'application/json; charset=utf-8');
-          res.setHeader('Content-Encoding', 'gzip');
-          res.setHeader('Content-Length', String(compressed.length));
-          res.end(compressed);
-        })
-        .catch(() => {
-          if (!res.headersSent) origJson(body);
-        });
+      if (!wantsGzip && !revalidate) return origJson(body);
+      const json = JSON.stringify(body);
+      if (typeof json !== 'string') return origJson(body);
+      const raw = Buffer.from(json, 'utf8');
+      if (revalidate) {
+        res.set('ETag', `W/"${createHash('sha256').update(raw).digest('base64url')}"`);
+        if (req.fresh) return res.status(304).end();
+      }
+      res.set('Content-Type', 'application/json; charset=utf-8');
+      if (!wantsGzip || raw.length < 1024) return res.send(raw);
+      gzipAsync(raw, { level: 6 }).then(compressed => {
+        if (!res.headersSent) res.set('Content-Encoding', 'gzip').send(compressed);
+      }, () => {
+        if (!res.headersSent) res.send(raw);
+      });
       return res;
     }) as typeof res.json;
     return next();
@@ -660,12 +682,27 @@ async function startServer() {
 
   // Daily Automated Web Crawl & Update Endpoints (Admin Only)
   app.get('/api/admin/auto-crawl/status', requireAdmin, async (_req, res) => {
+    res.set('Cache-Control', 'no-store');
     try {
       const state = await getAutoCrawlDashboardState();
       return res.json(state);
-    } catch (error) {
-      console.error('Auto-crawl status failed:', error);
+    } catch {
+      console.error('[AutoCrawl] Status read failed.');
       return res.status(500).json({ error: '加载自动采集状态失败。' });
+    }
+  });
+
+  app.get('/api/admin/auto-crawl/logs', requireAdmin, async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    const parsed = AutoCrawlLogsQuerySchema.safeParse(req.query);
+    if (!parsed.success) {
+      return res.status(400).json({ error: '日志日期或页码无效。请输入有效的北京时间日期和正整数页码。' });
+    }
+    try {
+      return res.json(await getAutoCrawlRunLogs(parsed.data.date, parsed.data.page));
+    } catch {
+      console.error('[AutoCrawl] Daily log read failed.');
+      return res.status(500).json({ error: '加载每日抓取同步日志失败，请重试。' });
     }
   });
 
@@ -678,8 +715,8 @@ async function startServer() {
       await saveAutoCrawlConfig(parsed.data);
       const state = await getAutoCrawlDashboardState();
       return res.json(state);
-    } catch (error) {
-      console.error('Save auto-crawl config failed:', error);
+    } catch {
+      console.error('[AutoCrawl] Configuration write failed.');
       return res.status(500).json({ error: '保存自动采集配置失败。' });
     }
   });
@@ -704,9 +741,9 @@ async function startServer() {
       });
       return res.status(202).json({ started: true, ...started });
     } catch (error) {
-      const msg = error instanceof Error ? error.message : '启动自动联网抓取失败。';
-      const status = error instanceof AiServiceError ? error.statusCode : msg.includes('已有正在执行') ? 409 : 500;
-      return res.status(status).json({ error: msg });
+      if (error instanceof AutoCrawlActionError) return res.status(error.statusCode).json({ error: error.message });
+      console.error('[AutoCrawl] Start request failed.');
+      return res.status(500).json({ error: '启动自动联网抓取失败，请稍后重试。' });
     }
   });
 
@@ -721,9 +758,9 @@ async function startServer() {
         parsed.data.ids
       );
       return res.json(result);
-    } catch (error) {
-      console.error('Batch approve auto-crawl candidates failed:', error);
-      return res.status(500).json({ error: '批量通过上线失败。' });
+    } catch {
+      console.error('[AutoCrawl] Batch approval failed.');
+      return res.status(500).json({ error: '批量通过上线失败，已完成的操作不会撤回，请刷新队列。' });
     }
   });
 
@@ -738,9 +775,9 @@ async function startServer() {
       );
       return res.json(result);
     } catch (error) {
-      const msg = error instanceof Error ? error.message : '审核上线失败。';
-      const status = msg.includes('不存在') ? 404 : 500;
-      return res.status(status).json({ error: msg });
+      if (error instanceof AutoCrawlActionError) return res.status(error.statusCode).json({ error: error.message });
+      console.error('[AutoCrawl] Approval request failed.');
+      return res.status(500).json({ error: '审核上线失败，请稍后重试。' });
     }
   });
 
@@ -752,7 +789,8 @@ async function startServer() {
       await rejectAutoCrawlCandidate(req.params.id, req.user?.uid ?? 'admin_console_primary');
       return res.json({ rejected: true });
     } catch (error) {
-      console.error('Reject auto-crawl candidate failed:', error);
+      if (error instanceof AutoCrawlActionError) return res.status(error.statusCode).json({ error: error.message });
+      console.error('[AutoCrawl] Rejection request failed.');
       return res.status(500).json({ error: '驳回条目失败。' });
     }
   });
@@ -1872,8 +1910,14 @@ async function startServer() {
         archiveAsOf: z.iso.datetime().optional(),
       }).safeParse(req.query);
       if (!archive.success) return res.status(400).json({ error: '周报页码参数无效。' });
-      const digest = await buildWeeklyDigest({ leaderIds, domains, ...archive.data });
-      digest.aiAvailable = await hasTextAi();
+      const cachedDigest = await buildWeeklyDigest({
+        leaderIds,
+        domains,
+        ...archive.data,
+        archiveLimit: archive.data.archiveLimit ?? 24,
+      });
+      // Attach request-specific AI results to a copy, never the shared digest.
+      const digest = { ...cachedDigest, aiAvailable: await hasTextAi() };
 
       if (req.query.withAi === '1' && digest.aiAvailable && digest.watchlistHighlights.length > 0) {
         const digestRateKey = `ai-digest:${req.user?.uid ?? req.ip ?? 'anon'}`;
@@ -1950,7 +1994,7 @@ async function startServer() {
           ? req.query.since.trim()
           : undefined;
 
-      const briefing = await buildDailyBriefing({ date, since, leaderIds, domains });
+      const briefing = await buildDailyBriefing({ date, since, leaderIds, domains, includeRecentUnread: !date && req.query.unread === 'recent' });
       briefing.aiAvailable = await hasTextAi();
       return res.json(briefing);
     } catch (error) {
@@ -2076,17 +2120,13 @@ async function startServer() {
   });
 
   // Personal Research Thesis Notebooks CRUD
-  app.get('/api/notebooks', optionalAuth, async (req: AuthRequest, res) => {
+  app.get('/api/notebooks', requireAuth, async (req: AuthRequest, res) => {
+    res.set('Cache-Control', 'private, no-store');
     try {
-      if (!req.user) {
-        return res.json({ notebooks: [], persisted: false });
-      }
-      const notebooks = await listUserNotebooks(req.user.uid);
+      const notebooks = await listUserNotebooks(req.user!.uid);
       return res.json({ notebooks, persisted: true });
-    } catch (error) {
-      return res.status(500).json({
-        error: error instanceof Error ? error.message : '加载研报本失败',
-      });
+    } catch {
+      return res.status(500).json({ error: '加载研报本失败，请重试。' });
     }
   });
 
@@ -2210,6 +2250,11 @@ async function startServer() {
     }
   });
 
+  // Liveness only: deployments validate database readiness separately.
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true });
+  });
+
   // Return clean 404 JSON for unknown /api/* routes instead of falling through to SPA HTML
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API 接口不存在' });
@@ -2217,12 +2262,14 @@ async function startServer() {
 
   // Frontend Vite middleware (dev) or static dist serving (prod)
   if (process.env.NODE_ENV !== 'production') {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
+    const viteReady = import('vite').then(({ createServer: createViteServer }) => createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
+    }));
+    void viteReady.catch(error => console.error('Failed to initialize Vite dev middleware:', error));
+    app.use((req, res, next) => {
+      void viteReady.then(vite => vite.middlewares(req, res, next)).catch(next);
     });
-    app.use(vite.middlewares);
   } else {
     mountProductionFrontend(app, path.resolve(__dirname, 'dist'));
   }
@@ -2232,19 +2279,16 @@ async function startServer() {
   app.listen(PORT, host, () => {
     console.log(`Server listening on http://${host}:${PORT}`);
     startAutoCrawlScheduler();
-    // Non-blocking warm-up so first tab clicks hit warm DB pool & server cache
+    // Delay public cache warm-up and stagger its reads instead of flooding the pool at boot.
     setTimeout(() => {
-      void Promise.allSettled([
-        listLeaders(),
-        listViewpointPage({ days: 7, asOf: new Date() }, 20, 0),
-        getHorizonMatrix({ timeHorizon: '3y' }),
-        listPaperProductBridges({}),
-        listViewpointPage({ platform: 'paper' }, 100, 0),
-        buildWeeklyDigest({ archiveLimit: 0, archiveOffset: 0 }),
-        buildDailyBriefing({}),
-        getLeaderCredibilityLeaderboard(),
-      ]);
-    }, 500);
+      void (async () => {
+        await listLeaders();
+        await listViewpointPage({ days: 7, asOf: new Date() }, 20, 0);
+        await getLeaderCredibilityLeaderboard();
+        await getHorizonMatrix({ timeHorizon: '3y' });
+        await Promise.allSettled([listPaperProductBridges({}), buildDailyBriefing({})]);
+      })().catch(() => { /* Non-fatal; live routes retry on demand. */ });
+    }, 3_000).unref();
   });
 }
 

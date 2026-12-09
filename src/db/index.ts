@@ -67,3 +67,41 @@ const pool = createPool();
 export const db = drizzle(pool, { schema });
 
 export const sourceIngestionLock = sql`select pg_advisory_xact_lock(682147, 1)`;
+export const autoCrawlConfigLock = sql`select pg_advisory_xact_lock(682147, 3)`;
+
+// Keep the worker lock and all crawl writes on the same PostgreSQL session. A process exit
+// releases ownership; a disconnected worker cannot continue writing via a different client.
+export async function tryAcquireAutoCrawlWorker() {
+  const client = await pool.connect();
+  let broken = false;
+  const onError = () => { broken = true; };
+  client.on('error', onError);
+  const release = (discard: boolean) => {
+    client.removeListener('error', onError);
+    client.release(discard);
+  };
+  try {
+    const result = await client.query<{ acquired: boolean }>('select pg_try_advisory_lock(682147, 2) as acquired');
+    if (!result.rows[0]?.acquired) {
+      release(broken);
+      return null;
+    }
+    return {
+      database: drizzle(client, { schema }),
+      release: async () => {
+        if (!broken) {
+          try {
+            const result = await client.query<{ unlocked: boolean }>('select pg_advisory_unlock(682147, 2) as unlocked');
+            if (!result.rows[0]?.unlocked) broken = true;
+          } catch {
+            broken = true;
+          }
+        }
+        release(broken);
+      },
+    };
+  } catch (error) {
+    release(true);
+    throw error;
+  }
+}
