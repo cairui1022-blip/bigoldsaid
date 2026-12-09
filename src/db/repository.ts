@@ -754,28 +754,33 @@ export async function getPkComparison(params: {
 }): Promise<PkComparisonResponse | null> {
   try {
     await ensureDatabaseSeeded();
-    const allLeaders = await listLeaders();
-    const leaderA = allLeaders.find((l) => l.id === params.leaderAId);
-    const leaderB = allLeaders.find((l) => l.id === params.leaderBId);
-    if (!leaderA || !leaderB) return null;
-
     const filterDomain = params.domainTag && params.domainTag !== 'all' ? params.domainTag : null;
-    const viewpointsA = await listViewpoints({
-      leaderIds: [leaderA.id],
-      domainTag: filterDomain,
-    });
-    const viewpointsB = await listViewpoints({
-      leaderIds: [leaderB.id],
-      domainTag: filterDomain,
-    });
+    const cacheKey = `pk:${params.leaderAId}:${params.leaderBId}:${filterDomain ?? 'all'}`;
+    return await cachedPublicRead(cacheKey, async () => {
+      const allLeaders = await listLeaders();
+      const leaderA = allLeaders.find((l) => l.id === params.leaderAId);
+      const leaderB = allLeaders.find((l) => l.id === params.leaderBId);
+      if (!leaderA || !leaderB) return null;
 
-    return {
-      domainTag: (filterDomain ?? 'all') as DomainTag | 'all',
-      leaderA,
-      leaderB,
-      viewpointsA,
-      viewpointsB,
-    };
+      const [viewpointsA, viewpointsB] = await Promise.all([
+        listViewpoints({
+          leaderIds: [leaderA.id],
+          domainTag: filterDomain,
+        }),
+        listViewpoints({
+          leaderIds: [leaderB.id],
+          domainTag: filterDomain,
+        }),
+      ]);
+
+      return {
+        domainTag: (filterDomain ?? 'all') as DomainTag | 'all',
+        leaderA,
+        leaderB,
+        viewpointsA,
+        viewpointsB,
+      };
+    });
   } catch (error) {
     console.error('getPkComparison failed:', error);
     throw new Error('加载双人 PK 对比失败。', { cause: error });

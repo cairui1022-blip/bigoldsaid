@@ -319,26 +319,75 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '6mb' }));
 
-  // Lightweight gzip compression for JSON API responses >= 1 KB
+  // Public GET ETag/304 + gzip compression for JSON API responses
+  const PUBLIC_CACHEABLE_API_PREFIXES = [
+    '/api/leaders',
+    '/api/viewpoints',
+    '/api/horizon-matrix',
+    '/api/leaderboard/credibility',
+    '/api/paper-product-bridges',
+    '/api/daily-briefing',
+    '/api/digest/weekly',
+    '/api/pk',
+  ];
+
   app.use('/api', (req, res, next) => {
     const acceptEncoding = String(req.headers['accept-encoding'] ?? '');
-    if (!/\bgzip\b/i.test(acceptEncoding)) {
+    const wantsGzip = /\bgzip\b/i.test(acceptEncoding);
+    const reqPath = req.originalUrl.split('?')[0];
+    const isPublicCacheableGet =
+      req.method === 'GET' &&
+      !req.headers.authorization &&
+      PUBLIC_CACHEABLE_API_PREFIXES.some(
+        (prefix) => reqPath === prefix || reqPath.startsWith(`${prefix}/`)
+      );
+
+    if (!wantsGzip && !isPublicCacheableGet) {
       return next();
     }
+
     const origJson = res.json.bind(res);
     res.json = ((body: unknown) => {
       if (res.headersSent) return res;
       const jsonStr = JSON.stringify(body);
-      if (typeof jsonStr !== 'string' || Buffer.byteLength(jsonStr, 'utf8') < 1024) {
+      if (typeof jsonStr !== 'string') {
         return origJson(body);
       }
+
       const rawBuf = Buffer.from(jsonStr, 'utf8');
+      const existingCacheControl = String(res.getHeader('Cache-Control') ?? '');
+      const allowHttpCache =
+        isPublicCacheableGet &&
+        res.statusCode === 200 &&
+        !/no-store/i.test(existingCacheControl);
+
+      if (allowHttpCache) {
+        const etag = `W/"${createHash('sha1').update(rawBuf).digest('base64url').slice(0, 16)}"`;
+        res.setHeader('ETag', etag);
+        res.setHeader('Vary', 'Accept-Encoding, Authorization');
+        if (!existingCacheControl) {
+          res.setHeader('Cache-Control', 'public, max-age=30, stale-while-revalidate=120');
+        }
+        const ifNoneMatch = req.headers['if-none-match'];
+        if (typeof ifNoneMatch === 'string' && ifNoneMatch.split(',').map((s) => s.trim()).includes(etag)) {
+          res.status(304).end();
+          return res;
+        }
+      }
+
+      if (!wantsGzip || rawBuf.length < 1024) {
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Content-Length', String(rawBuf.length));
+        res.end(rawBuf);
+        return res;
+      }
+
       gzipAsync(rawBuf, { level: 6 })
         .then((compressed) => {
           if (res.headersSent) return;
           res.setHeader('Content-Type', 'application/json; charset=utf-8');
           res.setHeader('Content-Encoding', 'gzip');
-          res.setHeader('Vary', 'Accept-Encoding');
+          res.setHeader('Vary', allowHttpCache ? 'Accept-Encoding, Authorization' : 'Accept-Encoding');
           res.setHeader('Content-Length', String(compressed.length));
           res.end(compressed);
         })
@@ -1860,8 +1909,13 @@ async function startServer() {
         archiveAsOf: z.iso.datetime().optional(),
       }).safeParse(req.query);
       if (!archive.success) return res.status(400).json({ error: '周报页码参数无效。' });
-      const digest = await buildWeeklyDigest({ leaderIds, domains, ...archive.data });
-      digest.aiAvailable = await hasTextAi();
+      const cachedDigest = await buildWeeklyDigest({
+        leaderIds,
+        domains,
+        ...archive.data,
+        archiveLimit: archive.data.archiveLimit ?? 24,
+      });
+      const digest = { ...cachedDigest, aiAvailable: await hasTextAi() };
 
       if (req.query.withAi === '1' && digest.aiAvailable && digest.watchlistHighlights.length > 0) {
         const digestRateKey = `ai-digest:${req.user?.uid ?? req.ip ?? 'anon'}`;
@@ -2198,6 +2252,11 @@ async function startServer() {
     }
   });
 
+  // Lightweight health probe (no DB round-trip)
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true });
+  });
+
   // Return clean 404 JSON for unknown /api/* routes instead of falling through to SPA HTML
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API 接口不存在' });
@@ -2205,38 +2264,65 @@ async function startServer() {
 
   // Frontend Vite middleware (dev) or static dist serving (prod)
   if (process.env.NODE_ENV !== 'production') {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
+    const viteReady = import('vite').then(({ createServer: createViteServer }) =>
+      createViteServer({
+        server: {
+          middlewareMode: true,
+          hmr: false,
+          ws: false,
+          watch: process.env.DISABLE_HMR === 'true' ? null : undefined,
+        },
+        appType: 'spa',
+      })
+    );
+    viteReady.catch((err) => {
+      console.error('Failed to initialize Vite dev middleware:', err);
     });
-    app.use(vite.middlewares);
+    app.use((req, res, next) => {
+      viteReady.then((vite) => vite.middlewares(req, res, next), next);
+    });
   } else {
     const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
+    app.use(
+      express.static(distPath, {
+        setHeaders(res, filePath) {
+          if (filePath.endsWith('index.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          } else if (/[\\/]assets[\\/][^\\/]+-[a-zA-Z0-9_-]{8,}\.(js|css)$/.test(filePath)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else if (/\.(png|jpe?g|webp|svg|ico|woff2?)$/i.test(filePath)) {
+            res.setHeader('Cache-Control', 'public, max-age=604800');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
 
-  const PORT = Number(process.env.PORT || 3000);
+  // Dev server must always listen on port 3000 (container PORT=8080 is used by the platform proxy)
+  const PORT =
+    process.env.NODE_ENV === 'production' ? Number(process.env.PORT || 3000) : 3000;
   const host = process.env.HOST || '0.0.0.0';
   app.listen(PORT, host, () => {
     console.log(`Server listening on http://${host}:${PORT}`);
     startAutoCrawlScheduler();
-    // Non-blocking warm-up so first tab clicks hit warm DB pool & server cache
+    // Gently staggered non-blocking warm-up so cold boot serves first paint fast without a DB stampede
     setTimeout(() => {
-      void Promise.allSettled([
-        listLeaders(),
-        listViewpointPage({ days: 7, asOf: new Date() }, 20, 0),
-        getHorizonMatrix({ timeHorizon: '3y' }),
-        listPaperProductBridges({}),
-        listViewpointPage({ platform: 'paper' }, 100, 0),
-        buildWeeklyDigest({ archiveLimit: 0, archiveOffset: 0 }),
-        buildDailyBriefing({}),
-        getLeaderCredibilityLeaderboard(),
-      ]);
-    }, 500);
+      void (async () => {
+        try {
+          await listLeaders();
+          await listViewpointPage({ days: 7, asOf: new Date() }, 20, 0);
+          await getLeaderCredibilityLeaderboard();
+          await getHorizonMatrix({ timeHorizon: '3y' });
+          await Promise.allSettled([listPaperProductBridges({}), buildDailyBriefing({})]);
+        } catch {
+          // Warm-up failures are non-fatal; live routes retry on demand
+        }
+      })();
+    }, 3000);
   });
 }
 

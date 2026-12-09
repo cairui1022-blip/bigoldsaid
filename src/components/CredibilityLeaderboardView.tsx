@@ -24,6 +24,7 @@ interface CredibilityLeaderboardViewProps {
 }
 
 type SortKey = 'accuracy' | 'reviewed' | 'delay' | 'upcoming';
+type FilterMode = 'all' | 'ranked' | 'reviewed' | 'misses';
 
 const LEADERBOARD_URL = '/api/leaderboard/credibility';
 
@@ -41,7 +42,7 @@ export function CredibilityLeaderboardView({
 
   const [sortBy, setSortBy] = useState<SortKey>('accuracy');
   const [category, setCategory] = useState<string>('all');
-  const [reviewedOnly, setReviewedOnly] = useState<boolean>(false);
+  const [filterMode, setFilterMode] = useState<FilterMode>('all');
   const [search, setSearch] = useState<string>('');
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
 
@@ -79,11 +80,18 @@ export function CredibilityLeaderboardView({
     return Array.from(set);
   }, [data]);
 
+  const rankedLeaderCount = useMemo(() => {
+    if (!data) return 0;
+    return data.entries.filter((e) => e.totalReviewed >= MIN_CREDIBILITY_SAMPLE).length;
+  }, [data]);
+
   const filteredEntries = useMemo(() => {
     if (!data) return [];
     const q = search.trim();
     const list = data.entries.filter((entry) => {
-      if (reviewedOnly && entry.totalReviewed === 0) return false;
+      if (filterMode === 'ranked' && entry.totalReviewed < MIN_CREDIBILITY_SAMPLE) return false;
+      if (filterMode === 'reviewed' && entry.totalReviewed === 0) return false;
+      if (filterMode === 'misses' && entry.delayed === 0 && entry.falsified === 0) return false;
       if (category !== 'all' && entry.leader.category !== category) return false;
       if (q && !matchesLeaderQuery(entry.leader, q)) return false;
       return true;
@@ -103,7 +111,28 @@ export function CredibilityLeaderboardView({
       return b.upcomingCount - a.upcomingCount || b.totalPredictions - a.totalPredictions;
     });
     return sorted;
-  }, [data, search, category, reviewedOnly, sortBy]);
+  }, [data, search, category, filterMode, sortBy]);
+
+  const expandableVisibleIds = useMemo(
+    () => filteredEntries.filter((e) => e.reviewedItems.length > 0).map((e) => e.leader.id),
+    [filteredEntries]
+  );
+
+  const allVisibleExpanded =
+    expandableVisibleIds.length > 0 && expandableVisibleIds.every((id) => expandedIds.has(id));
+
+  const toggleExpandAll = () => {
+    setExpandedIds((prev) => {
+      if (allVisibleExpanded) {
+        const next = new Set(prev);
+        for (const id of expandableVisibleIds) next.delete(id);
+        return next;
+      }
+      const next = new Set(prev);
+      for (const id of expandableVisibleIds) next.add(id);
+      return next;
+    });
+  };
 
   const toggleExpand = (leaderId: string) => {
     setExpandedIds((prev) => {
@@ -175,13 +204,13 @@ export function CredibilityLeaderboardView({
           </div>
           <div className="px-5 py-3.5">
             <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              {t('有复盘记录人物 / 待核验', 'Reviewed Leaders / Overdue')}
+              {t(`正式上榜 (≥${MIN_CREDIBILITY_SAMPLE}条) / 有复盘人物`, `Ranked (≥${MIN_CREDIBILITY_SAMPLE}) / Tracked`)}
             </p>
             <p className="mt-1 text-xl font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-50">
-              {data.summary.leadersWithTrackRecord}
+              {rankedLeaderCount}
               <span className="text-sm font-normal text-slate-400">
                 {' '}
-                / {data.summary.totalOverdueUnverified}
+                / {data.summary.leadersWithTrackRecord}
               </span>
             </p>
           </div>
@@ -215,18 +244,33 @@ export function CredibilityLeaderboardView({
           ))}
         </select>
 
-        <button
-          type="button"
-          aria-pressed={reviewedOnly}
-          onClick={() => setReviewedOnly((v) => !v)}
-          className={`h-9 px-3 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
-            reviewedOnly
-              ? 'border-slate-900 bg-slate-900 text-white dark:border-slate-100 dark:bg-slate-100 dark:text-slate-900'
-              : 'bg-white dark:bg-[#11141B] border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
-          }`}
+        <div
+          className="inline-flex items-center rounded-md border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 p-0.5 shrink-0"
+          role="group"
+          aria-label={t('复盘范围筛选', 'Filter coverage')}
         >
-          {t('仅看有复盘', 'Reviewed Only')}
-        </button>
+          {(
+            [
+              { key: 'all', label: t('全部', 'All') },
+              { key: 'ranked', label: t(`正式上榜(≥${MIN_CREDIBILITY_SAMPLE})`, `Ranked(≥${MIN_CREDIBILITY_SAMPLE})`) },
+              { key: 'reviewed', label: t('有复盘', 'Reviewed') },
+              { key: 'misses', label: t('含延期/证伪', 'Delayed/False') },
+            ] as const
+          ).map((opt) => (
+            <button
+              key={opt.key}
+              type="button"
+              onClick={() => setFilterMode(opt.key)}
+              className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+                filterMode === opt.key
+                  ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-50 shadow-2xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
 
         <div
           className="inline-flex items-center rounded-md border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 p-0.5 shrink-0"
@@ -255,6 +299,16 @@ export function CredibilityLeaderboardView({
             </button>
           ))}
         </div>
+
+        {expandableVisibleIds.length > 0 && (
+          <button
+            type="button"
+            onClick={toggleExpandAll}
+            className="h-9 px-3 text-xs font-medium rounded-md border bg-white dark:bg-[#11141B] border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+          >
+            {allVisibleExpanded ? t('收起明细', 'Collapse All') : t('展开全部明细', 'Expand All')}
+          </button>
+        )}
       </div>
 
       {/* Error */}
@@ -282,7 +336,7 @@ export function CredibilityLeaderboardView({
                 <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40 text-[11px] text-slate-500 dark:text-slate-400">
                   <th className="py-2.5 pl-4 pr-3 text-left font-medium w-8">#</th>
                   <th className="py-2.5 px-3 text-left font-medium">{t('人物 / 机构', 'Leader')}</th>
-                  <th className="py-2.5 px-3 text-right font-medium">{t('兑现率', 'Accuracy')}</th>
+                  <th className="py-2.5 px-3 text-right font-medium">{t('兑现率 / 分布', 'Accuracy')}</th>
                   <th className="py-2.5 px-3 text-right font-medium">{t('已复盘', 'Reviewed')}</th>
                   <th className="py-2.5 px-3 text-right font-medium">{t('兑现', 'Met')}</th>
                   <th className="py-2.5 px-3 text-right font-medium">{t('部分', 'Part')}</th>
@@ -297,11 +351,18 @@ export function CredibilityLeaderboardView({
                   const eligibleForRanking = entry.totalReviewed >= MIN_CREDIBILITY_SAMPLE;
                   const isExpanded = expandedIds.has(entry.leader.id);
                   const hasEvidence = entry.reviewedItems.length > 0;
+                  const total = entry.totalReviewed || 1;
                   return (
                     <React.Fragment key={entry.leader.id}>
                       <tr className="hover:bg-slate-50/60 dark:hover:bg-slate-900/35 transition-colors">
                         <td className="py-3 pl-4 pr-3 font-mono tabular-nums text-slate-400">
-                          {eligibleForRanking && (sortBy === 'accuracy' || sortBy === 'delay') ? idx + 1 : '—'}
+                          {eligibleForRanking && (sortBy === 'accuracy' || sortBy === 'delay') ? (
+                            <span className="font-semibold text-slate-700 dark:text-slate-200">
+                              {idx + 1}
+                            </span>
+                          ) : (
+                            '—'
+                          )}
                         </td>
                         <td className="py-3 px-3">
                           <div className="flex items-center gap-2.5 min-w-[200px]">
@@ -351,21 +412,64 @@ export function CredibilityLeaderboardView({
                         </td>
 
                         <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
-                          {entry.accuracyRate !== null ? (
-                            <span
-                              className={`font-semibold ${
-                                entry.accuracyRate >= 70
-                                  ? 'text-emerald-700 dark:text-emerald-400'
-                                  : entry.accuracyRate >= 40
-                                    ? 'text-amber-700 dark:text-amber-400'
-                                    : 'text-red-700 dark:text-red-400'
-                              }`}
-                            >
-                              {entry.accuracyRate}%
-                            </span>
-                          ) : (
-                            <span className="text-slate-500 dark:text-slate-400">{entry.totalReviewed ? t('样本不足', 'Small sample') : '—'}</span>
-                          )}
+                          <div className="inline-flex flex-col items-end gap-1">
+                            {entry.accuracyRate !== null ? (
+                              <span
+                                className={`font-semibold ${
+                                  entry.accuracyRate >= 70
+                                    ? 'text-emerald-700 dark:text-emerald-400'
+                                    : entry.accuracyRate >= 40
+                                      ? 'text-amber-700 dark:text-amber-400'
+                                      : 'text-red-700 dark:text-red-400'
+                                }`}
+                              >
+                                {entry.accuracyRate}%
+                              </span>
+                            ) : (
+                              <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                                {entry.totalReviewed > 0
+                                  ? t(
+                                      `样本不足 (${entry.totalReviewed}/${MIN_CREDIBILITY_SAMPLE})`,
+                                      `Small (${entry.totalReviewed}/${MIN_CREDIBILITY_SAMPLE})`
+                                    )
+                                  : '—'}
+                              </span>
+                            )}
+                            {entry.totalReviewed > 0 && (
+                              <div
+                                className="w-16 h-1 rounded-full overflow-hidden bg-slate-100 dark:bg-slate-800 flex"
+                                title={t(
+                                  `兑现 ${entry.fulfilled} · 部分 ${entry.partiallyMet} · 延期 ${entry.delayed} · 证伪 ${entry.falsified}`,
+                                  `Met ${entry.fulfilled} · Partial ${entry.partiallyMet} · Delayed ${entry.delayed} · Falsified ${entry.falsified}`
+                                )}
+                              >
+                                {entry.fulfilled > 0 && (
+                                  <span
+                                    className="bg-emerald-500 dark:bg-emerald-400 h-full"
+                                    style={{ width: `${(entry.fulfilled / total) * 100}%` }}
+                                  />
+                                )}
+                                {entry.partiallyMet > 0 && (
+                                  <span
+                                    className="bg-slate-400 dark:bg-slate-500 h-full"
+                                    style={{ width: `${(entry.partiallyMet / total) * 100}%` }}
+                                  />
+                                )}
+                                {entry.delayed > 0 && (
+                                  <span
+                                    className="bg-amber-500 dark:bg-amber-400 h-full"
+                                    style={{ width: `${(entry.delayed / total) * 100}%` }}
+                                  />
+                                )}
+                                {entry.falsified > 0 && (
+                                  <span
+                                    className="bg-red-500 dark:bg-red-400 h-full"
+                                    style={{ width: `${(entry.falsified / total) * 100}%` }}
+                                  />
+                                )}
+                              </div>
+                            )}
+                          </div>
                         </td>
 
                         <td className="py-3 px-3 text-right font-mono tabular-nums font-medium text-slate-900 dark:text-slate-100">
@@ -429,65 +533,81 @@ export function CredibilityLeaderboardView({
                                       : item.statusLabel === '部分兑现' ||
                                           item.statusLabel.includes('已确认') ||
                                           item.statusLabel.includes('已有公开案例')
-                                        ? 'text-amber-700 dark:text-amber-400'
-                                        : 'text-red-700 dark:text-red-400';
+                                        ? 'text-slate-700 dark:text-slate-300'
+                                        : item.statusLabel === '已延期'
+                                          ? 'text-amber-700 dark:text-amber-400'
+                                          : 'text-red-700 dark:text-red-400';
+                                  const spokenDate =
+                                    item.viewpoint.sourcePublishedDate ??
+                                    item.viewpoint.publishedAt?.slice(0, 10);
                                   return (
-                                  <div
-                                    key={item.viewpoint.id}
-                                    className="py-2 first:pt-0 last:pb-0 flex flex-col sm:flex-row sm:items-start justify-between gap-2"
-                                  >
-                                    <div className="min-w-0 space-y-1">
-                                      <div className="flex flex-wrap items-center gap-x-2 text-[11px]">
-                                        <span className={`font-semibold ${statusTone}`}>
-                                          {item.statusLabel}
-                                        </span>
-                                        <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">
-                                          ·
-                                        </span>
-                                        <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                                          {t('核验于 ', 'Verified ')}
-                                          {item.date}
-                                        </span>
-                                        <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">
-                                          ·
-                                        </span>
-                                        <span className="text-slate-500 dark:text-slate-400">
-                                          {localizeDomain(item.viewpoint.domainTag, lang)}
-                                        </span>
-                                      </div>
-                                      <button
-                                        type="button"
-                                        onClick={() => onSelectEvidence(item.viewpoint)}
-                                        className="text-left text-xs font-medium text-slate-900 dark:text-slate-100 hover:text-blue-700 dark:hover:text-blue-400"
-                                      >
-                                        {item.viewpoint.summary}
-                                      </button>
-                                      <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
-                                        {item.note}
-                                      </p>
-                                    </div>
-                                    <div className="flex items-center gap-3 shrink-0 text-[11px]">
-                                      <button
-                                        type="button"
-                                        onClick={() => onSelectEvidence(item.viewpoint)}
-                                        className="inline-flex items-center gap-1 text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap"
-                                      >
-                                        <FileSearch className="w-3 h-3" />
-                                        {t('原声证据', 'Evidence')}
-                                      </button>
-                                      {item.url && (
-                                        <a
-                                          href={item.url}
-                                          target="_blank"
-                                          rel="noreferrer"
-                                          className="inline-flex items-center gap-1 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 whitespace-nowrap"
+                                    <div
+                                      key={item.viewpoint.id}
+                                      className="py-2 first:pt-0 last:pb-0 flex flex-col sm:flex-row sm:items-start justify-between gap-2"
+                                    >
+                                      <div className="min-w-0 space-y-1">
+                                        <div className="flex flex-wrap items-center gap-x-2 text-[11px]">
+                                          <span className={`font-semibold ${statusTone}`}>
+                                            {item.statusLabel}
+                                          </span>
+                                          {spokenDate && (
+                                            <>
+                                              <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">
+                                                ·
+                                              </span>
+                                              <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                                                {t('原话 ', 'Spoken ')}
+                                                {spokenDate}
+                                              </span>
+                                            </>
+                                          )}
+                                          <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">
+                                            ·
+                                          </span>
+                                          <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                                            {t('核验 ', 'Verified ')}
+                                            {item.date}
+                                          </span>
+                                          <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">
+                                            ·
+                                          </span>
+                                          <span className="text-slate-500 dark:text-slate-400">
+                                            {localizeDomain(item.viewpoint.domainTag, lang)}
+                                          </span>
+                                        </div>
+                                        <button
+                                          type="button"
+                                          onClick={() => onSelectEvidence(item.viewpoint)}
+                                          className="text-left text-xs font-medium text-slate-900 dark:text-slate-100 hover:text-blue-700 dark:hover:text-blue-400"
                                         >
-                                          {t('核验出处', 'Source')}
-                                          <ExternalLink className="w-3 h-3" />
-                                        </a>
-                                      )}
+                                          {item.viewpoint.summary}
+                                        </button>
+                                        <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
+                                          {item.note}
+                                        </p>
+                                      </div>
+                                      <div className="flex items-center gap-3 shrink-0 text-[11px]">
+                                        <button
+                                          type="button"
+                                          onClick={() => onSelectEvidence(item.viewpoint)}
+                                          className="inline-flex items-center gap-1 text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap"
+                                        >
+                                          <FileSearch className="w-3 h-3" />
+                                          {t('原声证据', 'Evidence')}
+                                        </button>
+                                        {item.url && (
+                                          <a
+                                            href={item.url}
+                                            target="_blank"
+                                            rel="noreferrer"
+                                            className="inline-flex items-center gap-1 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 whitespace-nowrap"
+                                          >
+                                            {t('核验出处', 'Source')}
+                                            <ExternalLink className="w-3 h-3" />
+                                          </a>
+                                        )}
+                                      </div>
                                     </div>
-                                  </div>
                                   );
                                 })}
                               </div>

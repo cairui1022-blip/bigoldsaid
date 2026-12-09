@@ -146,12 +146,15 @@ test('a confirmed result with an unverified original source is not settled', () 
 });
 
 test('an interim milestone stays in the due queue rather than becoming a final result', () => {
-  const row = prediction('as a paid service in Austin in June', '2025-01-29', {
-    leader: { ...prediction('', '2025-01-29').leader, name: 'Elon Musk' },
-    source: { ...prediction('', '2025-01-29').source!, sourceUrl: 'https://ir.tesla.com/webcast-2025-01-29' },
+  const row = prediction('Global electricity demand from data centres is set to more than double over the next five years', '2025-04-10', {
+    leader: { ...prediction('', '2025-04-10').leader, name: 'Fatih Birol' },
+    source: {
+      ...prediction('', '2025-04-10').source!,
+      sourceUrl: 'https://www.iea.org/news/ai-is-set-to-drive-surging-electricity-demand-from-data-centres-while-offering-the-potential-to-transform-how-the-energy-sector-works',
+    },
   });
-  assert.equal(forecast.forecastProgress(row, '2026-11-29')?.label, '已确认奥斯汀试运营');
-  assert.equal(isReviewDue(row, new Date('2026-11-29T01:00:00Z')), true);
+  assert.equal(forecast.forecastProgress(row, '2031-01-15')?.label, '已有基线数据，2030 年结果待核');
+  assert.equal(isReviewDue(row, new Date('2031-01-15T01:00:00Z')), true);
 });
 
 test('online research previews require an anchored forecast whose target period has begun', () => {
