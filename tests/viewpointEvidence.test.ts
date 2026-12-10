@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import { Pool } from 'pg';
-import { getViewpoint } from '../src/db/repository.ts';
+import { getViewpoint, listViewpointPage } from '../src/db/repository.ts';
+import { invalidatePublicReadCache } from '../src/lib/serverCache.ts';
 import { RECENT_QUARTER_2026_ITEMS } from '../src/db/seedRecentQuarter2026.ts';
 import { formatMarkdownCitation } from '../src/lib/format.ts';
 import { forecastTarget } from '../src/lib/forecastTimeline.ts';
@@ -20,9 +21,11 @@ type EvidenceFixture = {
   date: string;
   verified: boolean;
   citation?: string;
+  createdAt?: string;
 };
 
 function useViewpointFixtures(t: TestContext, fixtures: EvidenceFixture[]) {
+  t.after(invalidatePublicReadCache);
   const read = async (query: string | { text: string }, params: unknown[] = []) => {
     const text = typeof query === 'string' ? query : query.text;
     if (/^(begin|commit)$|^select pg_advisory_xact_lock|^\s*do \$\$/i.test(text)) return { rows: [] };
@@ -30,17 +33,37 @@ function useViewpointFixtures(t: TestContext, fixtures: EvidenceFixture[]) {
       return { rows: [[params[0] === 'seed_schema_fingerprint' ? '2026-12-08-recent-quarter-wave-1' : 'applied']] };
     }
     if (/^select "id" from "leaders"/i.test(text)) return { rows: [['leader']] };
+    const createdAt = (f: EvidenceFixture) => f.createdAt ?? '2026-12-08T08:00:00Z';
+    let matched = fixtures;
+    const recorded = text.match(/"atomic_viewpoints"\."created_at" >= \$(\d+).*"atomic_viewpoints"\."created_at" < \$(\d+)/);
+    if (recorded) {
+      const start = Date.parse(String(params[Number(recorded[1]) - 1]));
+      const end = Date.parse(String(params[Number(recorded[2]) - 1]));
+      matched = matched.filter(f => Date.parse(createdAt(f)) >= start && Date.parse(createdAt(f)) < end);
+    }
+    const keyword = text.match(/strpos\(lower\(coalesce\("raw_contents"\."title", ''\)\), \$(\d+)\)/);
+    if (keyword) {
+      matched = matched.filter(f => f.title.toLowerCase().includes(String(params[Number(keyword[1]) - 1])));
+    }
+    if (/^select "atomic_viewpoints"\."id", "atomic_viewpoints"\."leader_id", "atomic_viewpoints"\."viewpoint_type"/i.test(text)) {
+      return { rows: matched.filter(f => f.verified).map(f => [
+        f.id, 'leader', 'prediction', f.date, true, null, '摘要', f.quote, f.sourceUrl, f.title,
+      ]) };
+    }
+    if (/"atomic_viewpoints"\."id" not in/i.test(text)) matched = matched.filter(f => !params.includes(f.id));
+    if (/^select count\(\*\)/i.test(text)) return { rows: [[matched.length]] };
     if (/from "atomic_viewpoints" inner join "leaders"/i.test(text)) {
-      const fixture = fixtures.find(f => f.id === params[0]);
-      if (!fixture) return { rows: [] };
-      return { rows: [[
-        // Viewpoint, leader and detailed source projections (pg driver array mode).
+      if (/"raw_contents"\."raw_text"/.test(text)) matched = matched.filter(f => f.id === params[0]);
+      const limit = text.match(/ limit \$(\d+)/i);
+      if (limit) matched = matched.slice(0, Number(params[Number(limit[1]) - 1]));
+      return { rows: matched.map(fixture => [
+        // Viewpoint, leader and source projections (pg driver array mode).
         fixture.id, 'leader', 'source', '摘要', fixture.quote, null, null, null, fixture.citation ?? null,
         'prediction', '工业制造与物流', 'none', null, null, 'pending', null, null, null, null, false,
-        fixture.verified, fixture.verified ? { kind: 'first_published' } : null, fixture.date, '2026-12-08T08:00:00Z',
+        fixture.verified, fixture.verified ? { kind: 'first_published' } : null, fixture.date, createdAt(fixture),
         'leader', fixture.name, null, 'CEO', 'Company', 'CS', 'slate', null, null,
         'source', 'news', fixture.sourceUrl, fixture.title, fixture.rawText,
-      ]] };
+      ]) };
     }
     assert.fail(`Unexpected statement: ${text}`);
   };
@@ -94,4 +117,30 @@ test('the NeurIPS agenda is shown in local time without verifying the old five-y
   assert.match(markdown, /来源日期待核.*引文待核/);
   assert.doesNotMatch(markdown, /2024-12-14|发言日 2024-12-13/);
   assert.equal((await getViewpoint(other.id))?.conferenceAgenda, undefined);
+});
+
+test('duplicate cards count once before paging, but the alternate title and recorded day still match', async t => {
+  const first = {
+    id: 'first-copy', name: 'Fixture', sourceUrl: 'https://x.com/fixture/status/2234567890', title: 'Direct post',
+    rawText: 'Before and after the verified statement.', quote: 'We plan to exceed a million manufactured units in the next fiscal year.',
+    date: '2026-12-07T06:00:00Z', verified: true, createdAt: '2026-12-08T08:00:00Z',
+  };
+  const alternate = {
+    ...first, id: 'later-copy', sourceUrl: 'https://example.com/news', title: 'Industry journal', createdAt: '2026-12-09T08:00:00Z',
+  };
+  useViewpointFixtures(t, [first, alternate]);
+
+  const all = await listViewpointPage({}, 1, 0);
+  assert.equal(all.total, 1);
+  assert.deepEqual(all.viewpoints.map(v => v.id), [first.id]);
+  assert.equal(all.viewpoints[0].relatedSources?.[0]?.url, alternate.sourceUrl);
+
+  for (const filters of [{ search: 'industry journal' }, { dateBasis: 'recorded' as const, day: '2026-12-09' }]) {
+    const match = await listViewpointPage(filters, 1, 0);
+    assert.equal(match.total, 1);
+    assert.deepEqual(match.viewpoints.map(v => v.id), [alternate.id]);
+  }
+  const oldLink = await getViewpoint(alternate.id);
+  assert.equal(oldLink?.id, alternate.id);
+  assert.equal(oldLink?.relatedSources?.[0]?.url, first.sourceUrl);
 });

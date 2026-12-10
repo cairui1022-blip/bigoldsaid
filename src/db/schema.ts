@@ -52,10 +52,12 @@ export type AutoCrawlHoldReason = 'source_unreadable' | 'quote_not_found' | 'dat
 export interface AutoCrawlSourceCheck {
   host: string;
   outcome: 'verified' | AutoCrawlHoldReason;
+  checkedAt?: string;
 }
 
 export interface AutoCrawlLeaderLog extends AutoCrawlTarget {
   status?: 'running' | 'completed' | 'failed'; // Absent on legacy runs.
+  finishedAt?: string;
   sourceChecks?: AutoCrawlSourceCheck[];
   discovered: number;
   published: number;

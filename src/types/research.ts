@@ -120,6 +120,7 @@ export interface ViewpointRecord {
   dateDetails?: DateDetails | null;
   /** Supporting schedule only; not evidence of when the quoted words were published. */
   conferenceAgenda?: ConferenceAgenda;
+  relatedSources?: Array<{ url: string; title: string | null }>;
   leader: {
     id: string;
     name: string;
@@ -376,6 +377,8 @@ export interface DailyBriefingResponse {
   aiAvailable: boolean;
   aiSnapshot: DailyBriefingAiSnapshot | null;
   availableDates: string[];
+  /** Distinct public viewpoints ingested on `date`, across the whole site. */
+  recordedCount: number;
   unreadCount: number;
   recent24hCount: number;
   recent72hCount: number;

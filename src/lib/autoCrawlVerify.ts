@@ -1,4 +1,5 @@
-import { sourceKey } from './sourceEvidence.ts';
+import { isXPostUrl, publicCrawlCitationUrl, sourceKey } from './sourceEvidence.ts';
+import { publicationDate } from './publicationWindow.ts';
 
 export function normalizeForMatch(value: string): string {
   return value
@@ -90,4 +91,95 @@ export function resolvePublishedDate(
 
 export function sameSource(a: string, b: string): boolean {
   return sourceKey(a) === sourceKey(b);
+}
+
+type StatementEvidence = {
+  sourceUrl: string | null;
+  evidenceQuote: string;
+  summary: string;
+  publishedAt: Date | string;
+  viewpointType: string | null | undefined;
+};
+
+function statementDay(value: Date | string): string {
+  if (typeof value === 'string' && ISO_DATE.test(value)) return value;
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) ? publicationDate(date) : '';
+}
+
+// A localized path only matches the corresponding article on the same host. Do not
+// strip ordinary path segments or collapse different articles by title alone.
+function localizedStoryKey(key: string): string | null {
+  const localized = key.match(/^([^/]+)\/(?:en(?:-us|-gb)?|zh(?:-cn|-tw|-hans|-hant)?)\/(.+\/[\w-]{8,}(?:\?[^#]+)?)$/i);
+  return localized ? `${localized[1]}/${localized[2]}` : null;
+}
+
+export function sameStatementEvidence(a: StatementEvidence, b: StatementEvidence): boolean {
+  const day = statementDay(a.publishedAt);
+  if (!day || day !== statementDay(b.publishedAt) || a.viewpointType !== b.viewpointType) return false;
+  const quoteA = normalizeForMatch(a.evidenceQuote);
+  const quoteB = normalizeForMatch(b.evidenceQuote);
+  const short = Math.min(quoteA.length, quoteB.length);
+  const long = Math.max(quoteA.length, quoteB.length);
+  if (quoteA && quoteA === quoteB && short >= 25) return true;
+  if (!a.sourceUrl || !b.sourceUrl) return false;
+  const keyA = sourceKey(a.sourceUrl);
+  const keyB = sourceKey(b.sourceUrl);
+  if (keyA === keyB && quoteA && quoteA === quoteB) return true;
+  if (short < 25) return false;
+  if (keyA === keyB) {
+    return (short / long >= 0.76 && (quoteA.includes(quoteB) || quoteB.includes(quoteA)))
+      || textSimilarity(quoteA, quoteB) >= 0.84;
+  }
+  const storyA = localizedStoryKey(keyA);
+  const storyB = localizedStoryKey(keyB);
+  return !!storyA && storyA === storyB
+    && textSimilarity(quoteA, quoteB) >= 0.68 && textSimilarity(a.summary, b.summary) >= 0.45;
+}
+
+export interface PublicStatementIdentity extends StatementEvidence {
+  id: string;
+  leaderId: string;
+  sourceDateVerified: boolean;
+  title: string | null;
+  humanReviewed?: boolean;
+}
+
+// Apply before list paging so the counter, briefing and pages see the same cards.
+// Keep original rows and IDs intact for existing notes, links and admin edits.
+export function groupPublicStatements(rows: readonly PublicStatementIdentity[]) {
+  const hiddenIds = new Set<string>();
+  const relatedSources = new Map<string, Array<{ url: string; title: string | null }>>();
+  const buckets = new Map<string, PublicStatementIdentity[][]>();
+  const rank = (row: PublicStatementIdentity) => Number(!!row.humanReviewed) * 2 + Number(isXPostUrl(row.sourceUrl));
+  const eligible = rows.filter(row => row.sourceDateVerified && row.sourceUrl)
+    .sort((a, b) => rank(b) - rank(a));
+  for (const row of eligible) {
+    const key = `${row.leaderId}/${statementDay(row.publishedAt)}/${row.viewpointType}`;
+    const bucket = buckets.get(key) ?? [];
+    const group = bucket.find(([candidate]) => sameStatementEvidence(row, candidate));
+    if (group) {
+      hiddenIds.add(row.id);
+      group.push(row);
+    } else {
+      bucket.push([row]);
+      buckets.set(key, bucket);
+    }
+  }
+  for (const groups of buckets.values()) {
+    for (const group of groups) {
+      if (group.length < 2) continue;
+      const sources = new Map<string, { url: string; title: string | null }>();
+      for (const row of group) {
+        const url = publicCrawlCitationUrl(row.sourceUrl)?.href;
+        if (url && !sources.has(sourceKey(url))) sources.set(sourceKey(url), { url, title: row.title });
+      }
+      for (const row of group) {
+        const ownKey = sourceKey(row.sourceUrl!);
+        const alternates = [...sources].filter(([key]) => key !== ownKey).map(([, source]) => source);
+        if (alternates.length) relatedSources.set(row.id, alternates);
+      }
+    }
+  }
+  return { hiddenIds, relatedSources };
 }

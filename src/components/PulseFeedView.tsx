@@ -136,6 +136,7 @@ export function PulseFeedView({
   const loadedFeedUrl = useRef(initialCachedFeed ? feedUrl : null);
   const previousWatchFilter = useRef(watchFilterKey);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const resultStartRef = useRef<HTMLDivElement | null>(null);
 
   const todayIso = publicationDate(new Date());
 
@@ -343,19 +344,32 @@ export function PulseFeedView({
         </div>
       </div>
 
-      {/* Daily 3-Minute Research Briefing (Unread + Forecast Deadlines + Conflicts + Domain Heat) */}
-      <DailyBriefingPanel
-        active={active}
-        refreshVersion={refreshVersion}
-        leaders={leaders}
-        onOpenEvidenceById={onOpenEvidenceById}
-        onSelectEvidence={onSelectEvidence}
-        onOpenLeader={onOpenLeader}
-        onStartPkPair={onStartPkPair}
-      />
-
       {/* Unified Compact Toolbar + Collapsible Advanced Filters */}
       <div className="space-y-3">
+        <div
+          className="inline-flex items-center rounded-md border border-slate-200 bg-slate-100 p-0.5 dark:border-slate-800 dark:bg-slate-900"
+          role="group"
+          aria-label={t('日期口径', 'Date basis')}
+        >
+          {([
+            { basis: 'source', label: t('按来源日期', 'Source date') },
+            { basis: 'recorded', label: t('按入库日期', 'Recorded date') },
+          ] as const).map(option => (
+            <button
+              key={option.basis}
+              type="button"
+              aria-pressed={dateBasis === option.basis}
+              onClick={() => { setDateBasis(option.basis); setPage(1); }}
+              className={`whitespace-nowrap rounded px-2.5 py-1.5 text-xs font-medium ${
+                dateBasis === option.basis
+                  ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-800 dark:text-slate-50'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+              }`}
+            >
+              {option.label}
+            </button>
+          ))}
+        </div>
         <div className="flex flex-wrap items-center gap-2.5">
           {/* Primary Search */}
           <div className="relative flex-1 min-w-[220px]">
@@ -480,38 +494,6 @@ export function PulseFeedView({
         {advancedOpen && (
           <div className="p-4 rounded-lg bg-slate-50/80 dark:bg-slate-900/40 border border-slate-200 dark:border-slate-800 space-y-3">
             <div className="flex flex-wrap items-center gap-2.5">
-              {/* Date basis */}
-              <div
-                className="inline-flex items-center rounded-md border border-slate-200 bg-white p-0.5 dark:border-slate-700 dark:bg-[#11141B]"
-                role="group"
-                aria-label={t('日期口径', 'Date basis')}
-              >
-                {([
-                  { basis: 'source', label: t('按来源日期', 'Source date') },
-                  { basis: 'recorded', label: t('最近补录', 'Recently added') },
-                ] as const).map((option) => (
-                  <button
-                    key={option.basis}
-                    type="button"
-                    aria-pressed={dateBasis === option.basis}
-                    onClick={() => {
-                      if (option.basis === dateBasis) return;
-                      setDateBasis(option.basis);
-                      setDay('');
-                      setDays(7);
-                      setPage(1);
-                    }}
-                    className={`whitespace-nowrap rounded px-2.5 py-1 text-xs font-medium ${
-                      dateBasis === option.basis
-                        ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
-                        : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
-                    }`}
-                  >
-                    {option.label}
-                  </button>
-                ))}
-              </div>
-
               {/* Exact Date */}
               <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400">
                 <span className="whitespace-nowrap">{t('指定日期', 'Exact date')}</span>
@@ -719,6 +701,25 @@ export function PulseFeedView({
         )}
       </div>
 
+      <DailyBriefingPanel
+        active={active}
+        refreshVersion={refreshVersion}
+        leaders={leaders}
+        onOpenEvidenceById={onOpenEvidenceById}
+        onSelectEvidence={onSelectEvidence}
+        onOpenLeader={onOpenLeader}
+        onStartPkPair={onStartPkPair}
+        onShowRecordedDay={(date) => {
+          resetAllFilters();
+          setDateBasis('recorded');
+          setDay(date);
+          setAdvancedOpen(false);
+          resultStartRef.current?.focus({ preventScroll: true });
+          resultStartRef.current?.scrollIntoView({ block: 'start' });
+        }}
+      />
+
+      <div ref={resultStartRef} tabIndex={-1} className="scroll-mt-16" aria-label={t('观点列表', 'Viewpoint results')} />
       {/* Error State */}
       {error && (
         <div className="p-4 rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/40 text-xs text-red-700 dark:text-red-300">

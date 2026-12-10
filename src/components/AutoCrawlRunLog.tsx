@@ -61,7 +61,7 @@ function presentation(run: AutoCrawlRunRecord) {
   if (run.status === 'failed') return ['采集失败', 'text-rose-700 dark:text-rose-400'];
   if (run.status === 'interrupted') return ['已中断', 'text-rose-700 dark:text-rose-400'];
   if (run.status === 'completed') {
-    if (run.leadersFailed > 0) return ['部分失败', 'text-amber-700 dark:text-amber-400'];
+    if (run.leadersFailed > 0 || run.errorMessage) return ['部分失败', 'text-amber-700 dark:text-amber-400'];
     return [run.itemsPublished > 0 ? '已完成' : '已完成 · 无新增发布', 'text-emerald-700 dark:text-emerald-400'];
   }
   return ['状态未知', 'text-slate-500'];
@@ -71,7 +71,8 @@ function personStatus(detail: AutoCrawlLeaderLog | undefined, running: boolean) 
   if (!detail) return running ? '等待执行' : '未执行';
   if (detail.status === 'running') return running ? '执行中' : '未完成';
   if (detail.status === 'failed' || detail.error) return '失败';
-  return detail.status === 'completed' ? '完成' : '历史记录';
+  if (detail.status !== 'completed') return '历史记录';
+  return detail.discovered === 0 ? '完成 · 未发现候选' : '完成';
 }
 
 function RunDetails({ run, onSelectDate }: { run: AutoCrawlRunRecord; onSelectDate: (date: string) => void }) {
@@ -120,6 +121,9 @@ function RunDetails({ run, onSelectDate }: { run: AutoCrawlRunRecord; onSelectDa
           </p>
         )}
         {run.errorMessage && <p className="text-rose-700 dark:text-rose-400">原因：{run.errorMessage}</p>}
+        {run.trigger === 'scheduled' && run.retryOfRunId && run.finishedAt && (run.status !== 'completed' || run.leadersFailed > 0 || run.errorMessage) && (
+          <p className="text-amber-700 dark:text-amber-400">定时补跑已用完，下一次定时任务将继续轮巡。</p>
+        )}
         {people.length > 0 ? (
           <ul aria-label="人物与信源明细" className="grid grid-cols-1 sm:grid-cols-2 gap-2">
             {people.map(person => {
@@ -134,6 +138,9 @@ function RunDetails({ run, onSelectDate }: { run: AutoCrawlRunRecord; onSelectDa
                   {detail && (
                     <>
                       <p className="text-[11px]">发现 {detail.discovered} · 发布 {detail.published} · 待核验 {detail.queued} · 去重 {detail.deduplicated} · 过滤 {detail.rejected}</p>
+                      {detail.finishedAt && (
+                        <p className="text-[11px]">{detail.status === 'completed' ? '本轮成功完成：' : '本轮结束：'}<time dateTime={detail.finishedAt}>{timeLabel(detail.finishedAt)}</time></p>
+                      )}
                       <div className="border-t border-slate-100 dark:border-slate-800 pt-1.5">
                         {detail.sourceChecks?.length ? (
                           <ul aria-label="原文核验结果" className="space-y-1 text-[11px]">
@@ -141,10 +148,13 @@ function RunDetails({ run, onSelectDate }: { run: AutoCrawlRunRecord; onSelectDa
                               <li key={`${check.host}-${i}`} className="flex flex-wrap gap-x-2 gap-y-0.5">
                                 <span className="font-mono break-all">{check.host}</span>
                                 <span>{check.outcome === 'verified' ? '原文核验通过' : HOLD_REASON_LABELS[check.outcome]}</span>
+                                {check.checkedAt && <time className="tabular-nums" dateTime={check.checkedAt}>{timeLabel(check.checkedAt)}</time>}
                               </li>
                             ))}
                           </ul>
-                        ) : <p className="text-[11px]">{detail.sourceChecks ? '尚无原文核验记录' : '历史日志未记录信源'}</p>}
+                        ) : <p className="text-[11px]">{detail.sourceChecks
+                          ? '本轮未记录到原文核验，不代表该平台没有新发布。'
+                          : '历史日志未记录信源'}</p>}
                       </div>
                     </>
                   )}

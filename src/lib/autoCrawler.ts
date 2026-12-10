@@ -20,7 +20,7 @@ import {
   type DiscoveredPublicVoice,
 } from './gemini.ts';
 import { AiServiceError } from './aiServiceError.ts';
-import { manualPublicSourceUrl, publicCrawlCitationUrl, sourceKey } from './sourceEvidence.ts';
+import { manualPublicSourceUrl, publicCrawlCitationUrl } from './sourceEvidence.ts';
 import { readPublicSource } from './readPublicSource.ts';
 import {
   AUTO_CRAWL_DEFAULTS_VERSION,
@@ -34,11 +34,9 @@ import {
 } from './autoCrawlPolicy.ts';
 import {
   matchGroundingChunk,
-  normalizeForMatch,
   quoteFoundInSource,
   resolvePublishedDate,
-  sameSource,
-  textSimilarity,
+  sameStatementEvidence,
 } from './autoCrawlVerify.ts';
 import { invalidatePublicReadCache } from './serverCache.ts';
 import { beijingDayBounds, publicationDate } from './publicationWindow.ts';
@@ -115,14 +113,6 @@ function shiftDateDays(isoDate: string, deltaDays: number): string {
   const dt = new Date(`${isoDate}T00:00:00Z`);
   dt.setUTCDate(dt.getUTCDate() + deltaDays);
   return dt.toISOString().slice(0, 10);
-}
-
-function normalizeText(value: string): string {
-  return normalizeForMatch(value);
-}
-
-function jaccardSimilarity(a: string, b: string): number {
-  return textSimilarity(a, b);
 }
 
 function isSafePublicHttpUrl(rawUrl: string): URL | null {
@@ -387,26 +377,21 @@ async function publishCandidateViewpoint(
   tx: CrawlDatabase, params: CandidateViewpointInput, embedding: number[] | null,
 ): Promise<CandidatePublication> {
   await tx.execute(sourceIngestionLock);
-  const canonicalKey = sourceKey(params.sourceUrl);
-  const quoteNorm = normalizeText(params.evidenceQuote);
-
   const existingVps = await tx
     .select({
       id: atomicViewpoints.id,
       summary: atomicViewpoints.summary,
-      quote: atomicViewpoints.evidenceQuote,
+      evidenceQuote: atomicViewpoints.evidenceQuote,
       rawUrl: rawContents.sourceUrl,
+      publishedAt: atomicViewpoints.publishedAt,
+      viewpointType: atomicViewpoints.viewpointType,
     })
     .from(atomicViewpoints)
     .leftJoin(rawContents, eq(atomicViewpoints.rawContentId, rawContents.id))
-    .where(eq(atomicViewpoints.leaderId, params.leaderId));
+    .where(and(eq(atomicViewpoints.leaderId, params.leaderId), eq(atomicViewpoints.sourceDateVerified, true)));
 
   for (const existing of existingVps) {
-    if (
-      normalizeText(existing.quote) === quoteNorm ||
-      (existing.rawUrl && sourceKey(existing.rawUrl) === canonicalKey && jaccardSimilarity(existing.summary, params.summary) >= 0.45) ||
-      jaccardSimilarity(existing.summary, params.summary) >= 0.72
-    ) {
+    if (sameStatementEvidence({ ...existing, sourceUrl: existing.rawUrl }, params)) {
       return { status: 'duplicate', viewpointId: existing.id };
     }
   }
@@ -482,25 +467,33 @@ async function isDuplicateAgainstExisting(
   database: CrawlDatabase,
   leaderId: string,
   canonicalUrl: string,
-  item: DiscoveredPublicVoice
+  item: DiscoveredPublicVoice,
+  canPublish: boolean,
 ): Promise<boolean> {
-  const urlKey = sourceKey(canonicalUrl);
-  const quoteNorm = normalizeText(item.evidenceQuote);
-
+  const evidence = { ...item, sourceUrl: canonicalUrl };
   const existingVps = await database
     .select({
       summary: atomicViewpoints.summary,
-      quote: atomicViewpoints.evidenceQuote,
+      evidenceQuote: atomicViewpoints.evidenceQuote,
       rawUrl: rawContents.sourceUrl,
+      publishedAt: atomicViewpoints.publishedAt,
+      viewpointType: atomicViewpoints.viewpointType,
     })
     .from(atomicViewpoints)
     .leftJoin(rawContents, eq(atomicViewpoints.rawContentId, rawContents.id))
-    .where(eq(atomicViewpoints.leaderId, leaderId));
+    .where(and(eq(atomicViewpoints.leaderId, leaderId), eq(atomicViewpoints.sourceDateVerified, true)));
+  if (existingVps.some(existing => sameStatementEvidence({ ...existing, sourceUrl: existing.rawUrl }, evidence))) return true;
+  // A historical hold is not an already-published viewpoint. A recovered source
+  // whose date and quote now verify must be allowed to publish automatically.
+  if (canPublish) return false;
+
   const existingCands = await database
     .select({
       summary: autoCrawlCandidates.summary,
-      quote: autoCrawlCandidates.evidenceQuote,
+      evidenceQuote: autoCrawlCandidates.evidenceQuote,
       sourceUrl: autoCrawlCandidates.sourceUrl,
+      publishedAt: autoCrawlCandidates.publishedAt,
+      viewpointType: autoCrawlCandidates.viewpointType,
     })
     .from(autoCrawlCandidates)
     .where(and(
@@ -508,23 +501,7 @@ async function isDuplicateAgainstExisting(
       inArray(autoCrawlCandidates.status, ['pending', 'approved', 'auto_published'])
     ));
 
-  for (const existing of existingVps) {
-    if (normalizeText(existing.quote) === quoteNorm) return true;
-    if (existing.rawUrl && sourceKey(existing.rawUrl) === urlKey) {
-      if (jaccardSimilarity(existing.summary, item.summary) >= 0.45) return true;
-    }
-    if (jaccardSimilarity(existing.summary, item.summary) >= 0.72) return true;
-  }
-
-  for (const cand of existingCands) {
-    if (normalizeText(cand.quote) === quoteNorm) return true;
-    if (sourceKey(cand.sourceUrl) === urlKey && jaccardSimilarity(cand.summary, item.summary) >= 0.45) {
-      return true;
-    }
-    if (jaccardSimilarity(cand.summary, item.summary) >= 0.72) return true;
-  }
-
-  return false;
+  return existingCands.some(candidate => sameStatementEvidence(candidate, evidence));
 }
 
 export interface StartAutoCrawlOptions {
@@ -536,7 +513,7 @@ export interface StartAutoCrawlOptions {
   adminUid?: string;
 }
 
-type LatestScheduledRun = Pick<CrawlRun, 'id' | 'startedAt' | 'finishedAt' | 'status' | 'leadersFailed' | 'errorMessage' | 'lookbackDays' | 'targets' | 'details' | 'rotationNextOffset'>;
+type LatestScheduledRun = Pick<CrawlRun, 'id' | 'startedAt' | 'finishedAt' | 'status' | 'leadersFailed' | 'errorMessage' | 'lookbackDays' | 'targets' | 'details' | 'rotationNextOffset' | 'retryOfRunId'>;
 
 async function latestScheduledRun(database: CrawlDatabase): Promise<LatestScheduledRun | null> {
   const [run] = await database.select().from(autoCrawlRuns)
@@ -548,6 +525,10 @@ async function latestScheduledRun(database: CrawlDatabase): Promise<LatestSchedu
 function completedScheduleDate(run: LatestScheduledRun | null): string | null {
   return run?.status === 'completed' && !run.leadersFailed && !run.errorMessage && run.finishedAt
     ? publicationDate(run.startedAt) : null;
+}
+
+function retryExhausted(run: LatestScheduledRun | null): boolean {
+  return !!run?.retryOfRunId && !!run.finishedAt && !completedScheduleDate(run);
 }
 
 function incompleteTargets(run: LatestScheduledRun) {
@@ -616,6 +597,8 @@ async function launchAutoCrawl(options: StartAutoCrawlOptions): Promise<{
     const config = await readAutoCrawlConfig(database);
     const previous = scheduled ? await latestScheduledRun(database) : null;
     const successDate = completedScheduleDate(previous);
+    const exhausted = retryExhausted(previous);
+    const servedDate = exhausted && previous ? publicationDate(previous.startedAt) : successDate;
     const available = await hasTextAi();
     const failedAt = previous && !successDate && previous.status !== 'interrupted'
       ? previous.finishedAt?.getTime() ?? null : null;
@@ -624,7 +607,7 @@ async function launchAutoCrawl(options: StartAutoCrawlOptions): Promise<{
       hasApiKey: available,
       activeRunId,
       scheduleHourUtc8: config.scheduleHourUtc8,
-      lastScheduledDate: successDate,
+      lastScheduledDate: servedDate,
       now,
       lastAttemptAt: Math.max(lastScheduleAttemptAt ?? -Infinity, failedAt ?? -Infinity),
       retryCooldownMs: SCHEDULE_RETRY_COOLDOWN_MS,
@@ -645,25 +628,26 @@ async function launchAutoCrawl(options: StartAutoCrawlOptions): Promise<{
     }) : null;
     const batchSize = coverage?.batchSize ?? Math.max(1, Math.min(20, options.leadersCount ?? config.leadersPerRun));
     const explicit = new Set(options.leaderIds ?? []);
-    const retry = previous && !successDate ? previous : null;
+    const retry = previous && !successDate && !exhausted ? previous : null;
     const priorTargets = retry ? incompleteTargets(retry) : null;
     const retryIds = new Set(priorTargets?.map(target => target.leaderId)
       ?? retry?.details.filter(detail => detail.error).map(detail => detail.leaderId));
     const retryLeaders = allLeaders.filter(leader => retryIds.has(leader.id));
+    const rotationStart = exhausted ? previous?.rotationNextOffset ?? config.roundRobinOffset : config.roundRobinOffset;
     let selectedLeaders: typeof allLeaders;
     if (retryLeaders.length > 0) {
       selectedLeaders = retryLeaders;
     } else if (explicit.size > 0) {
       selectedLeaders = allLeaders.filter(leader => explicit.has(leader.id)).slice(0, 20);
     } else {
-      const start = config.roundRobinOffset % Math.max(1, rotationPool.length);
+      const start = rotationStart % Math.max(1, rotationPool.length);
       selectedLeaders = Array.from({ length: Math.min(batchSize, rotationPool.length) },
         (_, i) => rotationPool[(start + i) % rotationPool.length]);
     }
     const rotationNextOffset = scheduled
       ? retryLeaders.length > 0
         ? retry?.rotationNextOffset ?? config.roundRobinOffset
-        : (config.roundRobinOffset + selectedLeaders.length) % Math.max(1, rotationPool.length)
+        : (rotationStart + selectedLeaders.length) % Math.max(1, rotationPool.length)
       : null;
     const startedAt = new Date();
     if (shouldSkip(startedAt)) return null;
@@ -819,21 +803,22 @@ async function executeAutoCrawlRun(params: {
             continue;
           }
 
-          if (await isDuplicateAgainstExisting(database, leader.id, candidateUrl, item)) {
-            log.deduplicated += 1;
-            continue;
-          }
-
           const verified = await verifyCandidateSource({
             url: candidateUrl,
             evidenceQuote: item.evidenceQuote,
             claimedDate: item.publishedAt,
             window,
           });
-          log.sourceChecks!.push({ host: new URL(verified.url).hostname, outcome: verified.holdReason ?? 'verified' });
+          log.sourceChecks!.push({
+            host: new URL(verified.url).hostname, outcome: verified.holdReason ?? 'verified', checkedAt: new Date().toISOString(),
+          });
           const publishedAt = verified.publishedAt ?? item.publishedAt;
           const inferredPlatform = inferPlatformFromUrl(candidateUrl, item.platform);
           const canPublish = params.mode === 'auto_publish' && verified.quoteVerified;
+          if (await isDuplicateAgainstExisting(database, leader.id, candidateUrl, { ...item, publishedAt }, canPublish)) {
+            log.deduplicated += 1;
+            continue;
+          }
 
           const shared = {
             runId: params.runId,
@@ -899,6 +884,7 @@ async function executeAutoCrawlRun(params: {
         log.error = error instanceof AiServiceError ? CRAWL_AI_ERRORS[error.code]
           : searched ? '原文处理或入库失败。' : '检索请求失败。';
       }
+      log.finishedAt = new Date().toISOString();
 
       await persistProgress();
     }
@@ -1120,7 +1106,11 @@ export async function getAutoCrawlDashboardState() {
     isRunning: currentRunId !== null,
     activeRunId: currentRunId,
     hasApiKey,
-    nextScheduledRunLabel: config.enabled && !hasApiKey ? '联网采集服务暂不可用' : computeNextScheduledRunLabel(config),
+    nextScheduledRunLabel: config.enabled && !hasApiKey ? '联网采集服务暂不可用' : computeNextScheduledRunLabel({
+      ...config,
+      lastScheduledDate: retryExhausted(scheduledRun) && scheduledRun
+        ? publicationDate(scheduledRun.startedAt) : config.lastScheduledDate,
+    }),
     runs: runs.map(visibleCrawlRun),
     hasMorePending: candidates.length > 100,
     pendingCandidates: candidates.slice(0, 100).map(candidate => ({

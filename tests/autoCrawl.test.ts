@@ -28,6 +28,64 @@ test('a run that could not be created is retried later the same day', async () =
   assert.equal(harness.state.runs.length, 1, 'the same Beijing day must retry after the database recovers');
 });
 
+test('one persistently failing leader does not block the next daily batch', async () => {
+  const harness = createHarness({
+    leaderCount: 4,
+    config: { leadersPerRun: 2 },
+    search: ({ leaderName }) => {
+      if (leaderName === 'Leader 2') throw new Error('persistent failure');
+      return { items: [], groundingSources: [] };
+    },
+  });
+  await harness.tick();
+  await harness.tick('2026-12-07T00:15:00Z');
+  await harness.tick('2026-12-07T01:00:00Z');
+  assert.deepEqual(harness.state.searchCalls.map(call => call.leaderName), ['Leader 1', 'Leader 2', 'Leader 2']);
+  await harness.tick('2026-12-08T00:05:00Z');
+  assert.deepEqual(harness.state.searchCalls.slice(-2).map(call => call.leaderName), ['Leader 3', 'Leader 4']);
+  assert.equal(harness.run(2).retryOfRunId, null);
+});
+
+test('crawling does not publish a second card for the same op-ed quote with a different lead-in', async () => {
+  const first = item({
+    summary: '卡帕西援引Amodei发言，确认Anthropic将向第三方评估者开放员工级权限，并主张以三步安全计划为前沿AI发展节奏设限。',
+    evidenceQuote: 'Anthropic will grant evaluators employee-level access and urges a 3-step plan to pace frontier AI, per Dario Amodei.',
+  });
+  const second = item({
+    summary: '卡帕西援引并评论Anthropic向第三方评估者开放员工级访问权限及三步安全计划，暗示前沿AI能力管控正从实验室内部向受信任外部评估者延伸，安全治理框架进入可操作阶段。',
+    evidenceQuote: `According to karpathy, ${first.evidenceQuote}`,
+  });
+  const harness = createHarness({
+    search: () => ({ items: [first, second], groundingSources: [] }),
+    sources: { 'https://example.com/interview': { ...readableSource, rawText: second.evidenceQuote } },
+  });
+  await harness.tick();
+  assert.equal(harness.state.viewpoints.length, 1);
+  assert.equal(harness.run().itemsPublished, 1);
+  assert.equal(harness.run().itemsDeduplicated, 1);
+});
+
+test('a successful zero-result search has a completion time without claiming any source was inspected', async () => {
+  const harness = createHarness();
+  await harness.tick();
+  const log = harness.run().details[0];
+  assert.equal(log.status, 'completed');
+  assert.equal(log.finishedAt, '2026-12-07T00:05:00.000Z');
+  assert.equal(log.discovered, 0);
+  assert.deepEqual(log.sourceChecks, []);
+});
+
+test('per-source verification time is persisted for an auto-published quote', async () => {
+  const harness = createHarness({
+    search: () => ({ items: [item()], groundingSources: [] }),
+    sources: { 'https://example.com/interview': readableSource },
+  });
+  await harness.tick();
+  const [check] = harness.run().details[0].sourceChecks;
+  assert.equal(check.outcome, 'verified');
+  assert.equal(check.checkedAt, '2026-12-07T00:05:00.000Z');
+});
+
 test('a scheduled run that started but failed completely is retried later the same day', async () => {
   let outage = true;
   const harness = createHarness({
@@ -144,6 +202,22 @@ test('a quote missing from the source is held instead of published', async () =>
   assert.equal(harness.state.viewpoints.length, 0);
   assert.equal(harness.state.candidates[0].status, 'pending');
   assert.equal(harness.state.candidates[0].holdReason, 'quote_not_found');
+});
+
+test('a past verification failure does not block later automatic publication of the same quote', async () => {
+  const url = 'https://example.com/interview';
+  const sources = { [url]: { ...readableSource, rawText: 'The excerpt was not available yet.' } };
+  const harness = createHarness({
+    search: () => ({ items: [item()], groundingSources: [] }), sources,
+  });
+  await harness.tick();
+  assert.equal(harness.state.candidates[0].status, 'pending');
+  assert.equal(harness.state.viewpoints.length, 0);
+
+  sources[url] = readableSource;
+  await harness.tick('2026-12-08T00:05:00Z');
+  assert.equal(harness.run(1).itemsPublished, 1);
+  assert.equal(harness.state.viewpoints.length, 1);
 });
 
 test('a source dated outside the window is held with the mismatching date', async () => {

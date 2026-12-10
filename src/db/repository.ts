@@ -1,4 +1,4 @@
-import { and, asc, count, desc, eq, gte, inArray, like, lt, lte, ne, or, sql } from 'drizzle-orm';
+import { and, asc, count, desc, eq, gte, inArray, like, lt, lte, ne, notInArray, or, sql } from 'drizzle-orm';
 import { db, sourceIngestionLock } from './index.ts';
 import {
   atomicViewpoints,
@@ -44,6 +44,7 @@ import { dateDetailsError, sameDateDetails, type DateDetails } from '../lib/view
 import { rememberSeedQuoteKey } from '../lib/viewpointSeedIdentity.ts';
 import { beijingDayBounds, publicationDate, publicationWindow } from '../lib/publicationWindow.ts';
 import { selectBriefingUnread } from '../lib/briefingUnread.ts';
+import { groupPublicStatements } from '../lib/autoCrawlVerify.ts';
 import { hasReviewEvidence } from '../lib/format.ts';
 import {
   addCalendarMonths,
@@ -504,6 +505,30 @@ function viewpointsCacheKey(
   });
 }
 
+function readPublicStatementGroups(filters: ViewpointFilters) {
+  // Deduplicate only after matching the filters: otherwise a search for the alternate
+  // title, platform or recorded day can miss a statement whose preferred copy is outside the scope.
+  return cachedPublicRead(`viewpoint-statement-groups:${viewpointsCacheKey(filters)}`, async () => {
+    const rows = await db.select({
+      id: atomicViewpoints.id,
+      leaderId: atomicViewpoints.leaderId,
+      viewpointType: atomicViewpoints.viewpointType,
+      publishedAt: atomicViewpoints.publishedAt,
+      sourceDateVerified: atomicViewpoints.sourceDateVerified,
+      reviewedByUid: atomicViewpoints.reviewedByUid,
+      summary: atomicViewpoints.summary,
+      evidenceQuote: atomicViewpoints.evidenceQuote,
+      sourceUrl: rawContents.sourceUrl,
+      title: rawContents.title,
+    }).from(atomicViewpoints)
+      .innerJoin(leaders, eq(atomicViewpoints.leaderId, leaders.id))
+      .innerJoin(rawContents, eq(atomicViewpoints.rawContentId, rawContents.id))
+      .where(and(eq(atomicViewpoints.sourceDateVerified, true), viewpointQuery(filters)))
+      .orderBy(asc(atomicViewpoints.createdAt), asc(atomicViewpoints.id));
+    return groupPublicStatements(rows.map(row => ({ ...row, humanReviewed: !!row.reviewedByUid })));
+  });
+}
+
 async function readViewpoints(filters: ViewpointFilters, pagination?: { limit: number; offset: number }): Promise<{ viewpoints: ViewpointRecord[]; total: number; readStartedAt: string }> {
   await ensureDatabaseSeeded();
   const { verification, ...scope } = filters;
@@ -523,7 +548,14 @@ async function readViewpoints(filters: ViewpointFilters, pagination?: { limit: n
         readStartedAt: source.readStartedAt,
       };
     }
-    const condition = viewpointQuery(filters);
+    const { hiddenIds, relatedSources } = await readPublicStatementGroups(filters);
+    const serialize = (row: ViewpointRowInput) => {
+      const viewpoint = toViewpointRecord(row);
+      const related = relatedSources.get(viewpoint.id);
+      return related?.length ? { ...viewpoint, relatedSources: related } : viewpoint;
+    };
+    const condition = and(viewpointQuery(filters), hiddenIds.size
+      ? notInArray(atomicViewpoints.id, [...hiddenIds]) : undefined);
     const order = filters.dateBasis === 'recorded'
       ? [desc(atomicViewpoints.createdAt), desc(atomicViewpoints.id)]
       : [desc(atomicViewpoints.sourceDateVerified), desc(atomicViewpoints.publishedAt),
@@ -540,7 +572,7 @@ async function readViewpoints(filters: ViewpointFilters, pagination?: { limit: n
       .orderBy(...order);
     if (!pagination) {
       const rows = await query;
-      return { viewpoints: rows.map(toViewpointRecord), total: rows.length, readStartedAt };
+      return { viewpoints: rows.map(serialize), total: rows.length, readStartedAt };
     }
     const [rows, [result]] = await Promise.all([
       query.limit(pagination.limit).offset(pagination.offset),
@@ -549,7 +581,7 @@ async function readViewpoints(filters: ViewpointFilters, pagination?: { limit: n
         .leftJoin(rawContents, eq(atomicViewpoints.rawContentId, rawContents.id))
         .where(condition),
     ]);
-    return { viewpoints: rows.map(toViewpointRecord), total: result.total, readStartedAt };
+    return { viewpoints: rows.map(serialize), total: result.total, readStartedAt };
   });
 }
 
@@ -583,7 +615,15 @@ export async function getViewpoint(id: string, includeReviewDraft = false) {
       .from(atomicViewpoints).innerJoin(leaders, eq(atomicViewpoints.leaderId, leaders.id))
       .leftJoin(rawContents, eq(atomicViewpoints.rawContentId, rawContents.id))
       .where(eq(atomicViewpoints.id, id)).limit(1);
-    return row ? (includeReviewDraft ? serializeViewpointRow(row) : toViewpointRecord(row)) : null;
+    if (!row) return null;
+    if (includeReviewDraft) return serializeViewpointRow(row);
+    const viewpoint = toViewpointRecord(row);
+    if (!viewpoint.sourceDateVerified || !viewpoint.sourcePublishedDate) return viewpoint;
+    const { relatedSources } = await readPublicStatementGroups({
+      leaderIds: [viewpoint.leaderId], day: viewpoint.sourcePublishedDate,
+    });
+    const alternates = relatedSources.get(id);
+    return alternates?.length ? { ...viewpoint, relatedSources: alternates } : viewpoint;
   };
   return includeReviewDraft ? load() : cachedPublicRead(`vp:${id}`, load);
 }
@@ -2160,12 +2200,13 @@ export async function buildDailyBriefing(params: {
     const core = await cachedPublicRead(cacheKey, async () => {
       // An existing viewpoints cache hit keeps its own cutoff; this response cannot
       // acknowledge a newer time range than the viewpoint list actually read.
-      const [{ viewpoints: allVps, readStartedAt: generatedAt }, bridges, savedSnapshot, savedDates, crawlSummary] = await Promise.all([
+      const [{ viewpoints: allVps, readStartedAt: generatedAt }, bridges, savedSnapshot, savedDates, crawlSummary, recordedDay] = await Promise.all([
         readViewpoints({}),
         listPaperProductBridges({}),
         isDefaultScope ? getSavedDailyBriefingSnapshot(targetDate) : Promise.resolve(null),
         listSavedDailyBriefingDates(10),
         dailyBriefingCrawlSummary(targetDate),
+        readViewpoints({ dateBasis: 'recorded', day: targetDate }, { limit: 20, offset: 0 }),
       ]);
 
       const leaderSet = leaderIdsSorted ? new Set(leaderIdsSorted) : null;
@@ -2371,6 +2412,7 @@ export async function buildDailyBriefing(params: {
           aiAvailable: false,
           aiSnapshot: savedSnapshot,
           availableDates,
+          recordedCount: recordedDay.total,
           unreadCount: 0,
           recent24hCount,
           recent72hCount,

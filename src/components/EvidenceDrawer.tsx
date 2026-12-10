@@ -399,6 +399,23 @@ export function EvidenceDrawer({
                 )}
               </div>
             )}
+            {!!viewpoint.relatedSources?.length && (
+              <div className="border-t border-slate-200/80 pt-2.5 text-xs dark:border-slate-800">
+                <p className="mb-1 font-medium text-slate-700 dark:text-slate-300">同一发言的其他出处</p>
+                <ul className="space-y-1">
+                  {viewpoint.relatedSources.map(source => {
+                    const url = publicEvidenceUrl(source.url);
+                    return url && (
+                      <li key={source.url}>
+                        <a href={url.href} target="_blank" rel="noopener noreferrer" className="break-words text-blue-700 hover:underline dark:text-blue-400">
+                          {source.title || url.hostname}
+                        </a>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            )}
           </section>
 
           {/* Quick Actions */}

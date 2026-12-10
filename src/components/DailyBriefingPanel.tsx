@@ -39,6 +39,7 @@ interface DailyBriefingPanelProps {
   onSelectEvidence: (vp: ViewpointRecord) => void;
   onOpenLeader: (leaderId: string) => void;
   onStartPkPair: (leaderAId: string, leaderBId: string, domainTag: string) => void;
+  onShowRecordedDay: (date: string) => void;
 }
 
 type BriefingTab = 'overview' | 'calendar' | 'conflicts' | 'heat';
@@ -107,6 +108,7 @@ export function DailyBriefingPanel({
   onSelectEvidence,
   onOpenLeader,
   onStartPkPair,
+  onShowRecordedDay,
 }: DailyBriefingPanelProps) {
   const { lang, t } = useLanguage();
   const { user } = useAuth();
@@ -122,7 +124,7 @@ export function DailyBriefingPanel({
   const [expanded, setExpanded] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem(PANEL_EXPANDED_KEY);
-      return saved === null ? true : saved === '1';
+      return saved === null ? !window.matchMedia('(max-width: 639px)').matches : saved === '1';
     } catch {
       return true;
     }
@@ -311,6 +313,18 @@ export function DailyBriefingPanel({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {data && Number.isFinite(data.recordedCount) && (
+            <button
+              type="button"
+              onClick={() => onShowRecordedDay(data.date)}
+              className="h-7 px-2 inline-flex items-center gap-1 rounded-md text-xs font-semibold text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap"
+            >
+              {selectedDate
+                ? t(`当日入库 ${data.recordedCount} 条`, `${data.recordedCount} added that day`)
+                : t(`今日入库 ${data.recordedCount} 条`, `${data.recordedCount} added today`)}
+              <ArrowRight aria-hidden="true" className="w-3 h-3" />
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setEditingWatchlist((v) => !v)}

@@ -92,6 +92,28 @@ async function signIn(page, waitForWorkspace = true) {
   await painted(page);
 }
 
+journey('mobile search is visible before the briefing and today updates show the exact recorded day', async page => {
+  await home(page);
+  const search = page.getByRole('searchbox', { name: '搜索观点' });
+  const briefing = page.getByRole('region', { name: '今日 3 分钟投研早报' });
+  assert.ok((await search.boundingBox()).y < (await briefing.boundingBox()).y);
+  assert.equal(await button(page, '展开早报').getAttribute('aria-expanded'), 'false');
+  const sourceMode = button(page, '按来源日期');
+  assert.equal(await sourceMode.getAttribute('aria-pressed'), 'true');
+  const updates = button(page, '今日入库 3 条');
+  const requested = page.waitForRequest(r => {
+    const url = new URL(r.url());
+    return url.pathname === '/api/viewpoints' && url.searchParams.get('day') === dates[0] && url.searchParams.get('dateBasis') === 'recorded';
+  });
+  await updates.click();
+  await requested;
+  await show(page, '共 3 条');
+  assert.equal(await button(page, '按入库日期').getAttribute('aria-pressed'), 'true');
+}, {
+  '/api/daily-briefing': route => ok(route, { ...brief(), recordedCount: 3 }),
+  '/api/viewpoints': (route, url) => ok(route, { viewpoints: [vp], total: url.searchParams.has('day') ? 3 : 21 }),
+}, { width: 390, height: 844 });
+
 const dateGate = hold();
 journey('a late briefing GET cannot replace the latest date', async page => {
   await home(page);
@@ -542,11 +564,12 @@ journey('a watchlist failure does not hide successfully loaded cloud notebooks',
 const adminRun = (over = {}) => ({ id: 'run-1', trigger: 'scheduled', mode: 'auto_publish', status: 'completed', leadersScanned: 6, leadersFailed: 0, lookbackDays: 3, itemsDiscovered: 4, itemsPublished: 3, itemsQueued: 1, itemsDeduplicated: 0, itemsRejected: 0, errorMessage: null, details: [], startedAt: now, finishedAt: now, ...over });
 const adminCandidate = { id: 'cand-1', runId: 'run-partial', leaderId: leader.id, leaderName: leader.name, leaderNameCn: null, leaderCompany: leader.company, leaderAvatarUrl: null, leaderAvatarInitials: 'FL', leaderAvatarTone: 'blue', status: 'pending', platform: 'x', sourceTitle: 'Fixture post', sourceUrl: 'https://example.com/post', urlVerified: false, contentVerified: false, holdReason: 'source_unreadable', publishedAt: dates[0], summary: '待核验样本', evidenceQuote: 'A quoted excerpt.', evidenceTranslation: null, domainTag: domain, viewpointType: 'prediction', timeHorizon: 'none', targetYear: null, reasoningPremise: null, publishedViewpointId: null, createdAt: now };
 const adminLogRecords = [
-  adminRun({ id: 'run-failed', status: 'failed', leadersScanned: 0, leadersFailed: 6, itemsDiscovered: 0, itemsPublished: 0, itemsQueued: 0, errorMessage: '全部 6 位人物检索失败。' }),
+  adminRun({ id: 'run-failed', status: 'failed', retryOfRunId: 'same-day-first-run', leadersScanned: 0, leadersFailed: 6, itemsDiscovered: 0, itemsPublished: 0, itemsQueued: 0, errorMessage: '全部 6 位人物检索失败。' }),
   adminRun({ id: 'run-partial', leadersScanned: 4, leadersFailed: 2, errorMessage: '2/6 位人物采集未完成。' }),
   adminRun({ id: 'run-retry', retryOfRunId: 'previous-try-fixture', retryOfDate: dates[1], itemsPublished: 0, finishedAt: `${dates[0]}T09:01:40+08:00`,
     targets: [{ leaderId: leader.id, leaderName: leader.name, leaderNameCn: null }],
-    details: [{ leaderId: leader.id, leaderName: leader.name, leaderNameCn: null, status: 'completed', discovered: 1, published: 0, queued: 1, deduplicated: 0, rejected: 0, sourceChecks: [{ host: 'x.com', outcome: 'date_unverified' }] }],
+    details: [{ leaderId: leader.id, leaderName: leader.name, leaderNameCn: null, status: 'completed', discovered: 1, published: 0, queued: 1, deduplicated: 0, rejected: 0,
+      finishedAt: `${dates[0]}T09:01:39+08:00`, sourceChecks: [{ host: 'x.com', outcome: 'date_unverified', checkedAt: `${dates[0]}T09:01:20+08:00` }] }],
   }),
 ];
 const adminState = {
@@ -593,10 +616,13 @@ journey('daily logs expose actual checks, pagination and retry details, and igno
   const picker = logs.getByLabel('日志日期（北京时间）');
   assert.equal(await picker.inputValue(), dates[0]);
   await logs.getByText('部分失败', { exact: true }).waitFor();
-  await logs.getByText('采集失败', { exact: true }).waitFor();
+  await logs.getByText('采集失败', { exact: true }).click();
+  await logs.getByText('定时补跑已用完，下一次定时任务将继续轮巡。', { exact: true }).waitFor();
   await logs.getByText('已完成 · 无新增发布', { exact: true }).click();
   await logs.getByText('x.com', { exact: true }).waitFor();
   await logs.getByText('无法核实原文发布日期', { exact: true }).waitFor();
+  await logs.locator(`time[datetime="${dates[0]}T09:01:20+08:00"]`).waitFor();
+  await logs.locator(`time[datetime="${dates[0]}T09:01:39+08:00"]`).waitFor();
   await logs.getByText('1 分 40 秒', { exact: true }).waitFor();
   await logs.getByRole('button', { name: `查看原轮次日期 ${dates[1]}` }).waitFor();
 
