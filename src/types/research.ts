@@ -380,7 +380,9 @@ export interface DailyBriefingResponse {
   /** Distinct public viewpoints ingested on `date`, across the whole site. */
   recordedCount: number;
   unreadCount: number;
+  /** Legacy field name: counts the selected Beijing date and the preceding date. */
   recent24hCount: number;
+  /** Legacy field name: counts the selected Beijing date and the three preceding dates. */
   recent72hCount: number;
   newItems: ViewpointRecord[];
   recentHighlights: ViewpointRecord[];
@@ -413,6 +415,8 @@ export interface DailyBriefingResponse {
     enabled: boolean;
     scheduleHourUtc8: number;
     scheduledRun: { status: string; itemsPublished: number; leadersFailed: number } | null;
+    scheduledPublishedTotal: number;
+    retryState: 'in_progress' | 'exhausted' | 'eligible' | null;
     lastPublishedAt: string | null;
   } | null;
 }

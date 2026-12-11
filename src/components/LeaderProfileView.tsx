@@ -22,6 +22,7 @@ import {
   PLATFORM_LABELS,
   predictionReviewStatus,
   VIEWPOINT_TYPE_LABELS,
+  viewpointExcerptLabel,
   type ForecastResearchNotice,
   type ForecastResearchPreview,
 } from '../lib/format.ts';
@@ -724,10 +725,10 @@ export function LeaderProfileView({
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
                 <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  04. 观点演变时间线（跨年份原话并排对照）
+                  04. 观点演变时间线（跨年份对照）
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  按时间正序并排呈现同一话题下的历史原话，由研究者自主研判态度延续或转向，杜绝主观打分。
+                  按时间对照同一话题下的来源摘录，区分媒体转述和待核资料，便于判断观点是否发生变化。
                 </p>
               </div>
 
@@ -771,7 +772,7 @@ export function LeaderProfileView({
                         {bucket.year ? `${bucket.year} 年` : '刊期与引文待核'}
                       </span>
                       <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                        {bucket.viewpoints.length} 条原话
+                        {bucket.viewpoints.length} 条观点
                       </span>
                     </div>
 
@@ -788,8 +789,11 @@ export function LeaderProfileView({
                           <p className="text-xs font-medium leading-relaxed text-slate-900 dark:text-slate-100">
                             {vp.summary}
                           </p>
+                          <p className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                            {viewpointExcerptLabel(vp)}
+                          </p>
                           <blockquote className="text-xs leading-relaxed text-slate-600 dark:text-slate-400 bg-slate-50 dark:bg-slate-900/60 p-2.5 rounded border border-slate-200/70 dark:border-slate-800">
-                            “{vp.evidenceQuote}”
+                            {vp.evidenceQuote}
                           </blockquote>
                           <button
                             onClick={() => onSelectEvidence(vp)}

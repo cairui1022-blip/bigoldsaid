@@ -47,7 +47,7 @@ export interface AutoCrawlTarget {
   leaderNameCn: string | null;
 }
 
-export type AutoCrawlHoldReason = 'source_unreadable' | 'quote_not_found' | 'date_mismatch' | 'date_unverified';
+export type AutoCrawlHoldReason = 'source_unreadable' | 'quote_not_found' | 'speaker_unverified' | 'date_mismatch' | 'date_unverified';
 
 export interface AutoCrawlSourceCheck {
   host: string;
@@ -260,14 +260,15 @@ export const autoCrawlCandidates = pgTable('auto_crawl_candidates', {
   leaderId: uuid('leader_id')
     .references(() => leaders.id, { onDelete: 'cascade' })
     .notNull(),
-  status: text('status').default('pending').notNull(), // 'pending' | 'approved' | 'rejected' | 'auto_published'
+  status: text('status').default('pending').notNull(), // 'pending' | 'approved' | 'rejected' | 'auto_published' | 'superseded'
   platform: text('platform').default('news').notNull(),
   sourceTitle: text('source_title').notNull(),
   sourceUrl: text('source_url').notNull(),
   urlVerified: boolean('url_verified').default(false).notNull(),
   contentVerified: boolean('content_verified').default(false).notNull(),
-  holdReason: text('hold_reason'), // 'source_unreadable' | 'quote_not_found' | 'date_mismatch' | 'date_unverified'
-  publishedAt: text('published_at').notNull(), // YYYY-MM-DD
+  holdReason: text('hold_reason').$type<AutoCrawlHoldReason>(),
+  sourceDateVerified: boolean('source_date_verified').default(false).notNull(),
+  publishedAt: text('published_at').notNull(), // YYYY-MM-DD, or empty if no original date was found
   summary: text('summary').notNull(),
   evidenceQuote: text('evidence_quote').notNull(),
   evidenceTranslation: text('evidence_translation'),

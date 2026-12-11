@@ -14,7 +14,7 @@ function deferred<T>() {
 }
 
 const readableSource = {
-  rawText: 'Opening remarks. We expect capacity to double before the end of next year. Closing remarks.',
+  rawText: 'Leader 1: We expect capacity to double before the end of next year.',
   publishedAt: '2026-12-07',
   sourceTitle: 'Interview with the researcher',
 };
@@ -57,7 +57,7 @@ test('crawling does not publish a second card for the same op-ed quote with a di
   });
   const harness = createHarness({
     search: () => ({ items: [first, second], groundingSources: [] }),
-    sources: { 'https://example.com/interview': { ...readableSource, rawText: second.evidenceQuote } },
+    sources: { 'https://example.com/interview': { ...readableSource, rawText: `Leader 1: ${second.evidenceQuote}` } },
   });
   await harness.tick();
   assert.equal(harness.state.viewpoints.length, 1);
@@ -171,6 +171,87 @@ test('crawling publishes a verified statement by default, without a review step'
   assert.equal(harness.run().itemsPublished, 1);
 });
 
+test('an out-of-window model date does not discard an in-window original statement', async () => {
+  const harness = createHarness({
+    search: () => ({ items: [item({ publishedAt: '2026-11-01' })], groundingSources: [] }),
+    sources: { 'https://example.com/interview': { ...readableSource, rawText: `Leader 1: ${item().evidenceQuote}` } },
+  });
+  await harness.tick();
+  assert.equal(harness.run().itemsPublished, 1);
+  assert.equal(harness.run().itemsRejected, 0);
+  assert.equal(harness.state.candidates[0].publishedAt, '2026-12-07');
+});
+
+test('a missing model date does not discard a dated original statement', async () => {
+  const harness = createHarness({
+    search: () => ({ items: [item({ publishedAt: '' })], groundingSources: [] }),
+    sources: { 'https://example.com/interview': { ...readableSource, rawText: `Leader 1: ${item().evidenceQuote}` } },
+  });
+  await harness.tick();
+  assert.equal(harness.run().itemsPublished, 1);
+  assert.equal(harness.state.candidates[0].publishedAt, '2026-12-07');
+});
+
+test('dates that could not be extracted do not accumulate identical holds or silently publish today', async () => {
+  const harness = createHarness({
+    search: () => ({ items: [item({ publishedAt: '' })], groundingSources: [] }),
+    sources: { 'https://example.com/interview': { ...readableSource, publishedAt: '' } },
+  });
+  await harness.tick();
+  await harness.tick('2026-12-08T00:05:00Z');
+  assert.equal(harness.state.candidates.length, 1);
+  const [candidate] = harness.state.candidates;
+  assert.equal(candidate.holdReason, 'date_unverified');
+  await assert.rejects(harness.approve(candidate.id), { code: 'invalid_date' });
+  assert.equal(harness.state.viewpoints.length, 0);
+});
+
+test('an excerpt assigned to another speaker in the transcript never auto-publishes for the target', async () => {
+  const harness = createHarness({
+    search: () => ({ items: [item()], groundingSources: [] }),
+    sources: { 'https://example.com/interview': {
+      ...readableSource, rawText: `Leader 1: Welcome to the interview.\nOther Speaker: ${item().evidenceQuote}`,
+    } },
+  });
+  await harness.tick();
+  assert.equal(harness.run().itemsPublished, 0);
+  assert.equal(harness.state.candidates[0].holdReason, 'speaker_unverified');
+});
+
+test('a reporter’s paraphrase is not automatically published as the subject’s direct words', async () => {
+  const candidate = item({ evidenceQuote: 'Leader 1 said the company would expand its capacity next year.' });
+  const harness = createHarness({
+    search: () => ({ items: [candidate], groundingSources: [] }),
+    sources: { 'https://example.com/interview': { ...readableSource, rawText: candidate.evidenceQuote } },
+  });
+  await harness.tick();
+  assert.equal(harness.run().itemsPublished, 0);
+  assert.equal(harness.state.candidates[0].holdReason, 'speaker_unverified');
+});
+
+test('a publisher’s explicit direct quotation can still auto-publish', async () => {
+  const harness = createHarness({
+    search: () => ({ items: [item()], groundingSources: [] }),
+    sources: { 'https://example.com/interview': {
+      ...readableSource, rawText: `“${item().evidenceQuote}” said Leader 1, a researcher.`,
+    } },
+  });
+  await harness.tick();
+  assert.equal(harness.run().itemsPublished, 1);
+});
+
+test('a target quoting someone else in a transcript is not the original speaker', async () => {
+  const harness = createHarness({
+    search: () => ({ items: [item()], groundingSources: [] }),
+    sources: { 'https://example.com/interview': {
+      ...readableSource, rawText: `Leader 1: Our colleague said, “${item().evidenceQuote}”`,
+    } },
+  });
+  await harness.tick();
+  assert.equal(harness.run().itemsPublished, 0);
+  assert.equal(harness.state.candidates[0].holdReason, 'speaker_unverified');
+});
+
 test('a stored legacy review-queue setting still publishes on crawl after the default change', async () => {
   const harness = createHarness({
     config: { publishMode: 'review_queue' },
@@ -214,10 +295,36 @@ test('a past verification failure does not block later automatic publication of 
   assert.equal(harness.state.candidates[0].status, 'pending');
   assert.equal(harness.state.viewpoints.length, 0);
 
+  const originalHoldId = harness.state.candidates[0].id;
   sources[url] = readableSource;
   await harness.tick('2026-12-08T00:05:00Z');
   assert.equal(harness.run(1).itemsPublished, 1);
   assert.equal(harness.state.viewpoints.length, 1);
+  const closed = harness.state.candidates.find(row => row.id === originalHoldId);
+  assert.equal(closed?.status, 'superseded');
+  assert.equal(closed?.holdReason, 'quote_not_found', 'keep the original diagnostic');
+  assert.equal(closed?.publishedViewpointId, harness.state.viewpoints[0].id);
+  assert.equal(harness.run(0).itemsQueued, 1, 'do not rewrite the first attempt');
+  assert.equal(harness.state.candidates.filter(row => row.status === 'auto_published').length, 1);
+});
+
+test('P1 re-observing an already published quote closes only its matching pending candidate', async () => {
+  const found = item();
+  const prior = { ...found, id: 'old-hold', status: 'pending', leaderId: 'leader-1', holdReason: 'date_unverified', publishedAt: '2026-11-30', sourceDateVerified: false };
+  const unrelated = { ...prior, id: 'different-quote', evidenceQuote: 'Capacity could triple before the end of next year.' };
+  const harness = createHarness({
+    search: () => ({ items: [found], groundingSources: [] }),
+    sources: { 'https://example.com/interview': readableSource },
+    existingCandidates: [prior, unrelated],
+  });
+  // Simulate a viewpoint already present in the public library when the new run starts.
+  harness.state.viewpoints.push({ ...found, rawUrl: found.sourceUrl, id: 'existing-vp', leaderId: 'leader-1', sourceDateVerified: true });
+  await harness.tick();
+  assert.equal(harness.state.viewpoints.length, 1);
+  assert.equal(harness.run().itemsDeduplicated, 1);
+  assert.equal(harness.run().itemsPublished, 0);
+  assert.equal(harness.state.candidates.find(row => row.id === prior.id)?.publishedViewpointId, 'existing-vp');
+  assert.equal(harness.state.candidates.find(row => row.id === unrelated.id)?.status, 'pending');
 });
 
 test('a source dated outside the window is held with the mismatching date', async () => {
@@ -252,7 +359,9 @@ test('a partial scheduled run retries only unfinished people before advancing th
       if (leaderName === 'Leader 2' && outage) throw new Error('simulated provider outage');
       return { items: [item()], groundingSources: [] };
     },
-    sources: { 'https://example.com/interview': readableSource },
+    sources: { 'https://example.com/interview': {
+      ...readableSource, rawText: `${readableSource.rawText}\nLeader 2: ${item().evidenceQuote}`,
+    } },
   });
   await harness.tick();
   assert.equal(harness.config().roundRobinOffset ?? 0, 0);
@@ -314,6 +423,45 @@ test('only explicit original publication dates found in source HTML permit auto-
       assert.equal(harness.state.viewpoints.length, hold ? 0 : 1);
       assert.equal(harness.state.candidates[0].holdReason, hold ? 'date_unverified' : null);
       assert.equal(harness.run().details[0].sourceChecks[0].outcome, hold ? 'date_unverified' : 'verified');
+    });
+  }
+});
+
+test('P1 source attribution from real HTML keeps the original speaker boundary', async t => {
+  const quote = 'We expect capacity to double before the end of next year.';
+  const google = 'https://blog.google/company-news/inside-google/message-ceo/fixture/';
+  const nvidia = 'https://blogs.nvidia.com/blog/fixture/';
+  const author = '<div class="uni-article-hero__author uni-article-hero__author--one-author"><p class="uni-article-hero__author-name">Mei Chen</p></div>';
+  const authorBody = (text: string) => `<div class="article-container__content"><uni-article-paragraph><div class="rich-text">${text}</div></uni-article-paragraph></div>`;
+  const cases = [
+    { name: 'single official byline and own prose', url: google, byline: author, body: authorBody(`<p>${quote}</p>`), publishes: true },
+    { name: 'byline outside the supported official site', url: 'https://example.com/fixture', byline: author, body: authorBody(`<p>${quote}</p>`), publishes: false },
+    { name: 'another credited author', url: google, byline: `${author}${author.replace('Mei Chen','Lin Wu')}`, body: authorBody(`<p>${quote}</p>`), publishes: false },
+    { name: 'AI summary not in the signed prose', url: google, byline: author, body: `<div class="uni-ai-summary"><p>${quote}</p></div>${authorBody('<p>We work on water.</p>')}`, publishes: false },
+    { name: 'a signed article quotes another person', url: google, byline: author, body: authorBody(`<p>Our partner Lin Wu said, “${quote}”</p>`), publishes: false },
+    { name: 'a block quote is not the author’s prose', url: google, byline: author, body: authorBody(`<blockquote><p>${quote}</p></blockquote>`), publishes: false },
+    { name: 'an inline quote is not the author’s prose', url: google, byline: author, body: authorBody(`<p>We discussed the following finding: <q>${quote}</q></p>`), publishes: false },
+    { name: 'unambiguous surname next to a direct quote', url: nvidia, byline: '', body: `<p>Researcher Mei Chen joined the panel.</p><p>“${quote}” Chen said.</p>`, publishes: true },
+    { name: 'surname shared by two speakers', url: nvidia, byline: '', body: `<p>Mei Chen joined the panel with Lin Chen.</p><p>“${quote}” Chen said.</p>`, publishes: false },
+    { name: 'surname also used with another initial', url: nvidia, byline: '', body: `<p>Mei Chen joined the panel. The moderator introduced L. Chen as the next speaker.</p><p>“${quote}” Chen said.</p>`, publishes: false },
+    { name: 'surname without prior full-name context', url: nvidia, byline: '', body: `<p>“${quote}” Chen said.</p>`, publishes: false },
+    { name: 'another full name contains the target as a suffix', url: nvidia, byline: '', body: `<p>Anna Mei Chen joined the panel.</p><p>“${quote}” Chen said.</p>`, publishes: false },
+  ];
+  for (const { name, url, byline, body, publishes } of cases) {
+    await t.test(name, async t => {
+      const html = `<html><head><meta property="article:published_time" content="2026-12-07"></head><body><article>${byline}${body}</article></body></html>`;
+      t.mock.method(Resolver.prototype, 'resolve4', async () => ['93.184.215.14']);
+      t.mock.method(https, 'get', (_url: URL, _options: object, receive: (response: EventEmitter) => void) => {
+        const response = Object.assign(new EventEmitter(), { statusCode: 200, headers: { 'content-type': 'text/html' } });
+        receive(response);
+        queueMicrotask(() => { response.emit('data', Buffer.from(html)); response.emit('end'); });
+        return new EventEmitter();
+      });
+      const harness = createHarness({ leaders: [{ id: 'leader-1', name: 'Mei Chen' }],
+        search: () => ({ items: [item({ sourceUrl: url, evidenceQuote: quote })], groundingSources: [] }), readSource: readPublicSource });
+      await harness.tick();
+      assert.equal(harness.state.viewpoints.length, publishes ? 1 : 0);
+      assert.equal(harness.state.candidates[0]?.status, publishes ? 'auto_published' : 'pending');
     });
   }
 });
@@ -436,7 +584,7 @@ test('the log does not report zero collected data after saving an item and then 
     search: () => ({ items: [item(), other], groundingSources: [] }),
     sources: {
       'https://example.com/interview': readableSource,
-      [laterUrl]: { rawText: other.evidenceQuote, publishedAt: '2026-12-07' },
+      [laterUrl]: { rawText: `Leader 1: ${other.evidenceQuote}`, publishedAt: '2026-12-07' },
     },
   });
   await harness.tick();
@@ -447,7 +595,73 @@ test('the log does not report zero collected data after saving an item and then 
   assert.doesNotMatch(run.errorMessage, /没有取到任何数据|检索失败/);
 });
 
-const pendingCandidate = { ...item(), leaderId: 'leader-1', id: 'candidate-awaiting-review', status: 'pending' };
+const pendingCandidate = {
+  ...item(), leaderId: 'leader-1', id: 'candidate-awaiting-review', status: 'pending', sourceDateVerified: true,
+};
+
+test('P1 manual approval never promotes an old model date without explicit confirmation', async () => {
+  const legacy = { ...pendingCandidate, sourceDateVerified: false, contentVerified: true, holdReason: null };
+  const harness = createHarness({ existingCandidates: [legacy] });
+  await assert.rejects(harness.approve(legacy.id), { code: 'invalid_date' });
+  await assert.rejects(harness.approve(legacy.id, '2026-12-08'), { code: 'invalid_date' });
+  assert.equal(harness.state.viewpoints.length, 0);
+  await harness.approve(legacy.id, '2026-12-06');
+  const [candidate] = harness.state.candidates;
+  assert.equal(candidate.publishedAt, '2026-12-06');
+  assert.equal(candidate.sourceDateVerified, true);
+  assert.equal(candidate.reviewedByUid, 'fixture-admin');
+  assert.equal(harness.state.viewpoints[0].publishedAt.toISOString().slice(0, 10), '2026-12-06');
+});
+
+test('P1 a new held candidate does not store the search model’s date as an original date', async () => {
+  const harness = createHarness({
+    search: () => ({ items: [item()], groundingSources: [] }),
+    sources: { 'https://example.com/interview': { ...readableSource, publishedAt: '' } },
+  });
+  await harness.tick();
+  const [held] = harness.state.candidates;
+  assert.equal(held.publishedAt, '');
+  assert.equal(held.sourceDateVerified, false);
+  await assert.rejects(harness.approve(held.id), { code: 'invalid_date' });
+});
+
+test('P1 a confirmed original date is not replaced by a conflicting approval input', async () => {
+  const harness = createHarness({ existingCandidates: [pendingCandidate] });
+  await assert.rejects(harness.approve(pendingCandidate.id, '2026-12-06'), { code: 'invalid_date' });
+  assert.equal(harness.state.viewpoints.length, 0);
+});
+
+test('P1 bulk approval reports individual dispositions and continues past a missing date', async () => {
+  const first = { ...pendingCandidate, id: 'good-first' };
+  const missingDate = { ...pendingCandidate, id: 'unverified', publishedAt: '', sourceDateVerified: false };
+  const last = { ...pendingCandidate, ...item({
+    sourceUrl: 'https://example.com/another-statement', evidenceQuote: 'Solar power overtook gas generation in the pilot region.',
+  }), id: 'good-last' };
+  const duplicate = { ...first, id: 'duplicate' };
+  const harness = createHarness({ existingCandidates: [first, missingDate, last, duplicate] });
+  const result = await harness.approveSelected([first.id, missingDate.id, last.id, duplicate.id, 'not-found', first.id]);
+  assert.equal(result.approved, 2);
+  assert.equal(result.duplicates, 1);
+  assert.equal(result.skipped, 2);
+  assert.equal(result.failed, 0);
+  assert.deepEqual(Array.from(result.items, (entry: any) => `${entry.id}:${entry.status}:${entry.reason ?? ''}`), [
+    'good-first:published:', 'unverified:skipped:invalid_date', 'good-last:published:', 'duplicate:duplicate:', 'not-found:skipped:candidate_missing',
+  ]);
+  assert.equal(harness.state.viewpoints.length, 2);
+  assert.equal(harness.state.candidates.find(row => row.id === missingDate.id)?.status, 'pending');
+});
+
+test('P1 a per-item write failure does not hide successful batch entries', async () => {
+  const first = { ...pendingCandidate, id: 'fail-this' };
+  const last = { ...pendingCandidate, leaderId: 'leader-2', id: 'publish-this' };
+  const harness = createHarness({ leaderCount: 2, existingCandidates: [first, last], failCandidateReview: first.id });
+  const result = await harness.approveSelected([first.id, last.id]);
+  assert.equal(result.approved, 1);
+  assert.equal(result.failed, 1);
+  assert.equal(result.items[0].reason, 'write_failed');
+  assert.equal(harness.state.viewpoints[0].leaderId, 'leader-2');
+  assert.equal(harness.state.candidates.find(row => row.id === first.id)?.status, 'pending');
+});
 
 test('manual approval rolls back the quote and source if its audit write fails', async () => {
   const harness = createHarness({ existingCandidates: [pendingCandidate], failCandidateReview: true });
@@ -474,7 +688,7 @@ test('approval does not publish a candidate rejected while the approval was prep
 });
 
 test('missing bulk selection changes nothing, even with 101 pending candidates', async () => {
-  const candidates = Array.from({ length: 101 }, (_, i) => ({ ...item(), leaderId: 'leader-1', id: `candidate-${i}`, status: 'pending' }));
+  const candidates = Array.from({ length: 101 }, (_, i) => ({ ...pendingCandidate, id: `candidate-${i}` }));
   const harness = createHarness({ existingCandidates: candidates });
   const skipped = await harness.approveSelected([]);
   assert.equal(skipped.approved, 0);

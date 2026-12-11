@@ -36,6 +36,7 @@ interface RunPage {
 export const HOLD_REASON_LABELS: Record<string, string> = {
   source_unreadable: '原文打不开（登录墙 / 反爬 / 死链）',
   quote_not_found: '页面里找不到这段原话',
+  speaker_unverified: '找到文字，但无法核实为该人物的直接发言',
   date_mismatch: '原文日期不在采集窗口内',
   date_unverified: '无法核实原文发布日期',
 };

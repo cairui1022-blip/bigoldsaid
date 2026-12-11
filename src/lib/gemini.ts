@@ -20,6 +20,7 @@ import { rankRagViewpoints } from './ragRanking.ts';
 import { AiServiceError } from './aiServiceError.ts';
 import { generateDeepSeekContent, getDeepSeekApiKey, getDeepSeekCredential, type TextGenerationRequest, type TextGenerationResponse } from './deepseek.ts';
 import { publicEvidenceUrl, sourceKey } from './sourceEvidence.ts';
+import { validPublicationDay } from './publicationWindow.ts';
 
 export { AiServiceError } from './aiServiceError.ts';
 
@@ -1356,10 +1357,8 @@ function parseDiscoveryItems(rawText: string | undefined): DiscoveryRecord[] {
         const summary = typeof rec.summary === 'string' ? rec.summary.trim() : '';
         const evidenceQuote = typeof rec.evidenceQuote === 'string' ? rec.evidenceQuote.trim() : '';
         const sourceTitle = typeof rec.sourceTitle === 'string' ? rec.sourceTitle.trim() : '';
-        const publishedAt = typeof rec.publishedAt === 'string' ? rec.publishedAt.trim() : '';
-        const day = /^\d{4}-\d{2}-\d{2}$/.test(publishedAt) ? new Date(`${publishedAt}T00:00:00Z`) : null;
-        return summary.length >= 10 && evidenceQuote.length >= 10 && sourceTitle && day
-          && Number.isFinite(day.getTime()) && day.toISOString().slice(0, 10) === publishedAt
+        const publishedAt = typeof rec.publishedAt === 'string' ? validPublicationDay(rec.publishedAt.trim()) ?? '' : '';
+        return summary.length >= 10 && evidenceQuote.length >= 10 && sourceTitle
           ? [{ ...rec, summary, evidenceQuote, sourceTitle, publishedAt }] : [];
       });
       if (!parsed.length || usable.length) return usable;
@@ -1396,7 +1395,7 @@ export async function discoverLeaderPublicVoicesWithSearch(params: {
   domainTags: readonly string[];
 }): Promise<DiscoverLeaderVoicesResult> {
   const fromDate = new Date(`${params.today}T00:00:00Z`);
-  fromDate.setUTCDate(fromDate.getUTCDate() - Math.max(1, Math.min(30, params.lookbackDays)));
+  fromDate.setUTCDate(fromDate.getUTCDate() - (Math.max(1, Math.min(30, params.lookbackDays)) - 1));
   const sinceDate = fromDate.toISOString().slice(0, 10);
 
   const leaderLabel = params.leaderNameCn
@@ -1407,7 +1406,7 @@ export async function discoverLeaderPublicVoicesWithSearch(params: {
 请联网检索 ${leaderLabel}（${params.company} · ${params.title}${params.xHandle ? ` · X账号 ${params.xHandle}` : ''}）在 ${sinceDate} 至 ${params.today} 期间发布的最新公开言论、社媒发声（X/Twitter、微博、Truth Social、官方博客、致股东信）、权威新闻专访、公开演讲、财报电话会或最新科研论文。
 
 严格要求：
-1. 只提取确实由 ${leaderLabel} 本人在 ${sinceDate} 至 ${params.today} 期间原始公开发表且有明确权威出处的最新观点，publishedAt 必须严格落在 ${sinceDate} 至 ${params.today} 之间；严禁收录早于 ${sinceDate} 的历史旧闻、旧演讲、历史股东信或旧访谈（即使今日被二次转载或回顾），严禁编造、严禁使用晚于 ${params.today} 的日期。
+1. 只提取 ${leaderLabel} 本人在 ${sinceDate} 至 ${params.today} 期间原始公开发表、且原文能直接确认发言人的引语。已知早于或晚于该区间的一律排除；不把转刊时间当首发时间，不把记者转述、他人引语或机构集体表述当作本人原话。来源页面明确给出日期时填 YYYY-MM-DD；确有明确原始出处和直接引语、但暂未解析出日期时填 null，不要猜日期。
 2. 如果在 ${sinceDate} 至 ${params.today} 之间没有检索到新的高价值公开言论，直接返回空数组 []，绝不拿历史内容凑数！
 3. 最多返回 2 条最具增量信息价值的观点。
 4. platform 仅限："x" | "social" | "news" | "interview" | "paper" | "podcast" | "filing" | "youtube"。
@@ -1472,11 +1471,7 @@ export async function discoverLeaderPublicVoicesWithSearch(params: {
         ? (rec.timeHorizon as DiscoveredPublicVoice['timeHorizon'])
         : 'none';
 
-    const { timeHorizon, targetYear } = normalizeHorizonAndYear(
-      rawHorizon,
-      typeof rec.targetYear === 'number' && Number.isFinite(rec.targetYear) ? rec.targetYear : null,
-      new Date(`${publishedAt}T00:00:00Z`)
-    );
+    const targetYear = typeof rec.targetYear === 'number' && Number.isInteger(rec.targetYear) ? rec.targetYear : null;
 
     items.push({
       platform,
@@ -1491,7 +1486,7 @@ export async function discoverLeaderPublicVoicesWithSearch(params: {
           : null,
       domainTag,
       viewpointType,
-      timeHorizon,
+      timeHorizon: rawHorizon,
       targetYear,
       reasoningPremise:
         typeof rec.reasoningPremise === 'string' && rec.reasoningPremise.trim()

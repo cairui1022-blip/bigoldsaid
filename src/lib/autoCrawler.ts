@@ -12,12 +12,11 @@ import {
   type AutoCrawlTarget,
 } from '../db/schema.ts';
 import { ensureDatabaseSeeded } from '../db/seed.ts';
-import { DOMAIN_TAGS, type PlatformType } from './constants.ts';
+import { DOMAIN_TAGS, TIME_HORIZONS, type PlatformType } from './constants.ts';
 import {
   discoverLeaderPublicVoicesWithSearch,
   generateEmbedding,
   hasTextAi,
-  type DiscoveredPublicVoice,
 } from './gemini.ts';
 import { AiServiceError } from './aiServiceError.ts';
 import { manualPublicSourceUrl, publicCrawlCitationUrl } from './sourceEvidence.ts';
@@ -26,20 +25,26 @@ import {
   AUTO_CRAWL_DEFAULTS_VERSION,
   MAX_LOOKBACK_DAYS,
   SCHEDULE_RETRY_COOLDOWN_MS,
+  completedScheduleDate,
   decideScheduledRun,
   planRotationCoverage,
   resolveStoredPublishMode,
+  retryExhausted,
   staleRunCutoff,
   summarizeRunOutcome,
 } from './autoCrawlPolicy.ts';
 import {
   matchGroundingChunk,
+  normalizeForMatch,
+  quoteAttributedToSpeaker,
   quoteFoundInSource,
   resolvePublishedDate,
+  sameSource,
   sameStatementEvidence,
 } from './autoCrawlVerify.ts';
 import { invalidatePublicReadCache } from './serverCache.ts';
-import { beijingDayBounds, publicationDate } from './publicationWindow.ts';
+import { beijingDayBounds, publicationDate, validPublicationDay } from './publicationWindow.ts';
+import { normalizeHorizonAndYear } from './prompts.ts';
 
 export const AUTO_CRAWL_CONFIG_KEY = 'auto_crawl_config';
 
@@ -51,6 +56,7 @@ const CRAWL_ACTION_ERRORS = {
   candidate_missing: [404, '待核验条目不存在。'],
   already_reviewed: [409, '该条目已被处理或移除，请刷新待核验队列。'],
   invalid_source: [422, '待核验条目没有有效的公开来源，不能直接上线。'],
+  invalid_date: [422, '请打开原文核对并补录有效的发布日期，日期不能晚于今天或覆盖已核实的原文日期。'],
 } as const;
 
 export class AutoCrawlActionError extends Error {
@@ -175,19 +181,20 @@ interface VerifiedSource {
   url: string;
   /** The publisher page could be read. */
   readable: boolean;
-  /** The quoted words were found on that page. */
+  /** The source supplies the original date and attributes these words to the target speaker. */
   quoteVerified: boolean;
   publishedAt: string | null;
   holdReason: AutoCrawlHoldReason | null;
 }
 
 /**
- * Reads the candidate's own source and checks that it really carries the quote within the window.
+ * Reads the candidate's own source and checks the date, excerpt, and speaker.
  * A missing or unreadable link never borrows an unrelated search result.
  */
 async function verifyCandidateSource(params: {
   url: string;
   evidenceQuote: string;
+  speakerNames: readonly (string | null | undefined)[];
   claimedDate: string;
   window: { from: string; to: string };
 }): Promise<VerifiedSource> {
@@ -211,10 +218,16 @@ async function verifyCandidateSource(params: {
 
   const date = resolvePublishedDate(params.claimedDate, page.verifiedPublishedAt, params.window);
   if (!date.date) {
-    return { ...base, readable: true, holdReason: date.reason === 'unverified' ? 'date_unverified' : 'date_mismatch' };
+    return {
+      ...base, readable: true, publishedAt: validPublicationDay(page.verifiedPublishedAt),
+      holdReason: date.reason === 'unverified' ? 'date_unverified' : 'date_mismatch',
+    };
   }
   if (!quoteFoundInSource(params.evidenceQuote, page.rawText)) {
     return { ...base, readable: true, publishedAt: date.date, holdReason: 'quote_not_found' };
+  }
+  if (!quoteAttributedToSpeaker(params.evidenceQuote, page.rawText, params.speakerNames, page.signedArticle)) {
+    return { ...base, readable: true, publishedAt: date.date, holdReason: 'speaker_unverified' };
   }
   return { url: params.url, readable: true, quoteVerified: true, publishedAt: date.date, holdReason: null };
 }
@@ -367,37 +380,34 @@ type CandidateViewpointInput = {
 };
 
 type CandidatePublication = { status: 'published' | 'duplicate'; viewpointId: string };
+type ApprovalSkipReason = 'candidate_missing' | 'already_reviewed' | 'invalid_source' | 'invalid_date';
+type BatchApprovalItem = { id: string } & (
+  | CandidatePublication
+  | { status: 'skipped'; reason: ApprovalSkipReason; message: string }
+  | { status: 'failed'; reason: 'write_failed'; message: string }
+);
+export interface AutoCrawlBatchApprovalResult {
+  approved: number;
+  duplicates: number;
+  skipped: number;
+  failed: number;
+  items: BatchApprovalItem[];
+}
 
 function embedCandidate(params: Pick<CandidateViewpointInput, 'summary' | 'evidenceQuote' | 'reasoningPremise'>) {
   return generateEmbedding(`${params.summary}\n${params.evidenceQuote}\n${params.reasoningPremise ?? ''}`).catch(() => null);
 }
 
-/** Writes within the caller's transaction; the caller also commits the candidate audit. */
+/** Writes within the caller's transaction, which also owns the source lock and candidate audit. */
 async function publishCandidateViewpoint(
   tx: CrawlDatabase, params: CandidateViewpointInput, embedding: number[] | null,
 ): Promise<CandidatePublication> {
-  await tx.execute(sourceIngestionLock);
-  const existingVps = await tx
-    .select({
-      id: atomicViewpoints.id,
-      summary: atomicViewpoints.summary,
-      evidenceQuote: atomicViewpoints.evidenceQuote,
-      rawUrl: rawContents.sourceUrl,
-      publishedAt: atomicViewpoints.publishedAt,
-      viewpointType: atomicViewpoints.viewpointType,
-    })
-    .from(atomicViewpoints)
-    .leftJoin(rawContents, eq(atomicViewpoints.rawContentId, rawContents.id))
-    .where(and(eq(atomicViewpoints.leaderId, params.leaderId), eq(atomicViewpoints.sourceDateVerified, true)));
+  const date = validPublicationDay(params.publishedAt);
+  if (!date || date > publicationDate(new Date())) throw new AutoCrawlActionError('invalid_date');
+  const pubDate = new Date(`${date}T00:00:00Z`);
+  const duplicateId = await findPublishedStatement(tx, params.leaderId, params);
+  if (duplicateId) return { status: 'duplicate', viewpointId: duplicateId };
 
-  for (const existing of existingVps) {
-    if (sameStatementEvidence({ ...existing, sourceUrl: existing.rawUrl }, params)) {
-      return { status: 'duplicate', viewpointId: existing.id };
-    }
-  }
-
-  const pubDate = new Date(`${params.publishedAt}T00:00:00Z`);
-  const safePubDate = Number.isNaN(pubDate.getTime()) ? new Date() : pubDate;
   const [existingRaw] = await tx
     .select({ id: rawContents.id, rawText: rawContents.rawText })
     .from(rawContents)
@@ -419,7 +429,7 @@ async function publishCandidateViewpoint(
         sourceUrl: params.sourceUrl,
         title: params.sourceTitle,
         rawText: params.evidenceQuote,
-        publishedAt: safePubDate,
+        publishedAt: pubDate,
         status: 'processed',
         createdByUid: params.createdByUid ?? 'system_auto_crawler',
       })
@@ -443,7 +453,7 @@ async function publishCandidateViewpoint(
       reasoningPremise: params.reasoningPremise,
       sourceDateVerified: true,
       embedding,
-      publishedAt: safePubDate,
+      publishedAt: pubDate,
     })
     .returning({ id: atomicViewpoints.id });
   return { status: 'published', viewpointId: insertedVp.id };
@@ -451,28 +461,26 @@ async function publishCandidateViewpoint(
 
 async function persistViewpointFromCandidate(
   params: CandidateViewpointInput, database: CrawlWorkerDatabase,
-  afterPublish: (tx: CrawlDatabase, viewpointId: string) => Promise<void>,
+  afterResolve: (tx: CrawlDatabase, publication: CandidatePublication) => Promise<void>,
 ): Promise<CandidatePublication> {
-  const embedding = await embedCandidate(params);
+  const knownDuplicate = await findPublishedStatement(database, params.leaderId, params);
+  const embedding = knownDuplicate ? null : await embedCandidate(params);
   const result = await database.transaction(async tx => {
+    await tx.execute(sourceIngestionLock);
     const publication = await publishCandidateViewpoint(tx, params, embedding);
-    if (publication.status === 'published') await afterPublish(tx, publication.viewpointId);
+    await afterResolve(tx, publication);
     return publication;
   });
   if (result.status === 'published') invalidatePublicReadCache();
   return result;
 }
 
-async function isDuplicateAgainstExisting(
-  database: CrawlDatabase,
-  leaderId: string,
-  canonicalUrl: string,
-  item: DiscoveredPublicVoice,
-  canPublish: boolean,
-): Promise<boolean> {
-  const evidence = { ...item, sourceUrl: canonicalUrl };
+type CrawlStatement = Pick<CandidateViewpointInput, 'summary' | 'evidenceQuote' | 'publishedAt' | 'viewpointType' | 'sourceUrl'>;
+
+async function findPublishedStatement(database: CrawlDatabase, leaderId: string, evidence: CrawlStatement) {
   const existingVps = await database
     .select({
+      id: atomicViewpoints.id,
       summary: atomicViewpoints.summary,
       evidenceQuote: atomicViewpoints.evidenceQuote,
       rawUrl: rawContents.sourceUrl,
@@ -482,17 +490,38 @@ async function isDuplicateAgainstExisting(
     .from(atomicViewpoints)
     .leftJoin(rawContents, eq(atomicViewpoints.rawContentId, rawContents.id))
     .where(and(eq(atomicViewpoints.leaderId, leaderId), eq(atomicViewpoints.sourceDateVerified, true)));
-  if (existingVps.some(existing => sameStatementEvidence({ ...existing, sourceUrl: existing.rawUrl }, evidence))) return true;
-  // A historical hold is not an already-published viewpoint. A recovered source
-  // whose date and quote now verify must be allowed to publish automatically.
-  if (canPublish) return false;
+  return existingVps.find(existing => sameStatementEvidence({ ...existing, sourceUrl: existing.rawUrl }, evidence))?.id;
+}
 
+/** Clear only the same original excerpt; keep the initial hold and run intact for the audit. */
+async function closeMatchingPendingCandidates(
+  tx: CrawlDatabase, entry: Pick<CandidateViewpointInput, 'leaderId' | 'sourceUrl' | 'evidenceQuote' | 'publishedAt'>,
+  viewpointId: string, resolvedByUid: string,
+) {
+  const pending = await tx.select({
+    id: autoCrawlCandidates.id, sourceUrl: autoCrawlCandidates.sourceUrl, evidenceQuote: autoCrawlCandidates.evidenceQuote,
+    sourceDateVerified: autoCrawlCandidates.sourceDateVerified, publishedAt: autoCrawlCandidates.publishedAt,
+  }).from(autoCrawlCandidates).where(and(eq(autoCrawlCandidates.leaderId, entry.leaderId), eq(autoCrawlCandidates.status, 'pending')));
+  const quote = normalizeForMatch(entry.evidenceQuote);
+  const ids = pending.filter(candidate =>
+    sameSource(candidate.sourceUrl, entry.sourceUrl) && normalizeForMatch(candidate.evidenceQuote) === quote &&
+    (!candidate.sourceDateVerified || candidate.publishedAt === entry.publishedAt),
+  ).map(candidate => candidate.id);
+  if (!ids.length) return;
+  await tx.update(autoCrawlCandidates).set({
+    status: 'superseded', publishedViewpointId: viewpointId, reviewedByUid: resolvedByUid, reviewedAt: new Date(),
+  }).where(and(eq(autoCrawlCandidates.status, 'pending'), inArray(autoCrawlCandidates.id, ids)));
+}
+
+async function isDuplicateHeldStatement(database: CrawlDatabase, leaderId: string, evidence: CrawlStatement): Promise<boolean> {
+  if (await findPublishedStatement(database, leaderId, evidence)) return true;
   const existingCands = await database
     .select({
       summary: autoCrawlCandidates.summary,
       evidenceQuote: autoCrawlCandidates.evidenceQuote,
       sourceUrl: autoCrawlCandidates.sourceUrl,
       publishedAt: autoCrawlCandidates.publishedAt,
+      sourceDateVerified: autoCrawlCandidates.sourceDateVerified,
       viewpointType: autoCrawlCandidates.viewpointType,
     })
     .from(autoCrawlCandidates)
@@ -501,7 +530,10 @@ async function isDuplicateAgainstExisting(
       inArray(autoCrawlCandidates.status, ['pending', 'approved', 'auto_published'])
     ));
 
-  return existingCands.some(candidate => sameStatementEvidence(candidate, evidence));
+  return existingCands.some(candidate => sameStatementEvidence(candidate, evidence)
+    || (!candidate.sourceDateVerified && !validPublicationDay(evidence.publishedAt)
+      && sameSource(candidate.sourceUrl, evidence.sourceUrl)
+      && normalizeForMatch(candidate.evidenceQuote) === normalizeForMatch(evidence.evidenceQuote)));
 }
 
 export interface StartAutoCrawlOptions {
@@ -520,15 +552,6 @@ async function latestScheduledRun(database: CrawlDatabase): Promise<LatestSchedu
     .where(eq(autoCrawlRuns.trigger, 'scheduled'))
     .orderBy(desc(autoCrawlRuns.startedAt), desc(autoCrawlRuns.id)).limit(1);
   return run ?? null;
-}
-
-function completedScheduleDate(run: LatestScheduledRun | null): string | null {
-  return run?.status === 'completed' && !run.leadersFailed && !run.errorMessage && run.finishedAt
-    ? publicationDate(run.startedAt) : null;
-}
-
-function retryExhausted(run: LatestScheduledRun | null): boolean {
-  return !!run?.retryOfRunId && !!run.finishedAt && !completedScheduleDate(run);
 }
 
 function incompleteTargets(run: LatestScheduledRun) {
@@ -782,16 +805,7 @@ async function executeAutoCrawlRun(params: {
         }
 
         for (const item of result.items) {
-          // Hard publication-date freshness gate: never ingest historical dates outside lookback window
-          if (
-            !/^\d{4}-\d{2}-\d{2}$/.test(item.publishedAt) ||
-            item.publishedAt < minAllowedPublishedAt ||
-            item.publishedAt > today
-          ) {
-            log.rejected += 1;
-            continue;
-          }
-
+          // The model's date is a hint. Only the source date can rule a linked item out of the window.
           const claimedUrl = item.sourceUrl ? await resolveGroundingRedirect(item.sourceUrl) : null;
           const matched = matchGroundingChunk(
             { sourceTitle: item.sourceTitle, sourceUrl: claimedUrl },
@@ -806,16 +820,20 @@ async function executeAutoCrawlRun(params: {
           const verified = await verifyCandidateSource({
             url: candidateUrl,
             evidenceQuote: item.evidenceQuote,
+            speakerNames: [leader.name, leader.nameCn],
             claimedDate: item.publishedAt,
             window,
           });
           log.sourceChecks!.push({
             host: new URL(verified.url).hostname, outcome: verified.holdReason ?? 'verified', checkedAt: new Date().toISOString(),
           });
-          const publishedAt = verified.publishedAt ?? item.publishedAt;
+          const publishedAt = verified.publishedAt ?? '';
+          const horizon = publishedAt
+            ? normalizeHorizonAndYear(item.timeHorizon ?? 'none', item.targetYear, new Date(`${publishedAt}T00:00:00Z`))
+            : { timeHorizon: item.timeHorizon ?? 'none', targetYear: item.targetYear ?? null };
           const inferredPlatform = inferPlatformFromUrl(candidateUrl, item.platform);
           const canPublish = params.mode === 'auto_publish' && verified.quoteVerified;
-          if (await isDuplicateAgainstExisting(database, leader.id, candidateUrl, { ...item, publishedAt }, canPublish)) {
+          if (!canPublish && await isDuplicateHeldStatement(database, leader.id, { ...item, sourceUrl: candidateUrl, publishedAt })) {
             log.deduplicated += 1;
             continue;
           }
@@ -828,14 +846,14 @@ async function executeAutoCrawlRun(params: {
             sourceUrl: candidateUrl,
             urlVerified: verified.readable,
             contentVerified: verified.quoteVerified,
+            sourceDateVerified: publishedAt !== '',
             publishedAt,
             summary: item.summary,
             evidenceQuote: item.evidenceQuote,
             evidenceTranslation: item.evidenceTranslation,
             domainTag: item.domainTag,
+            ...horizon,
             viewpointType: item.viewpointType,
-            timeHorizon: item.timeHorizon,
-            targetYear: item.targetYear,
             reasoningPremise: item.reasoningPremise,
           };
 
@@ -859,20 +877,25 @@ async function executeAutoCrawlRun(params: {
             evidenceTranslation: item.evidenceTranslation,
             domainTag: item.domainTag,
             viewpointType: item.viewpointType,
-            timeHorizon: item.timeHorizon,
-            targetYear: item.targetYear,
+            ...horizon,
             reasoningPremise: item.reasoningPremise,
             createdByUid: params.adminUid ?? 'system_auto_crawler',
-          }, database, async (tx, viewpointId) => {
-            await tx.insert(autoCrawlCandidates).values({
-              ...shared,
-              status: 'auto_published',
-              holdReason: null,
-              publishedViewpointId: viewpointId,
-              reviewedByUid: params.adminUid ?? 'system_auto_crawler',
-              reviewedAt: new Date(),
-            });
-            await persistProgress(tx, { ...log, published: log.published + 1 });
+          }, database, async (tx, publication) => {
+            const resolvedByUid = params.adminUid ?? 'system_auto_crawler';
+            if (publication.status === 'published') {
+              await tx.insert(autoCrawlCandidates).values({
+                ...shared,
+                status: 'auto_published',
+                holdReason: null,
+                publishedViewpointId: publication.viewpointId,
+                reviewedByUid: resolvedByUid,
+                reviewedAt: new Date(),
+              });
+            }
+            await closeMatchingPendingCandidates(tx, shared, publication.viewpointId, resolvedByUid);
+            await persistProgress(tx, publication.status === 'published'
+              ? { ...log, published: log.published + 1 }
+              : { ...log, deduplicated: log.deduplicated + 1 });
           });
 
           if (pubRes.status === 'duplicate') log.deduplicated += 1;
@@ -959,25 +982,57 @@ async function executeAutoCrawlRun(params: {
   }
 }
 
-export async function approveAutoCrawlCandidate(candidateId: string, adminUid: string): Promise<CandidatePublication> {
+function dateForManualApproval(
+  candidate: Pick<typeof autoCrawlCandidates.$inferSelect, 'publishedAt' | 'sourceDateVerified'>,
+  confirmedSourceDate?: string,
+): string {
+  const date = candidate.sourceDateVerified ? candidate.publishedAt : confirmedSourceDate;
+  if (!date || !validPublicationDay(date) || date > publicationDate(new Date()) ||
+      (candidate.sourceDateVerified && confirmedSourceDate !== undefined && confirmedSourceDate !== date)) {
+    throw new AutoCrawlActionError('invalid_date');
+  }
+  return date;
+}
+
+export async function approveAutoCrawlCandidate(
+  candidateId: string, adminUid: string, confirmedSourceDate?: string,
+): Promise<CandidatePublication> {
+  await ensureDatabaseSeeded();
+  return publishPendingCandidate(candidateId, adminUid, confirmedSourceDate);
+}
+
+async function publishPendingCandidate(
+  candidateId: string, adminUid: string, confirmedSourceDate?: string,
+): Promise<CandidatePublication> {
   const [snapshot] = await db.select().from(autoCrawlCandidates).where(eq(autoCrawlCandidates.id, candidateId)).limit(1);
   if (!snapshot) throw new AutoCrawlActionError('candidate_missing');
   if (snapshot.status !== 'pending') throw new AutoCrawlActionError('already_reviewed');
+  dateForManualApproval(snapshot, confirmedSourceDate);
+  if (!publicCrawlCitationUrl(snapshot.sourceUrl)) throw new AutoCrawlActionError('invalid_source');
   const embedding = await embedCandidate(snapshot); // No upstream call while a row is locked.
 
   const publication = await db.transaction(async tx => {
+    // Both auto-publication and manual approval lock the source before any queue rows.
+    await tx.execute(sourceIngestionLock);
     const [candidate] = await tx.select().from(autoCrawlCandidates)
       .where(eq(autoCrawlCandidates.id, candidateId)).limit(1).for('update');
     if (!candidate) throw new AutoCrawlActionError('candidate_missing');
     if (candidate.status !== 'pending') throw new AutoCrawlActionError('already_reviewed');
     const sourceUrl = publicCrawlCitationUrl(candidate.sourceUrl)?.href;
     if (!sourceUrl) throw new AutoCrawlActionError('invalid_source');
-
-    const result = await publishCandidateViewpoint(tx, { ...candidate, sourceUrl, createdByUid: adminUid }, embedding);
+    const publishedAt = dateForManualApproval(candidate, confirmedSourceDate);
+    const timeHorizon = TIME_HORIZONS.find(horizon => horizon === candidate.timeHorizon) ?? 'none';
+    const horizon = normalizeHorizonAndYear(timeHorizon, candidate.targetYear, new Date(`${publishedAt}T00:00:00Z`));
+    const result = await publishCandidateViewpoint(tx, {
+      ...candidate, ...horizon, sourceUrl, publishedAt, createdByUid: adminUid,
+    }, embedding);
     await tx.update(autoCrawlCandidates).set({
       status: 'approved',
       holdReason: null,
       sourceUrl,
+      publishedAt,
+      sourceDateVerified: true,
+      ...horizon,
       publishedViewpointId: result.viewpointId,
       reviewedByUid: adminUid,
       reviewedAt: new Date(),
@@ -998,28 +1053,32 @@ export async function rejectAutoCrawlCandidate(candidateId: string, adminUid: st
   if (!updated) throw new AutoCrawlActionError('already_reviewed');
 }
 
-export async function approveAllPendingAutoCrawlCandidates(adminUid: string, ids: string[]) {
-  if (!ids?.length) return { approved: 0, duplicates: 0, skipped: 0 };
-  const pendingRows = await db
-    .select({ id: autoCrawlCandidates.id })
-    .from(autoCrawlCandidates)
-    .where(and(eq(autoCrawlCandidates.status, 'pending'), inArray(autoCrawlCandidates.id, ids)))
-    .orderBy(asc(autoCrawlCandidates.createdAt));
-
-  let approved = 0;
-  let duplicates = 0;
-  let skipped = new Set(ids).size - pendingRows.length;
-  for (const row of pendingRows) {
+export async function approveAllPendingAutoCrawlCandidates(adminUid: string, ids: string[]): Promise<AutoCrawlBatchApprovalResult> {
+  const result: AutoCrawlBatchApprovalResult = { approved: 0, duplicates: 0, skipped: 0, failed: 0, items: [] };
+  if (!ids.length) return result;
+  await ensureDatabaseSeeded();
+  for (const id of new Set(ids)) {
     try {
-      const res = await approveAutoCrawlCandidate(row.id, adminUid);
-      if (res.status === 'published') approved += 1;
-      else duplicates += 1;
+      // Bulk approval never supplies an unverified original date on the administrator's behalf.
+      const publication = await publishPendingCandidate(id, adminUid);
+      result.items.push({ id, ...publication });
+      if (publication.status === 'published') result.approved += 1;
+      else result.duplicates += 1;
     } catch (error) {
-      if (!(error instanceof AutoCrawlActionError) || !['candidate_missing', 'already_reviewed', 'invalid_source'].includes(error.code)) throw error;
-      skipped += 1;
+      if (error instanceof AutoCrawlActionError && (
+        error.code === 'candidate_missing' || error.code === 'already_reviewed' ||
+        error.code === 'invalid_source' || error.code === 'invalid_date'
+      )) {
+        result.items.push({ id, status: 'skipped', reason: error.code, message: error.message });
+        result.skipped += 1;
+      } else {
+        result.items.push({ id, status: 'failed', reason: 'write_failed', message: '处理失败，请刷新队列后重试这一条。' });
+        result.failed += 1;
+      }
     }
   }
-  return { approved, duplicates, skipped };
+  if (result.failed) console.error(`[AutoCrawl] ${result.failed} batch approval item(s) failed.`);
+  return result;
 }
 
 function visibleCrawlRun(row: CrawlRun) {
@@ -1079,6 +1138,7 @@ export async function getAutoCrawlDashboardState() {
         urlVerified: autoCrawlCandidates.urlVerified,
         contentVerified: autoCrawlCandidates.contentVerified,
         holdReason: autoCrawlCandidates.holdReason,
+        sourceDateVerified: autoCrawlCandidates.sourceDateVerified,
         publishedAt: autoCrawlCandidates.publishedAt,
         summary: autoCrawlCandidates.summary,
         evidenceQuote: autoCrawlCandidates.evidenceQuote,

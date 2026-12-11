@@ -1,5 +1,5 @@
 import { isXPostUrl, publicCrawlCitationUrl, sourceKey } from './sourceEvidence.ts';
-import { publicationDate } from './publicationWindow.ts';
+import { publicationDate, validPublicationDay } from './publicationWindow.ts';
 
 export function normalizeForMatch(value: string): string {
   return value
@@ -53,6 +53,81 @@ export function quoteFoundInSource(quote: string, sourceText: string): boolean {
   return windows > 0 && matched / windows >= MIN_WINDOW_COVERAGE;
 }
 
+type SignedArticle = { name: string; paragraphs: readonly string[] };
+const directQuotePattern = /“([^”\n]+)”|"([^"\n]+)"|「([^」\n]+)」|『([^』\n]+)』/gu;
+const quoteMarkers = /[“”"「」『』]|‘[^’]+’|(?:^|\s)'[^']+'(?=\s|[,.!?]|$)/u;
+const reportingLanguage = /\b(?:said|says|stated|wrote|told|asked|according to|in the words of|quot(?:e[ds]?|ing))\b/u;
+const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const normalizeName = (name: string) => name.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ');
+
+// A bare surname is only useful for an explicit direct quote and only after an
+// unambiguous full name appears in the page prose. It is not a transcript label.
+function surnameContexts(lines: string[], names: readonly (string | null | undefined)[]) {
+  return names.flatMap(name => {
+    const words = name?.normalize('NFKC').trim().split(/\s+/) ?? [];
+    if (words.length < 2 || !words.every(word => /^\p{Lu}[\p{Ll}\p{M}'’-]+$/u.test(word))) return [];
+    const surname = escapeRegExp(words.at(-1)!);
+    const fullName = normalizeName(name!);
+    const mention = new RegExp(`(?<![\\p{L}\\p{M}\\p{N}_'’-])((?:\\p{Lu}[\\p{Ll}\\p{M}'’-]+[ \\t]+)+${surname})(?![\\p{L}\\p{M}\\p{N}_'’-])`, 'gu');
+    const abbreviated = new RegExp(`(?<![\\p{L}\\p{M}])(?:\\p{Lu}\\.[ \\t]*)+${surname}(?![\\p{L}\\p{M}])`, 'u');
+    let introducedAt = -1;
+    for (const [lineNumber, line] of lines.entries()) {
+      const prose = line.replace(directQuotePattern, ' ');
+      if (abbreviated.test(prose)) return []; // An initial is not enough to disambiguate two people.
+      for (const match of prose.matchAll(mention)) {
+        const person = normalizeName(match[1]).replace(/^(?:(?:researcher|professor|president|chair|analyst|founder|co-founder) )+/u, '');
+        if (person !== fullName) return []; // Could refer to someone else with this surname.
+        if (introducedAt < 0) introducedAt = lineNumber;
+      }
+    }
+    return introducedAt < 0 ? [] : [{ surname, introducedAt }];
+  });
+}
+
+// A match elsewhere in a multi-speaker article is not evidence of who said it.
+// Accept a transcript label, explicit direct attribution, or clearly signed first-person prose.
+export function quoteAttributedToSpeaker(
+  quote: string, sourceText: string, names: readonly (string | null | undefined)[], signedArticle?: SignedArticle | null,
+): boolean {
+  const needle = normalizeForMatch(quote);
+  const nameSet = new Set(names.flatMap(name => name?.trim() ? [normalizeName(name)] : []));
+  if (needle.length < 10 || !nameSet.size) return false;
+  const contains = (text: string) => normalizeForMatch(text).includes(needle);
+  if (signedArticle && nameSet.has(normalizeName(signedArticle.name)) && signedArticle.paragraphs.some(paragraph =>
+    /\b(?:I|we|my|our)\b/i.test(paragraph.slice(0, 180)) && !quoteMarkers.test(paragraph) &&
+    !reportingLanguage.test(paragraph.toLowerCase()) && contains(paragraph),
+  )) return true;
+
+  const nameRegex = [...nameSet].map(escapeRegExp).join('|');
+  const englishAttribution = '(?:said|says|stated|wrote|added)';
+  const exactName = `(?:(?:Dr|Prof|Mr|Mrs|Ms)\\.?\\s+)?(?:${nameRegex})`;
+  const prefix = new RegExp(`(?:^|[.!?。！？；;])\\s*${exactName}(?:\\s+${englishAttribution}|\\s*(?:说|表示|指出|写道))\\s*[,，:：]?\\s*$`, 'iu');
+  const suffixFor = (speaker: string) => new RegExp(`^\\s*[,，]?\\s*(?:${englishAttribution}\\s+${speaker}|${speaker}(?:\\s+${englishAttribution}|\\s*(?:说|表示|指出|写道)))(?=\\s*(?:[,，.。;；!?！？]|$))`, 'iu');
+  const suffix = suffixFor(exactName);
+  const lines = sourceText.normalize('NFKC').split(/\r?\n/);
+  const surnameSuffixes = surnameContexts(lines, names).map(({ surname, introducedAt }) => ({ test: suffixFor(surname), introducedAt }));
+
+  for (const [lineNumber, line] of lines.entries()) {
+    if (!contains(line)) continue;
+    const label = line.match(/^\s*([^:：]{1,100})[:：]\s*/u);
+    const body = label ? line.slice(label[0].length) : line;
+    const speakerLabel = !!label && nameSet.has(normalizeName(label[1]));
+    if (speakerLabel && !quoteMarkers.test(body) && contains(body)) return true;
+    for (const match of line.matchAll(directQuotePattern)) {
+      const excerpt = match[1] ?? match[2] ?? match[3] ?? match[4];
+      // Nested quotations may belong to a third person, not the outer speaker.
+      if (quoteMarkers.test(excerpt) || !contains(excerpt)) continue;
+      const before = line.slice(0, match.index);
+      const after = line.slice(match.index + match[0].length).replace(/\s+/g, ' ');
+      if (speakerLabel && before.length === label![0].length && !after.trim()) return true;
+      if (prefix.test(before.replace(/\s+/g, ' ')) || suffix.test(after)) return true;
+      if (!label && !/\b(?:quoting|citing|reciting|reading)\b/i.test(after) &&
+          surnameSuffixes.some(({ test, introducedAt }) => lineNumber > introducedAt && test.test(after))) return true;
+    }
+  }
+  return false;
+}
+
 const MIN_TITLE_SIMILARITY = 0.5;
 
 // Only a result that is demonstrably about this item may supply its link. Position in the search
@@ -80,10 +155,7 @@ export function resolvePublishedDate(
   source: string,
   window: { from: string; to: string }
 ): { date: string | null; reason?: 'unverified' | 'stale' | 'future' } {
-  const timestamp = ISO_DATE.test(source) ? new Date(`${source}T00:00:00Z`) : null;
-  if (!timestamp || !Number.isFinite(timestamp.getTime()) || timestamp.toISOString().slice(0, 10) !== source) {
-    return { date: null, reason: 'unverified' };
-  }
+  if (!validPublicationDay(source)) return { date: null, reason: 'unverified' };
   if (source < window.from) return { date: null, reason: 'stale' };
   if (source > window.to) return { date: null, reason: 'future' };
   return { date: source };
@@ -143,6 +215,7 @@ export interface PublicStatementIdentity extends StatementEvidence {
   sourceDateVerified: boolean;
   title: string | null;
   humanReviewed?: boolean;
+  archivedReview?: 'matched' | 'withdrawn';
 }
 
 // Apply before list paging so the counter, briefing and pages see the same cards.
@@ -151,7 +224,12 @@ export function groupPublicStatements(rows: readonly PublicStatementIdentity[]) 
   const hiddenIds = new Set<string>();
   const relatedSources = new Map<string, Array<{ url: string; title: string | null }>>();
   const buckets = new Map<string, PublicStatementIdentity[][]>();
-  const rank = (row: PublicStatementIdentity) => Number(!!row.humanReviewed) * 2 + Number(isXPostUrl(row.sourceUrl));
+  // Reviews belong to their original record. A withdrawal must also win over an
+  // older copy that would otherwise show the same archived result again.
+  const rank = (row: PublicStatementIdentity) => (
+    (row.humanReviewed ? 8 : row.archivedReview === 'withdrawn' ? 4 : row.archivedReview === 'matched' ? 2 : 0)
+    + Number(isXPostUrl(row.sourceUrl))
+  );
   const eligible = rows.filter(row => row.sourceDateVerified && row.sourceUrl)
     .sort((a, b) => rank(b) - rank(a));
   for (const row of eligible) {

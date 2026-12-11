@@ -19,6 +19,7 @@ import {
   formatTimestampSec,
   PLATFORM_LABELS,
   VIEWPOINT_TYPE_LABELS,
+  viewpointExcerptLabel,
 } from '../lib/format.ts';
 import { matchesLeaderQuery } from '../lib/leaderSearch.ts';
 import { localizeDomain, useLanguage } from '../context/LanguageContext.tsx';
@@ -935,7 +936,7 @@ export function PulseFeedView({
                                   viewpointId: vp.id,
                                   viewpoint: vp,
                                   title: `${vp.leader.name}：${vp.summary}`,
-                                  excerpt: `${vp.summary}\n原声证据：“${vp.evidenceQuote}”`,
+                                  excerpt: `${vp.summary}\n${viewpointExcerptLabel(vp)}：${vp.evidenceQuote}`,
                                 })
                               }
                               className="inline-flex items-center gap-1 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 whitespace-nowrap"

@@ -89,12 +89,19 @@ function BriefingCrawlStatus({ crawl, replay }: { crawl: DailyBriefingResponse['
       : t(`${day}没有定时采集记录`, 'No scheduled crawl recorded for this date');
   }
   const hour = String(crawl.scheduleHourUtc8).padStart(2, '0');
+  const retry = crawl.retryState === 'in_progress' ? t('正在补跑', 'Retry in progress')
+    : crawl.retryState === 'exhausted' ? t(`${day}补跑已结束，仍有采集未完成`, 'Retry finished with outstanding work')
+    : crawl.retryState === 'eligible' && crawl.enabled && !replay
+      ? t('可补跑，视采集服务可用性而定', 'Eligible for retry if the search service is available') : null;
+  const total = crawl.scheduledPublishedTotal ?? run?.itemsPublished ?? 0;
   return (
     <div className="flex flex-wrap gap-x-2.5 gap-y-1 text-[11px] text-slate-500 dark:text-slate-400">
       {!replay && <span>{crawl.enabled ? t(`每日 ${hour}:00 定时采集`, `Scheduled daily at ${hour}:00 UTC+8`) : t('定时采集已暂停', 'Scheduled crawl paused')}</span>}
       <span className={run?.status === 'failed' || run?.status === 'interrupted' || (run?.leadersFailed ?? 0) > 0 ? 'text-amber-700 dark:text-amber-400' : ''}>{outcome}</span>
+      {retry && <span>{retry}</span>}
+      {run && <span title={t('按任务启动的北京时间日期统计，包含补跑，不含手动任务', 'Grouped by Beijing start date; includes retries, excludes manual runs')}>{t(`${day}定时任务累计发布 ${total} 条`, `${total} published across scheduled attempts`)}</span>}
       {crawl.lastPublishedAt && (
-        <span>{t('全站最近自动发布：', 'Last automatic publication: ')}<time dateTime={crawl.lastPublishedAt}>{publicationDate(new Date(crawl.lastPublishedAt))}</time></span>
+        <span>{replay ? t('截至当日最近自动发布：', 'Last automatic publication as of this date: ') : t('全站最近自动发布：', 'Last automatic publication: ')}<time dateTime={crawl.lastPublishedAt}>{publicationDate(new Date(crawl.lastPublishedAt))}</time></span>
       )}
     </div>
   );
@@ -505,12 +512,13 @@ export function DailyBriefingPanel({
                 <button
                   type="button"
                   onClick={() => setActiveTab('overview')}
+                  title={t('按北京时间，含所选日期', 'Beijing time, including the selected date')}
                   className={`px-5 py-3 text-left transition-colors hover:bg-slate-50/80 dark:hover:bg-slate-900/40 ${
                     activeTab === 'overview' ? 'bg-slate-50/90 dark:bg-slate-900/50' : ''
                   }`}
                 >
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    {t('近 1 天新发布 / 近 72h', 'Last 24h / 72h')}
+                    {t('近 2 / 4 个自然日', 'Last 2 / 4 calendar days')}
                   </p>
                   <div className="mt-1 flex items-baseline gap-2 font-mono tabular-nums">
                     <span className="text-lg font-semibold text-slate-900 dark:text-slate-50">
@@ -685,19 +693,24 @@ export function DailyBriefingPanel({
                     </div>
                   )}
 
-                  {/* Last-1-Day Newly Published Highlights Stream */}
+                  {/* Highlights published on the selected date or the previous Beijing calendar day */}
                   <div className="px-5 py-4 space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                       <span className="font-semibold text-slate-800 dark:text-slate-200">
                         {hasUnread
                           ? t(
-                              `近 1 天新发布未读（${data.newItems.length} 条 · 仅限昨日至今日发布）`,
-                              `Unread published statements (${data.newItems.length})`
+                              `今日及昨日发布的未读观点（${data.newItems.length} 条）`,
+                              `Unread statements published today or yesterday (${data.newItems.length})`
                             )
                           : t(
-                              `近 1 天新发布公开发言（${data.recentHighlights.length} 条）`,
-                              `Recently published statements (${data.recentHighlights.length})`
+                              `所选日及前一日发布的公开观点（${data.recentHighlights.length} 条）`,
+                              `Statements published on or the day before the selected date (${data.recentHighlights.length})`
                             )}
+                        {selectedDate && (
+                          <span className="ml-2 font-normal text-slate-500 dark:text-slate-400">
+                            {t('按原文日期回看，含后续补录', 'By original publication date, including later additions')}
+                          </span>
+                        )}
                       </span>
                     </div>
                     <BriefingCrawlStatus crawl={data.crawlSummary} replay={Boolean(selectedDate)} />
@@ -708,8 +721,8 @@ export function DailyBriefingPanel({
                         return (
                           <div className="rounded-md border border-dashed border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/30 px-4 py-4 text-xs text-slate-500 dark:text-slate-400">
                             {t(
-                              `在 ${data.date} 最近 1 天（昨日至今日）内，当前关注范围暂无原始发布的新公开言论。历史日期补录的观点已直接归档至下方「观点历史库」，不会混入每日更新。`,
-                              `No public statements were originally published within the last 1 day of ${data.date} in this scope. Historical archive additions remain in the Viewpoint Archive below.`
+                              `按北京时间，${data.date} 及前一日内，当前关注范围暂无新发布的公开观点。较早的补录内容可在下方「观点历史库」查看。`,
+                              `No public statements were published on ${data.date} or the preceding date (Beijing time) in this scope. Earlier additions remain in the Viewpoint Archive below.`
                             )}
                           </div>
                         );

@@ -306,6 +306,10 @@ const AutoCrawlBatchApproveSchema = z.object({
   ids: z.array(z.string().uuid()).min(1).max(100),
 });
 
+const AutoCrawlApproveSchema = z.object({
+  confirmedSourceDate: z.iso.date().optional(),
+});
+
 const AutoCrawlLogsQuerySchema = z.object({
   date: z.iso.date().optional(),
   page: z.string().regex(/^[1-9]\d{0,3}$/).transform(Number).optional(),
@@ -769,9 +773,12 @@ async function startServer() {
       return res.status(400).json({ error: '无效的待审条目 ID。' });
     }
     try {
+      const parsed = AutoCrawlApproveSchema.safeParse(req.body ?? {});
+      if (!parsed.success) return res.status(400).json({ error: '请填写有效的原文发布日期。' });
       const result = await approveAutoCrawlCandidate(
         req.params.id,
-        req.user?.uid ?? 'admin_console_primary'
+        req.user?.uid ?? 'admin_console_primary',
+        parsed.data.confirmedSourceDate,
       );
       return res.json(result);
     } catch (error) {

@@ -85,7 +85,7 @@ function readAt(url: URL, address: string, signal: AbortSignal): Promise<ReadRes
   });
 }
 
-async function getPublicText(input: URL, signal: AbortSignal): Promise<{ body: string; mime: string }> {
+async function getPublicText(input: URL, signal: AbortSignal): Promise<{ body: string; mime: string; finalUrl: URL }> {
   let url = input;
   for (let redirects = 0; redirects < 4; redirects++) {
     if (!manualPublicSourceUrl(url.href)) throw new Error('Unsupported public source');
@@ -104,7 +104,7 @@ async function getPublicText(input: URL, signal: AbortSignal): Promise<{ body: s
       }
     }
     if (!result) throw lastError ?? new Error('Source text unavailable');
-    if ('body' in result) return result;
+    if ('body' in result) return { ...result, finalUrl: url };
     url = new URL(result.redirect, url);
   }
   throw new Error('Too many redirects');
@@ -151,6 +151,23 @@ async function youtubeCaptions(html: string, signal: AbortSignal) {
   }
 }
 
+// An editor/author meta tag alone never grants first-person attribution. This adapter
+// recognizes the original, single-author CEO message template and its signed prose only.
+function readSignedGoogleArticle($: ReturnType<typeof load>, url: URL) {
+  if (url.origin !== 'https://blog.google' || !/^\/company-news\/inside-google\/message-ceo\/[^/]+\/?$/.test(url.pathname)) return null;
+  const bylines = $('.uni-article-hero__author');
+  if (bylines.length !== 1 || !bylines.hasClass('uni-article-hero__author--one-author')) return null;
+  const names = bylines.find('.uni-article-hero__author-name');
+  const name = names.length === 1 ? names.text().trim() : '';
+  if (!name) return null;
+  const nonProse = 'blockquote, q, figure, aside, [hidden], [aria-hidden=true], .uni-ai-summary';
+  const paragraphs = $('article .article-container__content uni-article-paragraph .rich-text p')
+    .filter((_, node) => !$(node).closest(nonProse).length && !$(node).find(nonProse).length)
+    .map((_, node) => $(node).text().trim().replace(/\s+/g, ' ')).get()
+    .join('\n').slice(0, MAX_SOURCE_TEXT).split('\n').filter(Boolean);
+  return paragraphs.length ? { name, paragraphs } : null;
+}
+
 // Explicit reprint credit makes the wrapper's publication date unsuitable as original evidence.
 const reprintCredit = /(?:^|[\r\n。.!?]\s*)(?:originally published (?:at|in|on|by)\b|republished (?:with permission|from)\b|(?:本文|原文|原稿)?\s*(?:转载自|转引自|最初发表于|首次发表于|原载于))/i;
 
@@ -158,7 +175,7 @@ export async function readPublicSource(url: URL) {
   const signal = AbortSignal.timeout(12_000);
   const videoId = youtubeVideoId(url);
   const pageUrl = videoId ? new URL(`https://www.youtube.com/watch?v=${videoId}`) : url;
-  const { body, mime } = await getPublicText(pageUrl, signal);
+  const { body, mime, finalUrl } = await getPublicText(pageUrl, signal);
   if (!/html/.test(mime)) {
     return { sourceTitle: '', publishedAt: '', verifiedPublishedAt: '', author: '', rawText: body.trim().slice(0, MAX_SOURCE_TEXT) };
   }
@@ -171,7 +188,8 @@ export async function readPublicSource(url: URL) {
     .map(value => z.iso.date().safeParse(value.slice(0, 10)).data).filter(Boolean))];
   const dateHint = explicitDates.find(Boolean) || meta('uploadDate') || meta('date');
   const publishedAt = z.iso.date().safeParse(dateHint.slice(0, 10)).data ?? '';
-  const author = meta('author') || $('[rel=author]').first().text().trim();
+  const articleAuthor = readSignedGoogleArticle($, finalUrl);
+  const author = articleAuthor?.name || meta('author') || $('[rel=author]').first().text().trim();
   const dateEvidence = (context: string) => verifiedDates.length === 1 && !reprintCredit.test(context.trim()) ? verifiedDates[0] ?? '' : '';
   const sourceCredit = [meta('og:description'), $('article header').first().text()].filter(Boolean).join('\n');
 
@@ -202,5 +220,5 @@ export async function readPublicSource(url: URL) {
     /^(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]* \d{1,2}, \d{4}$/i.test(line));
   const headerDate = displayedDate ? new Date(`${displayedDate} 12:00:00 UTC`) : null;
   const date = publishedAt || (headerDate && !Number.isNaN(headerDate.getTime()) ? headerDate.toISOString().slice(0, 10) : '');
-  return { sourceTitle, publishedAt: date, verifiedPublishedAt, author, rawText: rawText.slice(0, MAX_SOURCE_TEXT) };
+  return { sourceTitle, publishedAt: date, verifiedPublishedAt, author, rawText: rawText.slice(0, MAX_SOURCE_TEXT), signedArticle: articleAuthor };
 }

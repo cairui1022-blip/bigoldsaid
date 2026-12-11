@@ -155,6 +155,22 @@ test('blank or malformed discovery output falls back to a usable Gemini result',
   assert.equal(generate.mock.callCount(), 2);
 });
 
+test('search results with missing or malformed date hints remain available for source verification', async t => {
+  const f = await fixture(t);
+  await saveDeepSeekApiKey('fake-provider-key');
+  const record = {
+    sourceTitle: 'Interview', sourceUrl: page, summary: 'Capacity is expected to double.',
+    evidenceQuote: 'We expect capacity to double.', timeHorizon: '1m', targetYear: null,
+  };
+  f.chat(() => discoveryResponse(JSON.stringify([
+    { ...record, publishedAt: null }, { ...record, publishedAt: '2026-02-30' },
+  ]), 'completed'), 'deepseek_web_search');
+  const { items } = await discoverLeaderPublicVoicesWithSearch(discoveryInput);
+  assert.deepEqual(items.map(item => [item.publishedAt, item.timeHorizon, item.targetYear]), [
+    ['', '1m', null], ['', '1m', null],
+  ]);
+});
+
 test('an empty DeepSeek result requires a completed web search, but not a source URL', async t => {
   const f = await fixture(t, true);
   await saveDeepSeekApiKey('fake-provider-key');

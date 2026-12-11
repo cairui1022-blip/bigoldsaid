@@ -115,13 +115,17 @@ function calendarBounds(date: string) {
   return [date, date];
 }
 
-function audited(v: ViewpointRecord) {
-  const entry = reviewedForecasts[v.source?.sourceUrl ?? ''];
+export function matchReviewedForecast(sourceUrl: string | null | undefined, leaderName: string, evidenceQuote: string) {
+  const entry = reviewedForecasts[sourceUrl ?? ''];
   if (!entry) return undefined;
   const candidates = Array.isArray(entry) ? entry : [entry];
   return candidates.find(
-    (review) => review.leader === v.leader.name && v.evidenceQuote.includes(review.quote)
+    (review) => review.leader === leaderName && evidenceQuote.includes(review.quote)
   );
+}
+
+function audited(v: ViewpointRecord) {
+  return matchReviewedForecast(v.source?.sourceUrl, v.leader.name, v.evidenceQuote);
 }
 
 function explicitTiming(v: ViewpointRecord): Timing | null {

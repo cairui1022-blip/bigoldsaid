@@ -144,6 +144,22 @@ test('the batch endpoint rejects empty or omitted selection before any database 
   }
 });
 
+test('manual crawl approval rejects a non-calendar original date before accessing the database', async (t) => {
+  const blocked = () => { throw new Error('Database must not be used for invalid date input'); };
+  const query = t.mock.method(Pool.prototype, 'query', blocked);
+  const connect = t.mock.method(Pool.prototype, 'connect', blocked);
+  const headers = await authorization('admin');
+  for (const confirmedSourceDate of ['2026-02-30', '2026-12-07T00:00:00Z', null]) {
+    const body = JSON.stringify({ confirmedSourceDate });
+    const result = await get('/api/admin/auto-crawl/candidates/00000000-0000-4000-8000-000000000010/approve', {
+      ...headers, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body),
+    }, 'POST', body);
+    assert.equal(result.status, 400);
+    assert.deepEqual(JSON.parse(result.body), { error: '请填写有效的原文发布日期。' });
+  }
+  assert.equal(query.mock.callCount() + connect.mock.callCount(), 0);
+});
+
 test('crawl actions do not return or log unexpected database messages', async (t) => {
   const diagnostic = 'unhandled SQL detail: 不存在 fixture-db-credential';
   t.mock.method(Pool.prototype, 'query', async () => { throw new Error(diagnostic); });

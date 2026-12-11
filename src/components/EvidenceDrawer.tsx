@@ -29,6 +29,7 @@ import {
   getYouTubeThumbnailUrl,
   PLATFORM_LABELS,
   VIEWPOINT_TYPE_LABELS,
+  viewpointExcerptLabel,
 } from '../lib/format.ts';
 import { apiGet, apiPatch } from '../lib/api.ts';
 import { compressScreenshotFile } from '../lib/imageUpload.ts';
@@ -126,6 +127,7 @@ export function EvidenceDrawer({
   const timestampLabel = formatTimestampSec(viewpoint.videoTimestampSec);
   const publicSource = publicEvidenceUrl(viewpoint.source?.sourceUrl);
   const linkLabel = sourceLinkLabel(viewpoint.source?.sourceUrl, viewpoint.sourceDateVerified);
+  const excerptLabel = viewpointExcerptLabel(viewpoint);
 
   const resolvedScreenshotUrl =
     viewpoint.screenshotUrl || (videoId ? getYouTubeThumbnailUrl(videoId) : null);
@@ -155,9 +157,11 @@ export function EvidenceDrawer({
     }
   };
 
-  const handleCopyVerbatimQuote = async () => {
+  const handleCopyExcerpt = async () => {
     try {
-      await navigator.clipboard.writeText(viewpoint.evidenceQuote);
+      const text = viewpoint.source?.platform === 'news' || !viewpoint.sourceDateVerified
+        ? `${excerptLabel}：${viewpoint.evidenceQuote}` : viewpoint.evidenceQuote;
+      await navigator.clipboard.writeText(text);
       setCopiedQuote(true);
       setTimeout(() => setCopiedQuote(false), 1800);
     } catch {
@@ -338,12 +342,12 @@ export function EvidenceDrawer({
             </section>
           )}
 
-          {/* Upper Zone: Preserved Verbatim Original Copy & Separated Chinese Translation */}
+          {/* Source excerpt and separated translation */}
           <section className="p-4 rounded-lg bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 space-y-3">
-            <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
               <span className="flex items-center gap-1.5 font-medium text-slate-800 dark:text-slate-200">
-                <Quote className="w-3.5 h-3.5" />
-                {viewpoint.sourceDateVerified ? '原文节选' : '历史记录引文（待核）'}
+                <Quote className="w-3.5 h-3.5 shrink-0" />
+                {excerptLabel}
               </span>
               <div className="flex items-center gap-3 shrink-0">
                 {timestampLabel && (
@@ -353,17 +357,17 @@ export function EvidenceDrawer({
                 )}
                 <button
                   type="button"
-                  onClick={handleCopyVerbatimQuote}
+                  onClick={handleCopyExcerpt}
                   className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap"
                 >
                   {copiedQuote ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                  {copiedQuote ? '已复制引文' : viewpoint.sourceDateVerified ? '复制原文' : '复制待核引文'}
+                  {copiedQuote ? '已复制摘录' : viewpoint.sourceDateVerified ? '复制摘录' : '复制待核引文'}
                 </button>
               </div>
             </div>
 
             <blockquote className="text-sm leading-relaxed text-slate-900 dark:text-slate-100 font-medium select-text">
-              “{viewpoint.evidenceQuote}”
+              {viewpoint.evidenceQuote}
             </blockquote>
 
             {viewpoint.evidenceTranslation &&
@@ -435,7 +439,7 @@ export function EvidenceDrawer({
                   viewpointId: viewpoint.id,
                   viewpoint,
                   title: `${viewpoint.leader.name}：${viewpoint.summary}`,
-                  excerpt: `${viewpoint.summary}\n原始文案：“${viewpoint.evidenceQuote}”`,
+                  excerpt: `${viewpoint.summary}\n${excerptLabel}：${viewpoint.evidenceQuote}`,
                 })
               }
               className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"

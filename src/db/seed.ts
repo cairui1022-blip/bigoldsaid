@@ -9,6 +9,7 @@ import {
   type SynthesisPoint,
 } from './schema.ts';
 import { buildDefaultLeaderSkill } from './leaderSkillsSeed.ts';
+import { syncVerifiedViewpointsDec2026 } from './seedVerifiedViewpointsDec2026.ts';
 import { existingSeedQuoteKeys, seedQuoteKey } from '../lib/viewpointSeedIdentity.ts';
 
 const SEED_FINGERPRINT_KEY = 'seed_schema_fingerprint';
@@ -249,6 +250,7 @@ async function syncResearchAndExtensions(): Promise<void> {
   // 8. Ensure verified live provenance URLs, citations, and video keyframe screenshots
   await syncVerifiedProvenance();
   await correctLegacySourceDates();
+  await syncVerifiedViewpointsDec2026();
 }
 
 export async function ensureDatabaseSeeded(): Promise<void> {
@@ -333,6 +335,12 @@ export async function ensureDatabaseSeeded(): Promise<void> {
             ) then
               alter table auto_crawl_candidates add column hold_reason text;
             end if;
+            if not exists (
+              select 1 from pg_attribute
+              where attrelid = 'auto_crawl_candidates'::regclass and attname = 'source_date_verified' and not attisdropped
+            ) then
+              alter table auto_crawl_candidates add column source_date_verified boolean not null default false;
+            end if;
             if exists (
               select 1 from pg_constraint
               where conrelid = 'raw_contents'::regclass
@@ -379,6 +387,7 @@ export async function ensureDatabaseSeeded(): Promise<void> {
         db.select({ id: leaders.id }).from(leaders).limit(1),
       ]);
       if (existing.length > 0 && fpRow?.value === CURRENT_SEED_FINGERPRINT) {
+        await syncVerifiedViewpointsDec2026();
         seedCompleted = true;
         return;
       }

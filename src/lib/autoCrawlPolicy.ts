@@ -107,6 +107,32 @@ export function resolveStoredPublishMode(parsed: {
   return parsed.publishMode === 'review_queue' ? 'review_queue' : 'auto_publish';
 }
 
+type ScheduledOutcome = {
+  startedAt: Date;
+  finishedAt: Date | null;
+  status: string;
+  leadersFailed: number;
+  errorMessage: string | null;
+  retryOfRunId: string | null;
+};
+
+export function completedScheduleDate(run: ScheduledOutcome | null): string | null {
+  return run?.status === 'completed' && !run.leadersFailed && !run.errorMessage && run.finishedAt
+    ? publicationDate(run.startedAt) : null;
+}
+
+export function retryExhausted(run: ScheduledOutcome | null): boolean {
+  return !!run?.retryOfRunId && !!run.finishedAt && !completedScheduleDate(run);
+}
+
+export function scheduledRetryState(run: ScheduledOutcome | null): 'in_progress' | 'exhausted' | 'eligible' | null {
+  if (!run) return null;
+  if (run.status === 'running') return run.retryOfRunId ? 'in_progress' : null;
+  if (retryExhausted(run)) return 'exhausted';
+  if (run.finishedAt && !completedScheduleDate(run)) return 'eligible';
+  return null;
+}
+
 export function staleRunCutoff(now: Date): Date {
   return new Date(now.getTime() - STALE_RUN_CUTOFF_MS);
 }

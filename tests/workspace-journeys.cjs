@@ -114,6 +114,16 @@ journey('mobile search is visible before the briefing and today updates show the
   '/api/viewpoints': (route, url) => ok(route, { viewpoints: [vp], total: url.searchParams.has('day') ? 3 : 21 }),
 }, { width: 390, height: 844 });
 
+journey('briefing freshness labels describe calendar dates instead of rolling hours', async page => {
+  await home(page);
+  const counts = page.getByRole('button', { name: /近 2 \/ 4 个自然日/ });
+  await counts.waitFor();
+  assert.match(await counts.innerText(), /4\s*\/\s*18/);
+  assert.equal(await counts.getAttribute('title'), '按北京时间，含所选日期');
+  await button(page, '切换中英文').click();
+  await page.getByRole('button', { name: /Last 2 \/ 4 calendar days/ }).waitFor();
+}, { '/api/daily-briefing': route => ok(route, { ...brief(), recent24hCount: 4, recent72hCount: 18 }) });
+
 const dateGate = hold();
 journey('a late briefing GET cannot replace the latest date', async page => {
   await home(page);
@@ -253,6 +263,57 @@ journey('source context failure keeps the excerpt and source link, and is retrya
   await drawer.waitFor({ state: 'hidden' });
   assert.equal(await trigger.evaluate(el => document.activeElement === el), true);
 }, { [vpUrl]: (() => { let n = 0; return route => ++n === 1 ? fail(route, '模拟全文失败') : ok(route, { viewpoint: full }); })() }, { width: 390, height: 720 });
+
+const newsVp = {
+  ...vp, evidenceQuote: 'He said companies should submit safety evaluations before release.',
+  source: { ...vp.source, platform: 'news' },
+};
+const newsFeed = { '/api/viewpoints': route => ok(route, { viewpoints: [newsVp], total: 1 }) };
+
+journey('news paraphrases remain readable and keep their attribution when copied', async page => {
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin });
+  await home(page);
+  await button(page, '原声溯源').click();
+  const drawer = page.getByRole('dialog', { name: '原声溯源抽屉' });
+  await drawer.getByText('媒体转述', { exact: true }).waitFor();
+  assert.equal(await drawer.getByText('原文节选', { exact: true }).count(), 0);
+  await button(drawer, '复制摘录').click();
+  await button(drawer, '已复制摘录').waitFor();
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), `媒体转述：${newsVp.evidenceQuote}`);
+  await expectArchivedSourceLink(drawer, newsVp.source.sourceUrl);
+}, newsFeed);
+
+journey('the profile timeline does not present media paraphrases as verbatim quotations', async page => {
+  await home(page);
+  await button(page, '原声溯源').click();
+  const drawer = page.getByRole('dialog', { name: '原声溯源抽屉' });
+  await button(drawer, '进入大佬主页').click();
+  const timeline = page.locator('section').filter({ has: page.getByRole('heading', { name: /观点演变时间线/ }) });
+  const excerpt = timeline.locator('blockquote');
+  await excerpt.waitFor();
+  assert.equal(await excerpt.innerText(), newsVp.evidenceQuote);
+  assert.equal(await timeline.getByText('媒体转述', { exact: true }).count(), 1);
+  assert.equal(await timeline.getByText('1 条原话', { exact: true }).count(), 0);
+}, { ...newsFeed, [`/api/leaders/${leader.id}`]: route => ok(route, {
+  leader, allViewpoints: [newsVp], evolutionByDomain: { [domain]: [{ year: 2026, viewpoints: [newsVp] }] },
+  forecastTimeline: { asOf: dates[0], windows: [], expired: [], undated: [], beyond: [], unverified: [] },
+  trackRecord: { totalCalibrated: 0, fulfilled: 0, partiallyMet: 0, delayed: 0, falsified: 0, pending: 1, calibratedViewpoints: [] },
+}) });
+
+journey('old notebook saves display media attribution without changing personal notes', async page => {
+  await home(page);
+  await signIn(page);
+  await button(page, '个人研报本').click();
+  await page.getByRole('heading', { name: '旧收藏报道' }).waitFor();
+  assert.equal(await page.getByText(/媒体转述：He said/).count(), 1);
+  assert.equal(await page.getByText(/原声证据：“He said/).count(), 0);
+  await button(page, '编辑笔记').click();
+  assert.equal(await page.getByPlaceholder('写下你的判断、质疑或投资推演...').inputValue(), '我的判断：尚需查找官方记录。');
+}, { '/api/notebooks': route => ok(route, { notebooks: [{ ...notebook, items: [{
+  id: 'old-item', itemType: 'viewpoint', viewpoint: newsVp, viewpointId: newsVp.id, title: '旧收藏报道',
+  excerpt: `${newsVp.summary}\n原声证据：“${newsVp.evidenceQuote}”`, personalNote: '我的判断：尚需查找官方记录。',
+  createdAt: now, metadata: {}, notebookId: notebook.id,
+}] }] }) });
 
 journey('search respects the chosen time range; history restores feed page and scroll', async page => {
   await home(page);
@@ -456,12 +517,14 @@ journey('feed corrects page number when the total shrinks', async page => {
 journey('the briefing separates the selected day’s scheduled outcome from the most recent publication', async page => {
   await home(page);
   await show(page, '本日定时采集失败');
+  await show(page, '本日定时任务累计发布 3 条');
+  await show(page, '本日补跑已结束，仍有采集未完成');
   await show(page, '全站最近自动发布：2026-12-07');
-  assert.equal(await page.getByText('正在重试', { exact: false }).count(), 0);
   const picker = page.getByLabel('选择早报日期');
   await picker.selectOption(dates[1]);
+  await show(page, '按原文日期回看，含后续补录');
   await show(page, '当日定时采集完成，本轮无新增');
-  await show(page, '全站最近自动发布：2026-12-05');
+  await show(page, '截至当日最近自动发布：2026-12-05');
   assert.equal(await page.getByText('每日 08:00 定时采集', { exact: true }).count(), 0);
   await picker.selectOption(dates[2]);
   await show(page, '当日没有定时采集记录');
@@ -469,8 +532,8 @@ journey('the briefing separates the selected day’s scheduled outcome from the 
 }, { '/api/daily-briefing': (route, url) => {
   const date = url.searchParams.get('date') || dates[0];
   const states = {
-    [dates[0]]: { scheduledRun: { status: 'failed', itemsPublished: 0, leadersFailed: 3 } },
-    [dates[1]]: { scheduledRun: { status: 'completed', itemsPublished: 0, leadersFailed: 0 }, lastPublishedAt: '2026-12-05T09:00:00+08:00' },
+    [dates[0]]: { scheduledRun: { status: 'failed', itemsPublished: 0, leadersFailed: 3 }, scheduledPublishedTotal: 3, retryState: 'exhausted' },
+    [dates[1]]: { scheduledRun: { status: 'completed', itemsPublished: 0, leadersFailed: 0 }, scheduledPublishedTotal: 0, lastPublishedAt: '2026-12-05T09:00:00+08:00' },
     [dates[2]]: { scheduledRun: null, lastPublishedAt: null },
   };
   return ok(route, brief(date, '', states[date]));
@@ -480,8 +543,8 @@ journey('a paused crawler reports failure without promising a retry', async page
   await home(page);
   await show(page, '定时采集已暂停');
   await show(page, '本日定时采集失败');
-  assert.equal(await page.getByText('正在重试', { exact: false }).count(), 0);
-}, { '/api/daily-briefing': (route, url) => ok(route, brief(url.searchParams.get('date') || undefined, '', { enabled: false, scheduledRun: { status: 'failed', itemsPublished: 0, leadersFailed: 1 }, lastPublishedAt: null })) });
+  assert.equal(await page.getByText('可补跑，视采集服务可用性而定', { exact: true }).count(), 0);
+}, { '/api/daily-briefing': (route, url) => ok(route, brief(url.searchParams.get('date') || undefined, '', { enabled: false, scheduledRun: { status: 'failed', itemsPublished: 0, leadersFailed: 1 }, retryState: 'eligible', lastPublishedAt: null })) });
 
 const unreadItems = Array.from({ length: 13 }, (_, i) => ({ ...vp, id: `unread-${i+1}`, summary: `未读样本 ${i+1}` }));
 const lateUnread = { ...vp, id: 'unread-late', createdAt: '2026-12-07T00:59:00.000Z', summary: '晚提交的未读观点' };
@@ -606,7 +669,50 @@ journey('admin can approve only the explicitly checked candidates', async page =
   ...adminAuth,
   '/api/admin/auto-crawl/status': route => ok(route, adminState),
   '/api/admin/auto-crawl/logs': route => ok(route, { date: dates[0], page: 1, hasNext: false, runs: [] }),
-  '/api/admin/auto-crawl/candidates/approve-all': route => ok(route, { approved: 1, duplicates: 0 }),
+  '/api/admin/auto-crawl/candidates/approve-all': route => ok(route, { approved: 1, duplicates: 0, skipped: 0, failed: 0,
+    items: [{ id: 'cand-1', status: 'published', viewpointId: vp.id }] }),
+});
+
+let mixedBatchPending = [
+  { ...adminCandidate, sourceDateVerified: true },
+  { ...adminState.pendingCandidates[1], sourceDateVerified: false },
+];
+journey('P1 admin sees mixed batch results and must enter a confirmed original date by hand', async page => {
+  await openAdminCrawl(page);
+  const date = page.getByLabel('原文发布日期：不处理这条样本', { exact: true });
+  const confirm = button(page, '确认原文日期并上线');
+  assert.equal(await date.inputValue(), '', 'a legacy date hint must not populate the input');
+  assert.equal(await confirm.isDisabled(), true);
+  await date.fill('2099-01-01');
+  assert.equal(await confirm.isDisabled(), true, 'a future date cannot publish');
+  await date.fill('');
+  await page.getByRole('checkbox', { name: '选择待核验条目：待核验样本' }).check();
+  await page.getByRole('checkbox', { name: '选择待核验条目：不处理这条样本' }).check();
+  await page.getByRole('button', { name: /确认所选上线/ }).click();
+  await show(page, '上线 1 条，重复 0 条，跳过 1 条，失败 0 条。');
+  await page.getByText('请打开原文核对并补录有效的发布日期', { exact: false }).waitFor();
+  await show(page, '待核验样本：已上线');
+  await date.fill(dates[1]);
+  const sent = page.waitForRequest(r => new URL(r.url()).pathname.endsWith('/cand-2/approve'));
+  await confirm.click();
+  assert.deepEqual((await sent).postDataJSON(), { confirmedSourceDate: dates[1] });
+  await page.getByText('当前没有待核验条目', { exact: false }).waitFor();
+  await show(page, '待核验样本：已上线');
+}, {
+  ...adminAuth,
+  '/api/admin/auto-crawl/status': route => ok(route, { ...adminState, hasMorePending: false, pendingCandidates: mixedBatchPending }),
+  '/api/admin/auto-crawl/logs': route => ok(route, { date: dates[0], page: 1, hasNext: false, runs: [] }),
+  '/api/admin/auto-crawl/candidates/approve-all': route => {
+    mixedBatchPending = mixedBatchPending.filter(candidate => candidate.id !== 'cand-1');
+    return ok(route, { approved: 1, duplicates: 0, skipped: 1, failed: 0, items: [
+      { id: 'cand-1', status: 'published', viewpointId: vp.id },
+      { id: 'cand-2', status: 'skipped', reason: 'invalid_date', message: '请打开原文核对并补录有效的发布日期，日期不能晚于今天或覆盖已核实的原文日期。' },
+    ] });
+  },
+  '/api/admin/auto-crawl/candidates/cand-2/approve': route => {
+    mixedBatchPending = [];
+    return ok(route, { status: 'published', viewpointId: vp.id });
+  },
 });
 
 const pastLogs = hold();

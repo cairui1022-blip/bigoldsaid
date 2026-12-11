@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { matchGroundingChunk, quoteFoundInSource, resolvePublishedDate } from './autoCrawlVerify.ts';
+import { matchGroundingChunk, quoteAttributedToSpeaker, quoteFoundInSource, resolvePublishedDate } from './autoCrawlVerify.ts';
 
 const quote = 'We expect capacity to double before the end of next year.';
 const window = { from: '2026-12-06', to: '2026-12-07' };
@@ -33,6 +33,15 @@ test('a short quote must appear verbatim', () => {
 
 test('an empty page never verifies a quote', () => {
   assert.equal(quoteFoundInSource(quote, ''), false);
+});
+
+test('a statement nested inside someone else’s quotation does not transfer attribution', () => {
+  assert.equal(quoteAttributedToSpeaker(quote, `“The analyst said, ‘${quote}’” said Mei Chen.`, ['Mei Chen']), false);
+  assert.equal(quoteAttributedToSpeaker(quote, `Mei Chen: The analyst said, ‘${quote}’`, ['Mei Chen']), false);
+});
+
+test('a direct quotation with a standard honorific still identifies the full speaker', () => {
+  assert.equal(quoteAttributedToSpeaker(quote, `“${quote}” said Dr. Mei Chen, chief scientist.`, ['Mei Chen']), true);
 });
 
 test('the grounding result for the same link is matched even with tracking parameters', () => {

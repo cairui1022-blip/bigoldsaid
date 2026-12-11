@@ -5,6 +5,8 @@ import { readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 import { runInNewContext } from 'node:vm';
 import { AiServiceError } from '../src/lib/aiServiceError.ts';
+import { TIME_HORIZONS } from '../src/lib/constants.ts';
+import { normalizeHorizonAndYear } from '../src/lib/prompts.ts';
 
 export interface HarnessLeader {
   id: string;
@@ -43,7 +45,7 @@ export interface HarnessOptions {
   hasApiKey?: boolean | (() => boolean | Promise<boolean>);
   failRunInsert?: boolean;
   failCandidateInsert?: boolean | string;
-  failCandidateReview?: boolean;
+  failCandidateReview?: boolean | string;
   embed?: () => Promise<null>;
   existingRuns?: Array<Record<string, any>>;
   existingCandidates?: Array<Record<string, any>>;
@@ -247,7 +249,8 @@ export function createHarness(options: HarnessOptions = {}) {
           where(cond: any) {
             const name = t.__table;
             const write = () => {
-              if (name === 'auto_crawl_candidates' && patch.status === 'approved' && options.failCandidateReview) {
+              if (name === 'auto_crawl_candidates' && patch.status === 'approved' &&
+                (options.failCandidateReview === true || (typeof options.failCandidateReview === 'string' && cond?.val === options.failCandidateReview))) {
                 throw new Error('simulated approval audit failure');
               }
               store.updates.push({ table: name, patch, cond });
@@ -288,6 +291,7 @@ export function createHarness(options: HarnessOptions = {}) {
     ...tables,
     db,
     AiServiceError,
+    normalizeHorizonAndYear,
     tryAcquireAutoCrawlWorker: async () => {
       if (workerHeld) return null;
       workerHeld = true;
@@ -317,6 +321,7 @@ export function createHarness(options: HarnessOptions = {}) {
     desc: (col: unknown) => ({ col, direction: -1 }),
     sql: () => 'sql',
     DOMAIN_TAGS: ['AI与世界模型'],
+    TIME_HORIZONS,
     ensureDatabaseSeeded: async () => {},
     invalidatePublicReadCache: () => {},
     hasTextAi: async () => typeof options.hasApiKey === 'function' ? options.hasApiKey() : options.hasApiKey ?? true,
@@ -358,8 +363,8 @@ export function createHarness(options: HarnessOptions = {}) {
     run: (index = 0) => state.runs[index],
     recoverRunInsert() { failRunInsert = false; },
     setTime(nextNow: string) { now = nextNow; },
-    async approve(id: string) {
-      return (context.approveAutoCrawlCandidate as (id: string, admin: string) => Promise<unknown>)(id, 'fixture-admin');
+    async approve(id: string, confirmedSourceDate?: string) {
+      return (context.approveAutoCrawlCandidate as (id: string, admin: string, confirmedSourceDate?: string) => Promise<unknown>)(id, 'fixture-admin', confirmedSourceDate);
     },
     async reject(id: string) {
       return (context.rejectAutoCrawlCandidate as (id: string, admin: string) => Promise<void>)(id, 'fixture-reviewer');

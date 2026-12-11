@@ -8,6 +8,12 @@ export function publicationDate(date: Date) {
   return publicationDateFormatter.format(date);
 }
 
+export function validPublicationDay(value: string): string | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+  const date = new Date(`${value}T00:00:00Z`);
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value ? value : null;
+}
+
 export function beijingDayBounds(day: string) {
   const start = new Date(`${day}T00:00:00+08:00`);
   const end = new Date(start.getTime() + 86_400_000);

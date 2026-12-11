@@ -20,8 +20,9 @@ import {
   VIEWPOINT_TYPE_LABELS,
 } from '../lib/format.ts';
 import { matchesLeaderQuery } from '../lib/leaderSearch.ts';
-import { publicationDate } from '../lib/publicationWindow.ts';
-import { publicEvidenceUrl } from '../lib/sourceEvidence.ts';
+import { publicationDate, validPublicationDay } from '../lib/publicationWindow.ts';
+import type { AutoCrawlBatchApprovalResult } from '../lib/autoCrawler.ts';
+import { publicCrawlCitationUrl } from '../lib/sourceEvidence.ts';
 import type {
   LeaderRecord,
   PlatformType,
@@ -62,6 +63,7 @@ interface AutoCrawlCandidateRecord {
   urlVerified: boolean;
   contentVerified?: boolean;
   holdReason?: string | null;
+  sourceDateVerified: boolean;
   publishedAt: string;
   summary: string;
   evidenceQuote: string;
@@ -124,6 +126,9 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
   const [busyCandidateId, setBusyCandidateId] = useState<string | null>(null);
   const [approvingSelected, setApprovingSelected] = useState(false);
   const [candidateSelection, setCandidateSelection] = useState<string[]>([]);
+  const [approvalDates, setApprovalDates] = useState<Record<string, string>>({});
+  const [batchReport, setBatchReport] = useState<{ result: AutoCrawlBatchApprovalResult; names: Map<string, string> } | null>(null);
+  const today = publicationDate(new Date());
   const pending = state?.pendingCandidates;
   const selectedPendingIds = pending?.filter(candidate => candidateSelection.includes(candidate.id)).map(candidate => candidate.id) ?? [];
 
@@ -252,15 +257,24 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
     }
   };
 
-  const handleApproveCandidate = async (candidateId: string) => {
+  const clearApprovalDates = (ids: string[]) => {
+    setApprovalDates(previous => {
+      const next = { ...previous };
+      for (const id of ids) delete next[id];
+      return next;
+    });
+  };
+
+  const handleApproveCandidate = async (candidateId: string, confirmedSourceDate?: string) => {
     setBusyCandidateId(candidateId);
     setError(null);
     setNotice(null);
     try {
       const res = await apiPost<{ status: 'published' | 'duplicate'; viewpointId: string | null }>(
         `/api/admin/auto-crawl/candidates/${candidateId}/approve`,
-        {}
+        confirmedSourceDate ? { confirmedSourceDate } : {}
       );
+      clearApprovalDates([candidateId]);
       if (res.status === 'published') {
         setNotice('已人工确认上线，正式写入核心观点库。');
         onDataChanged();
@@ -284,6 +298,7 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
         `/api/admin/auto-crawl/candidates/${candidateId}/reject`,
         {}
       );
+      clearApprovalDates([candidateId]);
       setNotice('已驳回并移出待核验队列。');
     } catch (err) {
       setError(err instanceof Error ? err.message : '驳回条目失败');
@@ -295,27 +310,25 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
 
   const handleApproveSelected = async () => {
     if (selectedPendingIds.length === 0) return;
+    const names = new Map(pending?.filter(candidate => selectedPendingIds.includes(candidate.id))
+      .map(candidate => [candidate.id, candidate.summary]));
     setApprovingSelected(true);
     setError(null);
     setNotice(null);
+    setBatchReport(null);
     try {
-      const res = await apiPost<{ approved: number; duplicates: number; skipped?: number }>(
+      const result = await apiPost<AutoCrawlBatchApprovalResult>(
         '/api/admin/auto-crawl/candidates/approve-all',
         { ids: selectedPendingIds }
       );
       setCandidateSelection([]);
-      if (res.approved > 0) {
-        onDataChanged();
-      }
-      setNotice(
-        `批量处理完成：成功上线 ${res.approved} 条新观点${
-          res.duplicates > 0 ? `，自动跳过 ${res.duplicates} 条重复项` : ''
-        }${res.skipped ? `，另有 ${res.skipped} 条已处理或暂不能上线` : ''}。`
-      );
+      clearApprovalDates(result.items.filter(item => item.status === 'published' || item.status === 'duplicate').map(item => item.id));
+      setBatchReport({ result, names });
+      if (result.approved > 0) onDataChanged();
     } catch (err) {
       setError(err instanceof Error ? err.message : '批量上线失败');
     } finally {
-      // Some selected items can be processed even if a later one fails.
+      // Refresh even if a network error hid the outcome of a committed request.
       await loadStatus(true);
       setApprovingSelected(false);
     }
@@ -883,6 +896,7 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
               核对通过的新动态默认直接上线。这里只留未通过原文或日期核验的条目，以及「先审后发」模式的结果；请确认来源后再上线。
+              批量上线会跳过日期待核的条目，请打开原文逐条补填。
               {state.hasMorePending && ' 当前只显示最近 100 条，其余记录会在处理后依次显示。'}
             </p>
           </div>
@@ -905,14 +919,43 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
           )}
         </div>
 
-        {!state || state.pendingCandidates.length === 0 ? (
+        {batchReport && (
+          <div className="border-b border-slate-200 bg-slate-50 px-5 py-3 text-xs text-slate-800 dark:border-slate-800 dark:bg-slate-900/60 dark:text-slate-100">
+            <div className="flex items-start justify-between gap-3">
+              <div role="status">
+                <p className="font-semibold">批量处理结果</p>
+                <p className="mt-1">上线 {batchReport.result.approved} 条，重复 {batchReport.result.duplicates} 条，跳过 {batchReport.result.skipped} 条，失败 {batchReport.result.failed} 条。</p>
+              </div>
+              <button type="button" aria-label="关闭批量处理结果" onClick={() => setBatchReport(null)}
+                className="rounded p-1 text-slate-500 hover:bg-slate-200 dark:text-slate-300 dark:hover:bg-slate-800">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <ul className="mt-2 max-h-56 space-y-1 overflow-y-auto break-words text-slate-700 dark:text-slate-300">
+              {batchReport.result.items.map(item => (
+                <li key={item.id}>
+                  {batchReport.names.get(item.id) ?? '待核验条目'}：{'message' in item
+                    ? `${item.status === 'skipped' ? '已跳过' : '失败'}。${item.message}`
+                    : item.status === 'published' ? '已上线' : '重复，已归档'}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {state.pendingCandidates.length === 0 ? (
           <div className="px-5 py-10 text-center text-xs text-slate-500 dark:text-slate-400">
             当前没有待核验条目：原文核对通过的新动态已直接更新到首页，只有核对不上的才会留在这里等人工确认。
           </div>
         ) : (
           <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
             {state.pendingCandidates.map((cand) => {
-              const safeUrl = publicEvidenceUrl(cand.sourceUrl)?.toString() ?? null;
+              const safeUrl = publicCrawlCitationUrl(cand.sourceUrl)?.href ?? null;
+              const approvalDate = approvalDates[cand.id] ?? '';
+              const enteredDateValid = validPublicationDay(approvalDate) !== null && approvalDate <= today;
+              const dateCanBeApproved = cand.sourceDateVerified
+                ? !!validPublicationDay(cand.publishedAt) && cand.publishedAt <= today : enteredDateValid;
+              const fullyVerified = cand.contentVerified && cand.sourceDateVerified;
               const isBusy = busyCandidateId === cand.id;
               const actionsDisabled = busyCandidateId !== null || approvingSelected;
               const platformLabel =
@@ -953,7 +996,7 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
                           </span>
                         </div>
                         <div className="flex flex-wrap items-center gap-2 mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 font-mono">
-                          <span>{cand.publishedAt}</span>
+                          <span>{cand.sourceDateVerified ? cand.publishedAt : '日期待核'}</span>
                           <span>·</span>
                           <span>{platformLabel}</span>
                           <span>·</span>
@@ -981,8 +1024,8 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
                       </button>
                       <button
                         type="button"
-                        disabled={actionsDisabled}
-                        onClick={() => void handleApproveCandidate(cand.id)}
+                        disabled={actionsDisabled || !safeUrl || !dateCanBeApproved}
+                        onClick={() => void handleApproveCandidate(cand.id, cand.sourceDateVerified ? undefined : approvalDate)}
                         className="inline-flex items-center gap-1 px-3 h-8 text-xs font-medium rounded-md bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:bg-slate-800 dark:hover:bg-white disabled:opacity-50"
                       >
                         {isBusy ? (
@@ -990,7 +1033,7 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
                         ) : (
                           <Check className="w-3.5 h-3.5" />
                         )}
-                        人工确认上线
+                        {cand.sourceDateVerified ? '人工确认上线' : '确认原文日期并上线'}
                       </button>
                     </div>
                   </div>
@@ -1034,19 +1077,35 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
 
                     <span
                       className={`font-mono ${
-                        cand.contentVerified
+                        fullyVerified
                           ? 'text-emerald-700 dark:text-emerald-400'
                           : 'text-amber-700 dark:text-amber-400'
                       }`}
                       title={
-                        cand.contentVerified
-                          ? '已打开原文逐字核对到这段原话与日期'
-                          : '自动核验未通过，请打开左侧来源链接人工确认'
+                        fullyVerified
+                          ? '已通过采集时的自动核验；可打开原文复核引文、发言人与日期'
+                          : '存在待核信息，请打开来源链接人工确认'
                       }
                     >
-                      {cand.contentVerified ? '原文核对通过' : holdReasonLabel(cand.holdReason)}
+                      {fullyVerified ? '原文核对通过' : holdReasonLabel(cand.holdReason)}
                     </span>
                   </div>
+                  {!cand.sourceDateVerified && safeUrl && (
+                    <label className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-700 dark:text-slate-300">
+                      <span className="font-medium">原文发布日期</span>
+                      <input
+                        type="date"
+                        aria-label={`原文发布日期：${cand.summary}`}
+                        value={approvalDate}
+                        max={today}
+                        disabled={actionsDisabled}
+                        onChange={event => setApprovalDates({ ...approvalDates, [cand.id]: event.target.value })}
+                        className="h-8 rounded-md border border-slate-200 bg-slate-50 px-2 tabular-nums dark:border-slate-700 dark:bg-slate-900"
+                      />
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400">先打开原文核对，再填文中标注的发布日期。</span>
+                    </label>
+                  )}
+                  {!safeUrl && <p className="text-xs text-amber-800 dark:text-amber-300">缺少有效的公开原文链接，不能上线。</p>}
                 </div>
               );
             })}

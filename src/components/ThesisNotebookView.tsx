@@ -13,6 +13,7 @@ import {
 import { DOMAIN_TAGS, type DomainTag } from '../lib/constants.ts';
 import {
   formatDateShort,
+  formatNotebookItemExcerpt,
   formatNotebookMarkdown,
   NOTEBOOK_ITEM_LABELS,
 } from '../lib/format.ts';
@@ -537,7 +538,7 @@ export function ThesisNotebookView({
                         </div>
 
                         <p className="text-xs leading-6 text-slate-700 dark:text-slate-300 whitespace-pre-wrap">
-                          {item.excerpt}
+                          {formatNotebookItemExcerpt(item)}
                         </p>
 
                         {item.viewpoint && (
@@ -562,7 +563,7 @@ export function ThesisNotebookView({
                               onClick={() => onSelectEvidence(item.viewpoint!)}
                               className="inline-flex items-center gap-1 text-blue-700 dark:text-blue-400 hover:underline font-medium"
                             >
-                              核验原声证据
+                              查看来源和证据
                               <ExternalLink className="w-3 h-3" />
                             </button>
                           </div>

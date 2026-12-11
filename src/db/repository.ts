@@ -45,6 +45,7 @@ import { rememberSeedQuoteKey } from '../lib/viewpointSeedIdentity.ts';
 import { beijingDayBounds, publicationDate, publicationWindow } from '../lib/publicationWindow.ts';
 import { selectBriefingUnread } from '../lib/briefingUnread.ts';
 import { groupPublicStatements } from '../lib/autoCrawlVerify.ts';
+import { scheduledRetryState } from '../lib/autoCrawlPolicy.ts';
 import { hasReviewEvidence } from '../lib/format.ts';
 import {
   addCalendarMonths,
@@ -53,6 +54,7 @@ import {
   forecastProgress,
   forecastReviewWrite,
   forecastWindowKey,
+  matchReviewedForecast,
   matchesForecastReviewFilter,
   publicForecastReview,
   settledForecastOutcome,
@@ -217,14 +219,15 @@ export async function listLeaders(): Promise<LeaderRecord[]> {
     return await cachedPublicRead('leaders:all', async () => {
       const [allLeaders, groupedStats] = await Promise.all([
         db.select().from(leaders).orderBy(leaders.name),
-        db
+        readPublicStatementGroups({}).then(({ hiddenIds }) => db
           .select({
             leaderId: atomicViewpoints.leaderId,
             count: count(),
             latest: sql<Date | string | null>`max(case when ${atomicViewpoints.sourceDateVerified} then ${atomicViewpoints.publishedAt} else null end)`,
           })
           .from(atomicViewpoints)
-          .groupBy(atomicViewpoints.leaderId),
+          .where(hiddenIds.size ? notInArray(atomicViewpoints.id, [...hiddenIds]) : undefined)
+          .groupBy(atomicViewpoints.leaderId)),
       ]);
 
       const stats = new Map<string, { count: number; latest: string | null }>();
@@ -520,12 +523,20 @@ function readPublicStatementGroups(filters: ViewpointFilters) {
       evidenceQuote: atomicViewpoints.evidenceQuote,
       sourceUrl: rawContents.sourceUrl,
       title: rawContents.title,
+      leaderName: leaders.name,
+      archivedReviewSuppressed: atomicViewpoints.archivedReviewSuppressed,
     }).from(atomicViewpoints)
       .innerJoin(leaders, eq(atomicViewpoints.leaderId, leaders.id))
       .innerJoin(rawContents, eq(atomicViewpoints.rawContentId, rawContents.id))
       .where(and(eq(atomicViewpoints.sourceDateVerified, true), viewpointQuery(filters)))
       .orderBy(asc(atomicViewpoints.createdAt), asc(atomicViewpoints.id));
-    return groupPublicStatements(rows.map(row => ({ ...row, humanReviewed: !!row.reviewedByUid })));
+    return groupPublicStatements(rows.map(row => ({
+      ...row,
+      humanReviewed: !!row.reviewedByUid,
+      archivedReview: matchReviewedForecast(row.sourceUrl, row.leaderName, row.evidenceQuote)
+        ? (row.archivedReviewSuppressed ? 'withdrawn' : 'matched')
+        : undefined,
+    })));
   });
 }
 
@@ -666,23 +677,11 @@ export async function getLeaderProfile(leaderId: string): Promise<LeaderProfileR
   try {
     await ensureDatabaseSeeded();
     return await cachedPublicRead(`leader-profile:${leaderId}`, async () => {
-      const [[leader], rows] = await Promise.all([
+      const [[leader], allViewpoints] = await Promise.all([
         db.select().from(leaders).where(eq(leaders.id, leaderId)).limit(1),
-        db
-          .select({
-            vp: VIEWPOINT_LIST_SELECT,
-            leader: LEADER_BRIEF_SELECT,
-            raw: RAW_BRIEF_SELECT,
-          })
-          .from(atomicViewpoints)
-          .innerJoin(leaders, eq(atomicViewpoints.leaderId, leaders.id))
-          .leftJoin(rawContents, eq(atomicViewpoints.rawContentId, rawContents.id))
-          .where(eq(atomicViewpoints.leaderId, leaderId))
-          .orderBy(desc(atomicViewpoints.publishedAt)),
+        listViewpoints({ leaderIds: [leaderId] }),
       ]);
       if (!leader) return null;
-
-      const allViewpoints = rows.map(toViewpointRecord);
 
     const forecastTimeline = buildForecastTimeline(allViewpoints);
     const roadmap = Object.fromEntries(MATRIX_HORIZONS.map(horizon => [
@@ -2145,17 +2144,21 @@ function detectConflictPairs(vps: ViewpointRecord[], maxPairs = 4): DailyConflic
 async function dailyBriefingCrawlSummary(date: string): Promise<DailyBriefingResponse['crawlSummary']> {
   const { start, end } = beijingDayBounds(date);
   try {
-    const [[configRow], [scheduledRun], [latestPublication]] = await Promise.all([
+    const [[configRow], scheduledRuns, [latestPublication]] = await Promise.all([
       db.select({ value: systemSettings.value }).from(systemSettings)
         .where(eq(systemSettings.key, 'auto_crawl_config')).limit(1),
       db.select({
         status: autoCrawlRuns.status,
         itemsPublished: autoCrawlRuns.itemsPublished,
         leadersFailed: autoCrawlRuns.leadersFailed,
+        startedAt: autoCrawlRuns.startedAt,
+        finishedAt: autoCrawlRuns.finishedAt,
+        errorMessage: autoCrawlRuns.errorMessage,
+        retryOfRunId: autoCrawlRuns.retryOfRunId,
       }).from(autoCrawlRuns).where(and(
         eq(autoCrawlRuns.trigger, 'scheduled'),
         gte(autoCrawlRuns.startedAt, start), lt(autoCrawlRuns.startedAt, end),
-      )).orderBy(desc(autoCrawlRuns.startedAt), desc(autoCrawlRuns.id)).limit(1),
+      )).orderBy(desc(autoCrawlRuns.startedAt), desc(autoCrawlRuns.id)),
       // Use the recorded publication time, not when the crawl happened to finish.
       db.select({ publishedAt: autoCrawlCandidates.reviewedAt }).from(autoCrawlCandidates).where(and(
         eq(autoCrawlCandidates.status, 'auto_published'), lt(autoCrawlCandidates.reviewedAt, end),
@@ -2163,10 +2166,13 @@ async function dailyBriefingCrawlSummary(date: string): Promise<DailyBriefingRes
     ]);
     const config = configRow ? JSON.parse(configRow.value) as { enabled?: unknown; scheduleHourUtc8?: unknown } : {};
     const hour = config.scheduleHourUtc8;
+    const [latest] = scheduledRuns;
     return {
       enabled: config.enabled !== false,
       scheduleHourUtc8: typeof hour === 'number' && Number.isInteger(hour) && hour >= 0 && hour <= 23 ? hour : 8,
-      scheduledRun: scheduledRun ?? null,
+      scheduledRun: latest ? { status: latest.status, itemsPublished: latest.itemsPublished, leadersFailed: latest.leadersFailed } : null,
+      scheduledPublishedTotal: scheduledRuns.reduce((total, run) => total + run.itemsPublished, 0),
+      retryState: scheduledRetryState(latest ?? null),
       lastPublishedAt: latestPublication?.publishedAt?.toISOString() ?? null,
     };
   } catch {
@@ -2225,20 +2231,18 @@ export async function buildDailyBriefing(params: {
         (v) => v.sourceDateVerified && effectiveDateKey(v) <= targetDate
       );
 
-      const cutoff24h = shiftCalendarDay(targetDate, -1);
-      const cutoff72h = shiftCalendarDay(targetDate, -3);
+      const twoDayStart = shiftCalendarDay(targetDate, -1);
+      const fourDayStart = shiftCalendarDay(targetDate, -3);
       const cutoff7d = shiftCalendarDay(targetDate, -6);
       const cutoffPrev7dStart = shiftCalendarDay(targetDate, -13);
       const cutoffPrev7dEnd = shiftCalendarDay(targetDate, -7);
       const cutoff30d = shiftCalendarDay(targetDate, -29);
 
-      const recent24hItems = verifiedAsOf.filter((v) => effectiveDateKey(v) >= cutoff24h);
-      const recent24hCount = recent24hItems.length;
-      const recent72hCount = verifiedAsOf.filter((v) => effectiveDateKey(v) >= cutoff72h).length;
-
-      // Daily briefing highlights strictly contain statements originally published within the last 1 day
-      // (yesterday through targetDate in Asia/Shanghai), never older historical backfills.
-      const recentHighlights = recent24hItems.slice(0, 12);
+      const twoDayItems = verifiedAsOf.filter((v) => effectiveDateKey(v) >= twoDayStart);
+      // Keep the legacy field names for existing API clients. These are inclusive Beijing dates.
+      const recent24hCount = twoDayItems.length;
+      const recent72hCount = verifiedAsOf.filter((v) => effectiveDateKey(v) >= fourDayStart).length;
+      const recentHighlights = twoDayItems.slice(0, 12);
 
       // Forecast verification calendar
       const timeline = buildForecastTimeline(scopedVps, targetDate);
