@@ -128,6 +128,36 @@ test('a shared slot, replay, checkpoint-only retry and logical-day versus actual
   });
 });
 
+test('a completed crawl keeps its pending summary eligible for one automatic retry', { skip: !dbUrl }, async t => {
+  const priorOptional = process.env.TOPIC_WATCH_OPTIONAL_SOURCES;
+  delete process.env.TOPIC_WATCH_OPTIONAL_SOURCES;
+  t.after(() => {
+    if (priorOptional === undefined) delete process.env.TOPIC_WATCH_OPTIONAL_SOURCES;
+    else process.env.TOPIC_WATCH_OPTIONAL_SOURCES = priorOptional;
+  });
+  await withIsolatedSchema(async (pool, repo) => {
+    const now = new Date();
+    const day = publicationDate(now);
+    const topic = await repo.addTopic('A', privateTopic('比特币发展'));
+    const first = (await repo.claimTopicWork(now))!;
+    await repo.recordTopicSource(first, source('official', true, [original('summary-evidence', day)]));
+    await repo.recordTopicSource(first, source('media', true));
+    assert.equal(await repo.finishTopicWork(first, now), true);
+
+    const summaryRetry = (await repo.claimTopicWork(now))!;
+    assert.equal(summaryRetry.id, topic.id);
+    assert.equal(summaryRetry.runId, first.runId);
+    assert.deepEqual(summaryRetry.remaining, []);
+    const input = await repo.readPendingTopicAnalysis(summaryRetry);
+    assert.equal(input?.current.length, 1);
+    assert.equal(await repo.saveTopicAnalysis(summaryRetry, { day, state: 'failed', lastGood: null }), true);
+    assert.equal(await repo.finishTopicWork(summaryRetry, now), true);
+
+    assert.equal(await repo.claimTopicWork(now), null, 'the attempt cap prevents an endless summary retry');
+    assert.equal((await pool.query('SELECT attempts FROM topic_watch_runs WHERE id=$1', [first.runId])).rows[0].attempts, 2);
+  });
+});
+
 test('a restart rechecks the last searched day for later publications without re-adding known ones', { skip: !dbUrl }, async () => {
   await withIsolatedSchema(async (_pool, repo) => {
     const today = publicationDate(new Date());

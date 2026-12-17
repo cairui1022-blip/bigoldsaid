@@ -107,9 +107,9 @@ export async function runTopicWatchTick(now: Date, deps: TopicWorkerDeps): Promi
       }
       if (!(await deps.repo.recordTopicSource(work, result)).accepted) break;
     }
-    if (deps.analysis && await usable() && !await stopReason()) {
+    if (deps.analysis && await usable()) {
       const pending = await deps.analysis.repo.readPendingTopicAnalysis(work);
-      if (pending && await usable() && !await stopReason()) {
+      if (pending && await usable()) {
         const analysis = await buildTopicDailyAnalysis(pending, deps.analysis.generate);
         await deps.analysis.repo.saveTopicAnalysis(work, analysis);
       }
@@ -119,17 +119,45 @@ export async function runTopicWatchTick(now: Date, deps: TopicWorkerDeps): Promi
   }
 }
 
-export function startTopicWatchScheduler(deps: TopicWorkerDeps): void {
-  if (process.env.TOPIC_WATCH_WORKER_ENABLED !== '1') return;
-  let running = false;
+export interface TopicWatchScheduler {
+  start(): void;
+  wake(): void;
+}
+
+export function createTopicWatchScheduler(
+  deps: TopicWorkerDeps,
+  getAvailability: () => TopicAvailability | Promise<TopicAvailability> = topicWatchAvailability,
+): TopicWatchScheduler {
+  let started = false, running = false, wakeQueued = false;
   const tick = async () => {
-    if (running) return;
+    if (!started || running) return;
     running = true;
     try {
-      if (await topicWatchAvailability() === 'ready') await runTopicWatchTick(deps.now(), deps);
+      if (await getAvailability() === 'ready') await runTopicWatchTick(deps.now(), deps);
     } catch { console.warn('[TopicWatch] Scheduled check failed.'); }
-    finally { running = false; }
+    finally {
+      running = false;
+      if (wakeQueued && started) { wakeQueued = false; void tick(); }
+    }
   };
-  void tick();
-  setInterval(() => void tick(), 60_000).unref();
+  return {
+    start() {
+      if (started) return;
+      started = true;
+      wakeQueued = false;
+      void tick();
+      setInterval(() => void tick(), 60_000).unref();
+    },
+    wake() {
+      if (!started) { wakeQueued = true; return; }
+      if (running) { wakeQueued = true; return; }
+      void tick();
+    },
+  };
+}
+
+export function startTopicWatchScheduler(deps: TopicWorkerDeps): TopicWatchScheduler {
+  const scheduler = createTopicWatchScheduler(deps);
+  scheduler.start();
+  return scheduler;
 }

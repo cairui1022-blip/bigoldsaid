@@ -17,6 +17,7 @@ const byOwner = (uid: string) => {
 };
 const perspectiveCache = new Map<string, { hash: string; plan: TopicPerspectivePlan }>();
 let perspectiveGenerations = 0;
+let workerWakes = 0;
 const perspectiveEntries = [
   { speaker: 'Alice', quote: 'Bitcoin price target is 100,000 USD by December.' },
   { speaker: 'Bob', quote: 'Bitcoin price target is 102,000 USD by December.' },
@@ -75,7 +76,7 @@ before(async () => {
   app.use('/api/topics', createTopicWatchRouter(repo, () => 'worker_disabled', async () => {
     perspectiveGenerations++;
     return { groups: [{ label: '目标价接近', indexes: [0, 1] }] };
-  }));
+  }, () => { workerWakes++; }));
   server = app.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const address = server.address();
@@ -98,8 +99,10 @@ test('guest cannot list or create topics', async () => {
 });
 
 test('topic mutations and reads stay with the authenticated owner', async () => {
+  const wakesBeforeCreate = workerWakes;
   const created = await request('POST', 'owner-a', '', { query: ' 比特币的价格 / 发展预测 ' });
   assert.equal(created.status, 201);
+  assert.equal(workerWakes, wakesBeforeCreate + 1, 'saving an enabled topic wakes the crawler immediately');
   assert.equal(created.headers.get('cache-control'), 'private, no-store');
   const { topic } = await created.json();
   assert.equal(topic.query, '比特币的价格 / 发展预测');
@@ -113,8 +116,13 @@ test('topic mutations and reads stay with the authenticated owner', async () => 
   const mine = await request('GET', 'owner-a');
   assert.equal(mine.headers.get('cache-control'), 'private, no-store');
   assert.deepEqual(await mine.json(), { topics: [topic], availability: 'worker_disabled' });
+  const wakesBeforePause = workerWakes;
   const paused = await request('PATCH', 'owner-a', `/${topic.id}`, { enabled: false });
   assert.equal((await paused.json()).topic.enabled, false);
+  assert.equal(workerWakes, wakesBeforePause, 'pausing does not request a crawl');
+  const resumed = await request('PATCH', 'owner-a', `/${topic.id}`, { enabled: true });
+  assert.equal((await resumed.json()).topic.enabled, true);
+  assert.equal(workerWakes, wakesBeforePause + 1, 'resuming requests an immediate crawl');
   assert.equal((await request('DELETE', 'owner-a', `/${topic.id}`)).status, 204);
 });
 

@@ -353,9 +353,18 @@ export class TopicWatchRepository {
         ) served ON true
         WHERE s.enabled AND (
           (r.id IS NULL AND ($2::boolean OR NOT EXISTS (SELECT 1 FROM topic_watch_runs old WHERE old.topic_id=s.id AND old.version=s.version)))
-          OR (r.attempts<2 AND r.status IN ('partial','failed') AND r.finished_at <= $3)
+          OR (
+            r.attempts<2 AND (
+              (r.status IN ('partial','failed') AND r.finished_at <= $3)
+              OR (r.status='completed' AND EXISTS (
+                SELECT 1 FROM topic_watch_analyses a
+                WHERE a.topic_id=s.id AND a.rule_key=s.rule_key AND a.day BETWEEN $4 AND $1
+                  AND a.state IN ('waiting','failed')
+              ))
+            )
+          )
         ) ORDER BY COALESCE(served.started_at, s.created_at), s.id LIMIT 1 FOR UPDATE OF s SKIP LOCKED
-      `, [day, scheduledTopicDayReady(now), new Date(wall.getTime() - TOPIC_RETRY_MS)])).rows[0];
+      `, [day, scheduledTopicDayReady(now), new Date(wall.getTime() - TOPIC_RETRY_MS), shiftTopicDay(day, -6)])).rows[0];
       if (!row) return null;
       const config = readTopicConfig(row);
       let run = (await client.query<WorkRunRow>('SELECT * FROM topic_watch_runs WHERE topic_id=$1 AND version=$2 AND day=$3 FOR UPDATE', [config.id, config.version, day])).rows[0];
@@ -455,7 +464,8 @@ export class TopicWatchRepository {
       if (!await this.lockWork(client, work)) return null;
       const today = publicationDate((await client.query<{ written_at: Date }>('SELECT clock_timestamp() AS written_at')).rows[0].written_at);
       const pending = (await client.query<{ day: string }>(`SELECT day FROM topic_watch_analyses WHERE topic_id=$1 AND rule_key=$2
-        AND state='waiting' AND day BETWEEN $3 AND $4 ORDER BY day LIMIT 1`, [work.id, work.ruleKey, shiftTopicDay(today, -6), today])).rows[0];
+        AND state IN ('waiting','failed')
+        AND day BETWEEN $3 AND $4 ORDER BY day LIMIT 1`, [work.id, work.ruleKey, shiftTopicDay(today, -6), today])).rows[0];
       if (!pending) return null;
       const { day } = pending;
       const sample = (from: string, to: string) => client.query<TopicAnalysisEvidence>(`SELECT id AS "entryId", evidence->>'speaker' AS speaker,
@@ -479,7 +489,7 @@ export class TopicWatchRepository {
         if (!ids.length || valid.rowCount !== ids.length) return false;
       } else if (analysis.state !== 'failed' || analysis.lastGood) return false;
       const saved = await client.query(`UPDATE topic_watch_analyses SET state=$4, last_good=coalesce($5::jsonb,last_good)
-        WHERE topic_id=$1 AND rule_key=$2 AND day=$3 AND state='waiting'`, [work.id, work.ruleKey, analysis.day, analysis.state,
+        WHERE topic_id=$1 AND rule_key=$2 AND day=$3 AND state IN ('waiting','failed')`, [work.id, work.ruleKey, analysis.day, analysis.state,
         analysis.lastGood ? JSON.stringify(analysis.lastGood) : null]);
       return saved.rowCount === 1;
     });

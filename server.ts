@@ -13,7 +13,7 @@ import { mountProductionFrontend } from './src/lib/staticDelivery.ts';
 import { createPool, isAutoCrawlWorkerActive } from './src/db/index.ts';
 import { TopicWatchRepository } from './src/db/topicWatchRepository.ts';
 import { createTopicWatchAdminRouter, createTopicWatchRouter } from './src/routes/topicWatch.ts';
-import { startTopicWatchScheduler, topicWatchAvailability, topicWorkerDependencies } from './src/lib/topicWatchScheduler.ts';
+import { createTopicWatchScheduler, topicWatchAvailability, topicWorkerDependencies } from './src/lib/topicWatchScheduler.ts';
 import { getDeepSeekApiKey, saveDeepSeekApiKey } from './src/lib/deepseek.ts';
 import { publicationWindow } from './src/lib/publicationWindow.ts';
 import { createHash } from 'node:crypto';
@@ -2267,7 +2267,8 @@ async function startServer() {
   });
 
   const topicWatch = new TopicWatchRepository(createPool(), isAutoCrawlWorkerActive);
-  app.use('/api/topics', createTopicWatchRouter(topicWatch, topicWatchAvailability));
+  const topicWatchScheduler = createTopicWatchScheduler(topicWorkerDependencies(topicWatch, isAutoCrawlWorkerActive));
+  app.use('/api/topics', createTopicWatchRouter(topicWatch, topicWatchAvailability, undefined, () => topicWatchScheduler.wake()));
   app.use('/api/admin/topic-watch', createTopicWatchAdminRouter(topicWatch));
 
   // Return clean 404 JSON for unknown /api/* routes instead of falling through to SPA HTML
@@ -2294,7 +2295,7 @@ async function startServer() {
   app.listen(PORT, host, () => {
     console.log(`Server listening on http://${host}:${PORT}`);
     startAutoCrawlScheduler();
-    startTopicWatchScheduler(topicWorkerDependencies(topicWatch, isAutoCrawlWorkerActive));
+    topicWatchScheduler.start();
     // Delay public cache warm-up and stagger its reads instead of flooding the pool at boot.
     setTimeout(() => {
       void (async () => {

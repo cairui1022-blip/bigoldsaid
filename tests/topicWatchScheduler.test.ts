@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { planTopicWindow, scheduledTopicDayReady, summarizeTopicCoverage } from '../src/lib/topicWatchPolicy.ts';
-import { runTopicWatchTick, type TopicWorkerDeps } from '../src/lib/topicWatchScheduler.ts';
-import type { TopicSourceResult, TopicWork } from '../src/types/topicWatch.ts';
+import { createTopicWatchScheduler, runTopicWatchTick, type TopicWorkerDeps } from '../src/lib/topicWatchScheduler.ts';
+import type { TopicDailyAnalysis, TopicSourceResult, TopicWork } from '../src/types/topicWatch.ts';
 
 const day = '2026-12-17';
 const moment = new Date(`${day}T09:00:00+08:00`);
@@ -78,4 +78,41 @@ test('a source read failure preserves the verified opinions in the same category
   assert.equal(run.results[0].status, 'read_limited');
   assert.equal(run.results[0].needsRetry, true);
   assert.equal(run.results[0].evidence[0].evidenceKey, 'fixture');
+});
+
+test('a crawl outputs its grounded summary in the same worker run', async () => {
+  const run = fixture({ ...topic, remaining: [window('media')] });
+  const quote = 'Bitcoin adoption depends on reliable custody.';
+  let generated = 0, saved: TopicDailyAnalysis | undefined;
+  run.deps.analysis = {
+    repo: {
+      readPendingTopicAnalysis: async () => ({ query: topic.query, day,
+        current: [{ entryId: 'entry-1', speaker: 'Fixture Author', quote, publishedDay: day, kind: 'media' }],
+        prior: [], truncated: false }),
+      saveTopicAnalysis: async (_work, analysis) => { saved = analysis; return true; },
+    },
+    generate: async ({ evidence }) => {
+      generated++;
+      return { highlights: [{ aspect: '主要判断' as const, kind: 'judgment' as const,
+        text: evidence[0].quote, indexes: [0] }] };
+    },
+  };
+  await runTopicWatchTick(moment, run.deps);
+  assert.equal(generated, 1);
+  assert.equal(saved?.state, 'ready');
+  assert.equal(saved?.lastGood?.highlights[0].text, quote);
+});
+
+test('saving a topic wakes the worker without waiting for the periodic minute tick', async t => {
+  t.mock.method(globalThis, 'setInterval', () => ({ unref() {} }) as ReturnType<typeof setInterval>);
+  const run = fixture(null);
+  let claims = 0;
+  run.deps.repo.claimTopicWork = async () => { claims++; return null; };
+  const scheduler = createTopicWatchScheduler(run.deps, async () => 'ready' as const);
+  scheduler.start();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(claims, 1, 'startup performs the normal initial check');
+  scheduler.wake();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(claims, 2, 'topic setup wakes the same worker immediately');
 });

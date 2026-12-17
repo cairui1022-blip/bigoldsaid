@@ -137,12 +137,21 @@ journey('create, follow a daily update, inspect an earlier citation, mark read, 
   await button(page, '新增话题').click();
   await page.getByLabel('我想追踪').fill(title);
   await page.getByLabel('同义词（可选）').fill('BTC');
-  await button(page, '保存话题').click();
-  await text(page, '等待首采').waitFor();
+  await button(page, '保存并开始追踪').click();
+  await text(page, '话题总结结论').waitFor();
+  await text(page, '首轮公开搜源已进入队列，开始后会自动完成核验并在此输出总结结论。').waitFor();
   assert.equal(state.saves, 1);
   state.content = true;
   await button(page, '刷新关注池').click();
   await text(page, '发现 2 条候选').waitFor();
+  await text(page, '本轮总结暂未生成，以下为上一次成功结果；系统会自动重试。').waitFor();
+  await text(page, entry.quote).waitFor();
+  await button(page, '查看证据 1').click();
+  const dialog = page.getByRole('dialog', { name: '观点证据' });
+  await text(dialog, '早期判断证据').waitFor();
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({ state: 'hidden' });
+  await button(page, '我的关注池').click();
   const pool = page.getByRole('region', { name: '关注池观点' });
   await text(pool, entry.summary).waitFor();
   await text(pool, `原文日期 ${previous}`).waitFor();
@@ -150,14 +159,6 @@ journey('create, follow a daily update, inspect an earlier citation, mark read, 
   assert.equal(await pool.getByRole('link', { name: '查看原文' }).getAttribute('href'), entry.canonicalUrl);
   await page.getByLabel('筛选话题').selectOption('');
   await text(pool, entry.summary).waitFor();
-  await button(page, '观点变化').click();
-  await text(page, '分析暂不可用，以下为上一次成功的摘要。').waitFor();
-  await button(page, '查看证据 1').click();
-  const dialog = page.getByRole('dialog', { name: '观点证据' });
-  await text(dialog, '早期判断证据').waitFor();
-  await page.keyboard.press('Escape');
-  await dialog.waitFor({ state: 'hidden' });
-  await button(page, '我的关注池').click();
   await button(page, '未读').click();
   await button(pool, '标记已读').click();
   await text(pool, '没有未读观点。').waitFor();
@@ -225,10 +226,10 @@ journey('completed topic follows Beijing midnight without losing an explicitly c
   state.topics = [topic]; state.content = true;
   await page.clock.install({ time: new Date('2026-12-17T15:58:45.000Z') });
   await signIn(page);
-  await button(page, '观点变化').click();
+  await button(page, '总结结论').click();
   await text(page, '已完成').waitFor();
   await page.clock.pauseAt(new Date('2026-12-17T15:59:55.000Z'));
-  const picker = page.getByLabel('分析日期（北京时间）');
+  const picker = page.getByLabel('总结日期（北京时间）');
   assert.equal(await picker.inputValue(), '2026-12-17');
   const dayResponse = expected => page.waitForResponse(r => {
     const url = new URL(r.url());
@@ -267,8 +268,8 @@ const comparedQuotes = '当日原话：机构托管影响比特币采用。\n此
 journey('compared excerpts appear as separate lines with links to both evidence entries', async (page, state) => {
   state.topics = [topic]; state.content = true;
   await signIn(page);
-  await button(page, '观点变化').click();
-  const analysis = page.getByRole('region', { name: '每日观点变化' });
+  await button(page, '总结结论').click();
+  const analysis = page.getByRole('region', { name: '话题总结结论' });
   await button(analysis, '查看证据 2').waitFor();
   assert.equal(await analysis.locator('blockquote').innerText(), comparedQuotes);
 }, { override: async (route, url) => {

@@ -42,10 +42,15 @@ const fail = (res: express.Response, error: unknown) => {
   return res.status(503).json({ error: '话题追踪暂不可用，请稍后重试。' });
 };
 
+const wakeSafely = (wake: () => void) => {
+  try { wake(); } catch { /* A scheduler outage must not turn a saved topic into a request failure. */ }
+};
+
 export function createTopicWatchRouter(
   repo: TopicClientRepo,
   getAvailability: () => TopicAvailability | Promise<TopicAvailability>,
   generatePerspectives: TopicPerspectiveGenerator = generateTopicPerspectiveGroups,
+  wakeWorker: () => void = () => {},
 ): express.Router {
   const router = express.Router();
   router.use(privateNoStore, requireAuth);
@@ -116,7 +121,11 @@ export function createTopicWatchRouter(
   router.post('/', async (req: AuthRequest, res) => {
     const parsed = addTopicInput.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: '话题需 2–120 字；同义词、排除词各最多 8 项，每项 1–30 字。' });
-    try { return res.status(201).json({ topic: await repo.addTopic(req.user!.uid, parsed.data) }); }
+    try {
+      const topic = await repo.addTopic(req.user!.uid, parsed.data);
+      if (topic.enabled) wakeSafely(wakeWorker);
+      return res.status(201).json({ topic });
+    }
     catch (error) { return fail(res, error); }
   });
   router.patch('/:topicId', async (req: AuthRequest, res) => {
@@ -126,6 +135,7 @@ export function createTopicWatchRouter(
     if (!parsed.success) return res.status(400).json({ error: '话题需 2–120 字；同义词、排除词各最多 8 项，每项 1–30 字。' });
     try {
       const topic = await repo.updateTopic(req.user!.uid, id.data, parsed.data);
+      if (topic?.enabled && parsed.data.enabled !== false) wakeSafely(wakeWorker);
       return topic ? res.json({ topic }) : res.status(404).json({ error: '话题不存在。' });
     } catch (error) { return fail(res, error); }
   });

@@ -17,7 +17,7 @@ const dialogPanel = `${surface} w-full max-w-lg max-h-[85dvh] overflow-y-auto p-
 const privacy = '外部搜源仅接收必要的检索词；分析只接收话题与必要的公开证据节选。请勿输入姓名、账号或其他私人信息。';
 const scopeLabels = { today: '今日新增', unread: '未读', history: '历史' } as const;
 const perspectiveRangeLabels = { '7d': '近7天', '30d': '近30天', all: '全部' } as const;
-const sectionLabels = { pool: '我的关注池', perspectives: '各方观点', analysis: '观点变化', manage: '话题管理' } as const;
+const sectionLabels = { pool: '我的关注池', perspectives: '各方观点', analysis: '总结结论', manage: '话题管理' } as const;
 
 type Section = keyof typeof sectionLabels;
 type FormState = { kind: 'create' } | { kind: 'edit' | 'delete'; topic: TopicSubscription };
@@ -187,8 +187,10 @@ function TopicFollow() {
     ? `/api/topics/${topicId}/perspectives?range=${perspectiveRange}` : null, revision);
   const evidence = usePrivateRead<{ item: TopicEntryCard }>(ref ? `/api/topics/${ref.topicId}/entries/${ref.entryId}` : null);
   const sync = daily?.data?.sync;
+  const analysis = daily?.data?.analysis;
+  const summaryPending = analysis?.state === 'waiting' || (analysis?.state === 'failed' && !analysis.lastGood);
   const shouldPoll = availability === 'ready' && topics.some(item => item.enabled) && dayQuery === today && section !== 'manage' && section !== 'perspectives' &&
-    (!sync || ['waiting_first', 'waiting_daily', 'running', 'partial', 'failed'].includes(sync.state));
+    (!sync || ['waiting_first', 'waiting_daily', 'running', 'partial', 'failed'].includes(sync.state) || summaryPending);
   useEffect(() => {
     const checkDay = () => {
       const current = publicationDate(new Date());
@@ -229,14 +231,28 @@ function TopicFollow() {
     void perform(signal => editing
       ? apiPatch<{ topic: TopicSubscription }>(`/api/topics/${editing}`, input, { signal })
       : apiPost<{ topic: TopicSubscription }>('/api/topics', input, { signal }), result => {
-      openForm(null); setSelected(result.topic.id); setSection('pool'); setScope('today'); setPage(1);
+      openForm(null); setSelected(result.topic.id); setSection('analysis'); setDay(''); setScope('today'); setPage(1);
     });
   }
   const formTopic = form && 'topic' in form ? form.topic : undefined;
-  const analysis = daily?.data?.analysis;
   const firstAdd = !topics.length && !!config?.data;
   const noResults = scope === 'unread' ? '没有未读观点。' : availability === 'ready' && scope === 'today' && topicId && sync?.state === 'completed'
     ? '本轮无已核验新增。' : scope === 'today' ? '今天尚未收到已核验观点。可选择话题查看同步状态。' : '暂无已核验的历史观点。';
+  const analysisWaitingText = availability !== 'ready'
+    ? '自动搜源与总结当前不可用，已核验观点仍可阅读。'
+    : analysis?.lastGood
+      ? '正在更新总结结论，以下为上一次成功结果。'
+      : sync?.state === 'paused'
+        ? '话题已暂停；恢复后会继续公开搜源并生成总结结论。'
+        : sync?.state === 'running'
+        ? '正在公开搜源、核验原话并整理总结；完成后会自动更新此页。'
+        : sync?.state === 'completed'
+          ? '搜源已完成，正在整理总结结论。'
+          : sync && ['partial', 'failed'].includes(sync.state)
+            ? '本轮搜源尚未完成，系统会自动补采并继续生成总结。'
+            : sync?.state === 'waiting_daily'
+              ? '下一次公开搜源已进入队列，完成后会自动输出新的总结结论。'
+              : '首轮公开搜源已进入队列，开始后会自动完成核验并在此输出总结结论。';
   return <div className="space-y-4">
     <div className="flex flex-wrap gap-2">
       <button className={primary} disabled={!config?.data || busy || topics.length >= 5} onClick={() => openForm({ kind: 'create' })}>新增话题</button>
@@ -249,7 +265,7 @@ function TopicFollow() {
     {availability === 'search_unconfigured' && <p role="status" className={`${surface} ${quiet} p-3`}>公开搜源或分析服务尚未配置，历史观点仍可阅读。</p>}
     {availability === 'provider_unavailable' && <p role="status" className={`${surface} ${quiet} p-3`}>暂时无法读取搜源或分析配置，历史观点仍可阅读。</p>}
     {!config && <p role="status" className={quiet}>正在读取话题…</p>}
-    {firstAdd && <div className={`${surface} p-5`}><h2 className="font-semibold">还没有关注话题。</h2><p className={`mt-1 ${quiet}`}>先添加一个想长期追踪的问题，例如「比特币的价格 / 发展预测」。保存后自动排队，不需要在页面等待。</p></div>}
+    {firstAdd && <div className={`${surface} p-5`}><h2 className="font-semibold">还没有关注话题。</h2><p className={`mt-1 ${quiet}`}>先添加一个想长期追踪的问题，例如「比特币的价格 / 发展预测」。保存后立即安排首轮公开搜源，核验完成后自动生成总结结论；可离开页面，后台继续执行。</p></div>}
     {!!topics.length && <>
       <nav aria-label="话题功能" className="flex flex-wrap gap-2">{(Object.keys(sectionLabels) as Section[]).map(key => <button key={key} className={`${button} aria-pressed:border-sky-500 aria-pressed:ring-1 aria-pressed:ring-sky-500`} aria-pressed={section === key} onClick={() => { setSection(key); setPage(1); }}>{sectionLabels[key]}</button>)}</nav>
       {section === 'manage' ? <section aria-label="已配置话题" className="space-y-3">{topics.map(item => <article key={item.id} className={`${surface} p-4 space-y-2`}>
@@ -264,7 +280,7 @@ function TopicFollow() {
             {section === 'pool' && <option value="">全部话题</option>}{topics.map(item => <option key={item.id} value={item.id}>{item.query}</option>)}
           </select></label>
           {section === 'pool' ? <div role="group" aria-label="按入池范围筛选" className="flex flex-wrap gap-2">{(Object.keys(scopeLabels) as TopicFeedScope[]).map(key => <button key={key} aria-pressed={scope === key} className={`${button} aria-pressed:border-sky-500 aria-pressed:ring-1 aria-pressed:ring-sky-500`} onClick={() => { setScope(key); setPage(1); }}>{scopeLabels[key]}</button>)}</div>
-            : section === 'analysis' ? <label className={quiet}>分析日期（北京时间）<input type="date" className={field} max={today} value={dayQuery} onChange={event => setDay(event.target.value === today ? '' : event.target.value)} /></label>
+            : section === 'analysis' ? <label className={quiet}>总结日期（北京时间）<input type="date" className={field} max={today} value={dayQuery} onChange={event => setDay(event.target.value === today ? '' : event.target.value)} /></label>
               : <span className={quiet}>观点范围按首次入池日期筛选</span>}
         </div>
         {section === 'pool' ? <section aria-label="关注池观点" className="space-y-3">
@@ -282,12 +298,12 @@ function TopicFollow() {
           </article>)}
           {feed?.data && (page > 1 || feed.data.total > 25) && <div className="flex flex-wrap items-center gap-2"><button className={button} disabled={page <= 1} onClick={() => setPage(page - 1)}>上一页</button>
             <span className={quiet}>第 {page} 页 · 共 {feed.data.total} 条</span><button className={button} disabled={page * 25 >= feed.data.total} onClick={() => setPage(page + 1)}>下一页</button></div>}
-        </section> : section === 'analysis' ? <section aria-label="每日观点变化" className={`${surface} space-y-3 p-4`}>
-          <h2 className="font-semibold">每日观点变化</h2><p className={quiet}>AI 基于已核验材料的引用整理，不是平台预测或投资建议。</p>
-          {!daily && <p role="status" className={quiet}>正在读取观点变化…</p>}
-          {analysis?.state === 'failed' && <p role="status" className={quiet}>{analysis.lastGood ? '分析暂不可用，以下为上一次成功的摘要。' : '分析暂不可用，已核验观点仍可在关注池阅读。'}</p>}
-          {analysis?.state === 'waiting' && <p className={quiet}>{availability !== 'ready' ? '自动分析当前不可用。' : analysis.lastGood ? '等待补充分析，以下为上一次成功的摘要。' : '尚未生成，等待采集和分析。'}</p>}
-          {analysis?.state === 'empty' && <p className={quiet}>{availability === 'ready' ? '本轮无已核验新增。' : '此日无已保存的分析。'}</p>}
+        </section> : section === 'analysis' ? <section aria-label="话题总结结论" className={`${surface} space-y-3 p-4`}>
+          <h2 className="font-semibold">话题总结结论</h2><p className={quiet}>AI 基于本轮已核验材料归纳；未找到证据的结论不会补写，内容不是平台预测或投资建议。</p>
+          {!daily && <p role="status" className={quiet}>正在读取抓取进度与总结结论…</p>}
+          {analysis?.state === 'failed' && <p role="status" className={quiet}>{analysis.lastGood ? '本轮总结暂未生成，以下为上一次成功结果；系统会自动重试。' : availability === 'ready' ? '总结暂未生成，系统会自动重试；已核验观点仍可在关注池阅读。' : '自动总结当前不可用，已核验观点仍可在关注池阅读。'}</p>}
+          {analysis?.state === 'waiting' && <p role="status" className={quiet}>{analysisWaitingText}</p>}
+          {analysis?.state === 'empty' && <p role="status" className={quiet}>{availability === 'ready' ? '本轮已完成抓取，但没有新增可核验观点，因此不生成无证据结论。' : '此日无已保存的总结。'}</p>}
           {analysis?.lastGood && <>
             <p className={quiet}>生成于 {topicTime(analysis.lastGood.generatedAt)}（北京时间）{analysis.lastGood.truncated && ' · 仅基于近期可用样本'}</p>
             <ol className="divide-y divide-slate-200 dark:divide-slate-800">{analysis.lastGood.highlights.map((item, index) => <li key={index} className="space-y-2 py-3">
@@ -312,7 +328,7 @@ function TopicFollow() {
             <label className={`block ${quiet}`}>同义词（可选）<input className={field} name="aliases" defaultValue={formTopic?.aliases.join('，')} placeholder="最多 8 项，用逗号分隔，例如 BTC，Bitcoin" /></label>
             <label className={`block ${quiet}`}>排除词（可选）<input className={field} name="excludes" defaultValue={formTopic?.excludes.join('，')} placeholder="最多 8 项，用逗号分隔" /></label>
             {formTopic && <p className={quiet}>修改规则后，历史条目保留，后续按新规则收录。</p>}
-            <ErrorLine>{actionError}</ErrorLine><div className="flex flex-wrap gap-2"><button type="submit" disabled={busy} className={primary}>保存话题</button><button type="button" disabled={busy} className={button} onClick={() => openForm(null)}>取消</button></div>
+            <ErrorLine>{actionError}</ErrorLine><div className="flex flex-wrap gap-2"><button type="submit" disabled={busy} className={primary}>保存并开始追踪</button><button type="button" disabled={busy} className={button} onClick={() => openForm(null)}>取消</button></div>
           </form>}
       </div>
     </WorkspaceDialog>}
@@ -330,7 +346,7 @@ export function TopicWatchView() {
     <header className="space-y-1"><p className={`inline-flex items-center gap-2 ${quiet}`}><BellPlus size={16} aria-hidden="true" /> 个人投研</p>
       <h1 className="text-2xl font-bold">话题追踪</h1><p className={quiet}>追踪一个问题，不局限于站内人物。公开来源核验后自动进入个人关注池；这不是全网覆盖，也不保证每天有新增。</p></header>
     {user ? <TopicFollow key={`${user.authProvider}:${user.uid}`} /> : loading ? <p className={quiet} role="status">正在检查登录…</p> :
-      <section className={`${surface} space-y-3 p-5`}><h2 className="font-semibold">让关注的问题每天更新</h2><p className={quiet}>保存话题后回看最近 7 个北京时间自然日，常规日更每天 09:00 后排队，优先发现官网、机构和媒体的新观点。</p>
+      <section className={`${surface} space-y-3 p-5`}><h2 className="font-semibold">让关注的问题每天更新</h2><p className={quiet}>保存话题后立即安排首轮公开搜源，完成后自动生成总结结论；之后每天 09:00 后继续追踪官网、机构和媒体的新观点。</p>
         <button className={primary} onClick={openAuthModal}>登录后开始追踪</button></section>}
   </div>;
 }
