@@ -15,6 +15,7 @@ export const topicFailureLabel: Partial<Record<TopicFailureReason, string>> = {
   source_unreadable: '原文不可读取', wrong_source_kind: '信源类型不符', invalid_link: '无有效原文链接',
   quote_unverified: '原话未核实', speaker_unverified: '发言人未核实', date_unverified: '发布日期未核实',
   outside_window: '不在本轮采集日期内', relevance_unavailable: '相关性分析暂不可用',
+  excluded: '命中排除条件', not_relevant: '与关注话题无关',
   timeout: '原文读取超时', dns: '无法解析信源域名', network: '信源连接失败', access_denied: '原文访问受限',
   rate_limited: '信源限流', not_found: '原文不存在', unsupported_format: '暂不支持此原文格式', too_large: '原文超过大小限制',
   empty_content: '未获取到原文内容', http_error: '信源响应异常', redirect: '原文跳转受限', unknown: '其他读取异常',

@@ -40,7 +40,7 @@ export interface TopicEvidence {
 }
 
 export type TopicCoverageStatus = 'pending' | 'searched' | 'search_failed' | 'unavailable' | 'read_limited' | 'deferred';
-export type TopicFailureReason = TopicHoldReason | TopicReadFailure | 'search_failed' | 'budget' | 'people_active' | 'deadline';
+export type TopicFailureReason = TopicHoldReason | TopicReadFailure | 'search_failed' | 'budget' | 'people_active' | 'deadline' | 'excluded' | 'not_relevant';
 export type TopicTrigger = 'first' | 'daily' | 'catchup';
 export type TopicRunResult = 'completed' | 'partial' | 'failed';
 export interface TopicSourceWindow { kind: TopicSourceKind; from: string; to: string; gap: { from: string; to: string } | null }
@@ -51,9 +51,39 @@ export interface TopicWork extends TopicConfig {
 export interface TopicSourceResult {
   kind: TopicSourceKind; status: TopicCoverageStatus; searched: boolean; needsRetry: boolean;
   discovered: number; blocked: number; reasons: Partial<Record<TopicFailureReason, number>>; evidence: TopicEvidence[];
+  candidates?: TopicCandidate[];
 }
-export interface TopicSourceCheckpoint extends TopicSourceWindow, Omit<TopicSourceResult, 'evidence' | 'kind'> {
+export interface TopicSourceCheckpoint extends TopicSourceWindow, Omit<TopicSourceResult, 'evidence' | 'kind' | 'candidates'> {
   inserted: number; duplicates: number;
+}
+
+export type TopicCandidateState = 'pending' | 'retrying' | 'processing' | 'verified' | 'rejected' | 'restricted';
+export interface TopicQueuedCandidate extends TopicCandidate {
+  id: string; attempts: number; domain: string; kind: TopicSourceKind; from: string; to: string;
+}
+export interface TopicCandidateWork extends TopicConfig {
+  candidates: TopicQueuedCandidate[]; leaseToken: string; leaseUntil: Date;
+}
+export type TopicDomainOutcome = 'accessible' | 'restricted' | 'transient';
+export interface TopicCandidateCompletion {
+  state: 'verified' | 'rejected' | 'retrying';
+  domainOutcome: TopicDomainOutcome;
+  reason?: TopicFailureReason;
+  evidence?: TopicEvidence;
+}
+export interface TopicOpsStats {
+  day: string;
+  attempts: number;
+  verified: number;
+  rejected: number;
+  retrying: number;
+  restricted: number;
+  backlog: { pending: number; retrying: number; processing: number };
+  reasons: { reason: TopicFailureReason; count: number }[];
+  domains: {
+    domain: string; attempts: number; accessible: number; verified: number; restricted: number; transient: number;
+    readableRate: number; breakerActive: boolean; blockedUntil: string | null;
+  }[];
 }
 
 export type TopicFeedScope = 'today' | 'unread' | 'history';
@@ -72,6 +102,7 @@ export interface TopicSyncRun {
 export interface TopicSyncSummary {
   state: TopicRunResult | 'waiting_first' | 'waiting_daily' | 'running' | 'paused';
   lastCompletedAt: string | null; latest: TopicSyncRun | null; waitReason: TopicFailureReason | null;
+  pendingCandidates?: number;
 }
 export type TopicHighlightKind = 'judgment' | 'change' | 'support' | 'disagreement' | 'unknown';
 export interface TopicAnalysisEvidence extends Pick<TopicEvidence, 'speaker' | 'quote' | 'publishedDay' | 'sourcePublishedAt' | 'kind'> { entryId: string }

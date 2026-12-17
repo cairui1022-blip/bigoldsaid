@@ -3,7 +3,7 @@ import { Resolver } from 'node:dns/promises';
 import { EventEmitter } from 'node:events';
 import https from 'node:https';
 import { test, type TestContext } from 'node:test';
-import { deepSeekTopicCandidates, parseTopicDiscovery, topicAiProvider } from '../src/lib/topicWatchDiscovery.ts';
+import { deepSeekTopicCandidates, diverseTopicCandidates, parseTopicDiscovery, topicAiProvider } from '../src/lib/topicWatchDiscovery.ts';
 import { selectTopicOpinions, supportedForecast, verifyTopicCandidate } from '../src/lib/topicWatchEvidence.ts';
 import { runTopicWatchTick, topicWorkerDependencies } from '../src/lib/topicWatchScheduler.ts';
 import { summarizeTopicCoverage } from '../src/lib/topicWatchPolicy.ts';
@@ -19,6 +19,18 @@ const input = { query: '比特币价格', aliases: ['BTC'], excludes: ['广告']
 const media = { from: '2026-12-15', to: date, kind: 'media' as const };
 const source = { sourceTitle: 'Market interview', author: 'Reporter', rawText: linked, publishedAt: date, verifiedPublishedAt: date, topicSourceKind: 'media' as const };
 const deps = { resolve: async (value: string) => value, read: async () => source };
+
+test('candidate expansion covers more sources while capping one host at three candidates', () => {
+  const candidates = Array.from({ length: 12 }, (_, index) => ({
+    url: index < 6 ? `https://same.example/${index}` : `https://source-${index}.example/article`,
+    quote: `Bitcoin development forecast number ${index} with a distinct outlook.`,
+    speaker: `Speaker ${index}`,
+  }));
+  const selected = diverseTopicCandidates(candidates);
+  assert.equal(selected.length, 9);
+  assert.equal(selected.filter(item => new URL(item.url).hostname === 'same.example').length, 3);
+  assert.equal(new Set(selected.map(item => new URL(item.url).hostname)).size, 7);
+});
 
 test('an empty search is successful only with server-side search evidence', () => {
   assert.throws(() => parseTopicDiscovery({ text: '[]' }));

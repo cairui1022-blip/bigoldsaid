@@ -149,9 +149,18 @@ export function createTopicWatchRouter(
   return router;
 }
 
-export function createTopicWatchAdminRouter(repo: Pick<TopicWatchRepository, 'listTopicOpsLogs'>): express.Router {
+export function createTopicWatchAdminRouter(
+  repo: Pick<TopicWatchRepository, 'listTopicOpsLogs'> & Partial<Pick<TopicWatchRepository, 'getTopicOpsStats'>>,
+): express.Router {
   const router = express.Router();
   router.use(privateNoStore, requireAdmin);
+  router.get('/stats', async (req, res) => {
+    const parsed = z.strictObject({ date: topicDay }).safeParse(req.query);
+    if (!parsed.success) return res.status(400).json({ error: '请输入有效的北京时间日期。' });
+    if (!repo.getTopicOpsStats) return res.status(503).json({ error: '话题采集健康指标暂不可用，请稍后重试。' });
+    try { return res.json(await repo.getTopicOpsStats.call(repo, parsed.data.date)); }
+    catch { return res.status(503).json({ error: '加载话题采集健康指标失败，请重试。' }); }
+  });
   router.get('/logs', async (req, res) => {
     const parsed = opsQuery.safeParse(req.query);
     if (!parsed.success) return res.status(400).json({ error: '请输入有效的北京时间日期和正整数页码。' });

@@ -1,20 +1,42 @@
-import type { TopicAvailability, TopicCandidate, TopicSourceResult, TopicSourceWindow, TopicWork } from '../types/topicWatch.ts';
+import type { TopicAvailability, TopicCandidate, TopicCandidateCompletion, TopicSourceResult, TopicSourceWindow, TopicWork } from '../types/topicWatch.ts';
 import type { TopicWatchRepository } from '../db/topicWatchRepository.ts';
 import { classifyTopicOpinions, selectTopicOpinions, verifyTopicCandidate, type TopicEvidenceResult, type TopicRelevanceClassifier, type TopicVerifiedExcerpt } from './topicWatchEvidence.ts';
 import { discoverTopicCandidates, searchTopicPublicSources, topicAiProvider, type TopicSearchInput } from './topicWatchDiscovery.ts';
 import { readPublicSource } from './readPublicSource.ts';
 import { hasTopicTextConfiguration } from './gemini.ts';
 import { buildTopicDailyAnalysis, generateTopicAnalysis, type TopicAnalysisGenerator } from './topicWatchAnalysis.ts';
+import { foldTopicText } from './topicWatchText.ts';
 import { resolveGroundingRedirect } from './autoCrawler.ts';
 
 export interface TopicWorkerDeps {
-  repo: Pick<TopicWatchRepository, 'claimTopicWork' | 'canWriteTopicWork' | 'recordTopicSource' | 'finishTopicWork'>;
+  repo: Pick<TopicWatchRepository, 'claimTopicWork' | 'canWriteTopicWork' | 'recordTopicSource' | 'finishTopicWork'> &
+    Partial<Pick<TopicWatchRepository, 'claimTopicCandidateWork' | 'canWriteTopicCandidateWork' | 'completeTopicCandidate' | 'releaseTopicCandidateWork'>>;
   now(): Date;
   isPeopleCrawlActive(): Promise<boolean>;
   discover(input: TopicSearchInput): Promise<{ searched: true; candidates: TopicCandidate[] }>;
   verify(candidate: TopicCandidate, window: TopicSourceWindow): Promise<TopicEvidenceResult>;
   classify: TopicRelevanceClassifier;
   analysis?: { repo: Pick<TopicWatchRepository, 'readPendingTopicAnalysis' | 'saveTopicAnalysis'>; generate: TopicAnalysisGenerator };
+}
+
+function usesCandidateQueue(deps: TopicWorkerDeps): boolean {
+  return !!deps.repo.claimTopicCandidateWork && !!deps.repo.canWriteTopicCandidateWork &&
+    !!deps.repo.completeTopicCandidate && !!deps.repo.releaseTopicCandidateWork;
+}
+
+function candidateFailure(result: Exclude<TopicEvidenceResult, { evidence: TopicVerifiedExcerpt }>) {
+  if (result.readFailure) {
+    const restricted = result.readFailure === 'access_denied' || result.readFailure === 'rate_limited';
+    const retrying = restricted || ['timeout', 'dns', 'network', 'http_error', 'empty_content', 'redirect', 'unknown'].includes(result.readFailure);
+    return {
+      state: retrying ? 'retrying' as const : 'rejected' as const,
+      reason: result.readFailure,
+      domainOutcome: restricted ? 'restricted' as const : retrying ? 'transient' as const : 'accessible' as const,
+    };
+  }
+  return result.limited
+    ? { state: 'retrying' as const, reason: result.reason, domainOutcome: 'transient' as const }
+    : { state: 'rejected' as const, reason: result.reason, domainOutcome: 'accessible' as const };
 }
 
 export async function topicWatchAvailability(): Promise<TopicAvailability> {
@@ -42,7 +64,7 @@ export function topicWorkerDependencies(repo: TopicWatchRepository, isPeopleCraw
   };
 }
 
-export async function runTopicWatchTick(now: Date, deps: TopicWorkerDeps): Promise<void> {
+async function runInlineTopicWatchTick(now: Date, deps: TopicWorkerDeps): Promise<void> {
   if (await deps.isPeopleCrawlActive()) return;
   const work = await deps.repo.claimTopicWork(now);
   if (!work) return;
@@ -117,6 +139,95 @@ export async function runTopicWatchTick(now: Date, deps: TopicWorkerDeps): Promi
   } finally {
     await deps.repo.finishTopicWork(work, deps.now());
   }
+}
+
+async function runTopicDiscoveryTick(now: Date, deps: TopicWorkerDeps): Promise<void> {
+  if (await deps.isPeopleCrawlActive()) return;
+  const work = await deps.repo.claimTopicWork(now);
+  if (!work) return;
+  const deadline = Math.min(work.leaseUntil.getTime() - 15_000, now.getTime() + 240_000);
+  const usable = () => deps.repo.canWriteTopicWork(work);
+  const stopReason = async () => deps.now().getTime() >= deadline ? 'deadline' : await deps.isPeopleCrawlActive() ? 'people_active' : null;
+  try {
+    for (const window of work.remaining.slice(0, 5)) {
+      if (!await usable()) break;
+      const result: TopicSourceResult = { kind: window.kind, status: 'pending', searched: false, needsRetry: true,
+        discovered: 0, blocked: 0, reasons: {}, evidence: [] };
+      const hold = await stopReason();
+      if (hold) {
+        result.status = 'deferred'; result.reasons[hold] = 1;
+      } else {
+        try {
+          const candidates = (await deps.discover({ query: work.query, aliases: work.aliases, kind: window.kind, from: window.from, to: window.to })).candidates.slice(0, 12);
+          // Search completion and source-read completion are separate. A page that is
+          // temporarily unavailable no longer forces a paid search for this category.
+          result.searched = true; result.status = 'searched'; result.needsRetry = false;
+          result.discovered = candidates.length; result.candidates = candidates;
+        } catch {
+          result.status = 'search_failed'; result.reasons.search_failed = 1;
+        }
+      }
+      if (!(await deps.repo.recordTopicSource(work, result)).accepted) break;
+    }
+    if (deps.analysis && await usable()) {
+      const pending = await deps.analysis.repo.readPendingTopicAnalysis(work);
+      if (pending && await usable()) {
+        const analysis = await buildTopicDailyAnalysis(pending, deps.analysis.generate);
+        await deps.analysis.repo.saveTopicAnalysis(work, analysis);
+      }
+    }
+  } finally {
+    await deps.repo.finishTopicWork(work, deps.now());
+  }
+}
+
+async function runTopicCandidateTick(now: Date, deps: TopicWorkerDeps): Promise<void> {
+  if (await deps.isPeopleCrawlActive()) return;
+  const claim = deps.repo.claimTopicCandidateWork, canWrite = deps.repo.canWriteTopicCandidateWork;
+  const complete = deps.repo.completeTopicCandidate, release = deps.repo.releaseTopicCandidateWork;
+  if (!claim || !canWrite || !complete || !release) return;
+  const work = await claim.call(deps.repo, now);
+  if (!work) return;
+  const deadline = Math.min(work.leaseUntil.getTime() - 15_000, now.getTime() + 180_000);
+  const usable = (domain?: string) => canWrite.call(deps.repo, work, domain);
+  try {
+    for (const candidate of work.candidates) {
+      if (!await usable(candidate.domain) || deps.now().getTime() >= deadline || await deps.isPeopleCrawlActive()) break;
+      let completion: TopicCandidateCompletion;
+      try {
+        const verified = await deps.verify(candidate, { kind: candidate.kind, from: candidate.from, to: candidate.to, gap: null });
+        if ('evidence' in verified) {
+          const excluded = work.excludes.some(word => word.trim() &&
+            foldTopicText(`${verified.evidence.quote}\n${verified.evidence.context}`).includes(foldTopicText(word)));
+          if (excluded) {
+            completion = { state: 'rejected', reason: 'excluded', domainOutcome: verified.readFailure ? 'restricted' : 'accessible' };
+          } else {
+            const selected = await selectTopicOpinions(work, [verified.evidence], deps.classify);
+            if (selected.evidence.length) {
+              completion = { state: 'verified', evidence: selected.evidence[0]!, domainOutcome: verified.readFailure ? 'restricted' : 'accessible' };
+            } else if (selected.blocked) {
+              completion = { state: 'retrying', reason: 'relevance_unavailable', domainOutcome: 'accessible' };
+            } else {
+              completion = { state: 'rejected', reason: 'not_relevant', domainOutcome: 'accessible' };
+            }
+          }
+        } else completion = candidateFailure(verified);
+      } catch {
+        completion = { state: 'retrying', reason: 'unknown', domainOutcome: 'transient' };
+      }
+      const saved = await complete.call(deps.repo, work, candidate.id, completion);
+      if (!saved.accepted) break;
+    }
+  } finally {
+    await release.call(deps.repo, work);
+  }
+}
+
+export async function runTopicWatchTick(now: Date, deps: TopicWorkerDeps): Promise<void> {
+  if (!usesCandidateQueue(deps)) return runInlineTopicWatchTick(now, deps);
+  await runTopicDiscoveryTick(now, deps);
+  if (await deps.isPeopleCrawlActive()) return;
+  await runTopicCandidateTick(now, deps);
 }
 
 export interface TopicWatchScheduler {

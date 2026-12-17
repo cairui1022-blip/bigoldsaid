@@ -65,3 +65,34 @@ export const topicWatchPerspectiveCache = pgTable('topic_watch_perspective_cache
   range: text('range').notNull(), inputHash: text('input_hash').notNull(),
   plan: jsonb('plan').$type<TopicPerspectivePlan>().notNull(), generatedAt: time('generated_at').notNull(),
 }, table => [primaryKey({ name: 'topic_watch_perspective_cache_pkey', columns: [table.topicId, table.range] })]);
+
+export const topicWatchCandidates = pgTable('topic_watch_candidates', {
+  id: uuid('id').primaryKey(),
+  topicId: uuid('topic_id').notNull().references(() => topicSubscriptions.id, { onDelete: 'cascade' }),
+  ruleKey: text('rule_key').notNull(), trigger: text('trigger').notNull(), sourceKind: text('source_kind').notNull(),
+  windowFrom: text('window_from').notNull(), windowTo: text('window_to').notNull(),
+  candidateKey: text('candidate_key').notNull(), url: text('url').notNull(), domain: text('domain').notNull(),
+  quote: text('quote').notNull(), speaker: text('speaker').notNull(), dateHint: text('date_hint'),
+  state: text('state').notNull(), attempts: integer('attempts').notNull().default(0),
+  nextAttemptAt: time('next_attempt_at'), lastReason: text('last_reason'), leaseToken: uuid('lease_token'), leaseUntil: time('lease_until'),
+  createdAt: time('created_at').notNull().defaultNow(), updatedAt: time('updated_at').notNull().defaultNow(), finishedAt: time('finished_at'),
+}, table => [
+  unique('topic_watch_candidates_topic_candidate_key').on(table.topicId, table.candidateKey),
+  index('topic_watch_candidates_due_idx').on(table.state, table.nextAttemptAt, table.createdAt),
+]);
+
+export const topicWatchCandidateAttempts = pgTable('topic_watch_candidate_attempts', {
+  id: uuid('id').primaryKey(),
+  candidateId: uuid('candidate_id').references(() => topicWatchCandidates.id, { onDelete: 'set null' }),
+  domain: text('domain').notNull(), sourceKind: text('source_kind').notNull(),
+  outcome: text('outcome').notNull(), domainOutcome: text('domain_outcome').notNull(), reason: text('reason'),
+  attemptedAt: time('attempted_at').notNull(),
+}, table => [index('topic_watch_candidate_attempts_day_idx').on(table.attemptedAt, table.domain)]);
+
+export const topicWatchDomainHealth = pgTable('topic_watch_domain_health', {
+  domain: text('domain').primaryKey(), attempts: integer('attempts').notNull().default(0),
+  accessible: integer('accessible').notNull().default(0), verified: integer('verified').notNull().default(0),
+  restricted: integer('restricted').notNull().default(0), transient: integer('transient').notNull().default(0),
+  consecutiveRestricted: integer('consecutive_restricted').notNull().default(0), blockedUntil: time('blocked_until'),
+  lastReason: text('last_reason'), updatedAt: time('updated_at').notNull().defaultNow(),
+});

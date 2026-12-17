@@ -74,7 +74,8 @@ function TopicSync({ sync, available }: { sync: TopicSyncSummary; available: boo
     {available && sync.waitReason && <p className={quiet}>{topicFailureLabel[sync.waitReason]}</p>}
     <p className={quiet}>上次完整同步：{sync.lastCompletedAt ? `${topicTime(sync.lastCompletedAt)}（北京时间）` : '尚无'}</p>
     {latest && <details open={latest.status === 'partial' || latest.status === 'failed' ? true : undefined} className="text-sm">
-      <summary className="cursor-pointer">{latest.day} · <span>发现 {latest.discovered} 条候选</span> · 已核验入池 {latest.inserted} 条</summary>
+      <summary className="cursor-pointer">{latest.day} · <span>发现 {latest.discovered} 条候选</span> · 已核验入池 {latest.inserted} 条{(sync.pendingCandidates ?? 0) > 0 && ` · 待读取 ${sync.pendingCandidates} 条`}</summary>
+      {(sync.pendingCandidates ?? 0) > 0 && <p className={quiet}>原文仍在后台分批读取与核验，通过后会进入关注池。</p>}
       <ul className={`mt-2 space-y-2 ${quiet}`}>
         {latest.coverage.map(source => <li key={source.kind}>
           <span>{topicSourceLabel[source.kind]}：{topicCoverageLabel[source.status]}</span>

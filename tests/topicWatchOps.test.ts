@@ -49,6 +49,11 @@ before(async () => {
       if (day === failureDay) throw new Error(rawUpstreamError);
       return repo ? repo.listTopicOpsLogs(day, page) : { day, page, total: 0, attempts: 0, items: [] };
     },
+    async getTopicOpsStats(day) {
+      repoReads++;
+      return { day, attempts: 0, verified: 0, rejected: 0, retrying: 0, restricted: 0,
+        backlog: { pending: 0, retrying: 0, processing: 0 }, reasons: [], domains: [] };
+    },
   }));
   server = app.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -82,6 +87,21 @@ test('topic sync logs reject guests and invalid query parameters before reading 
     assert.equal((await logs(query)).status, 400);
   }
   assert.equal(repoReads, before);
+});
+
+test('topic health metrics validate dates and stay behind admin authentication', async () => {
+  const url = `${origin}/api/admin/topic-watch/stats?date=${firstDay}`;
+  assert.equal((await fetch(url)).status, 401);
+  assert.equal((await fetch(`${origin}/api/admin/topic-watch/stats?date=2026-02-30`, {
+    headers: { Authorization: `Bearer ${signSessionToken({ uid: 'fixture-admin', email: null, phone: null,
+      name: null, role: 'admin', authProvider: 'admin_passcode' })}` },
+  })).status, 400);
+  const response = await fetch(url, { headers: { Authorization: `Bearer ${signSessionToken({
+    uid: 'fixture-admin', email: null, phone: null, name: null, role: 'admin', authProvider: 'admin_passcode',
+  })}` } });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('cache-control'), 'private, no-store');
+  assert.equal((await response.json()).day, firstDay);
 });
 
 test('a valid member session cannot access topic operations', { skip: !dbUrl }, async () => {

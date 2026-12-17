@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { planTopicWindow, scheduledTopicDayReady, summarizeTopicCoverage } from '../src/lib/topicWatchPolicy.ts';
 import { createTopicWatchScheduler, runTopicWatchTick, type TopicWorkerDeps } from '../src/lib/topicWatchScheduler.ts';
-import type { TopicDailyAnalysis, TopicSourceResult, TopicWork } from '../src/types/topicWatch.ts';
+import type { TopicCandidateCompletion, TopicCandidateWork, TopicDailyAnalysis, TopicSourceResult, TopicWork } from '../src/types/topicWatch.ts';
 
 const day = '2026-12-17';
 const moment = new Date(`${day}T09:00:00+08:00`);
@@ -115,4 +115,46 @@ test('saving a topic wakes the worker without waiting for the periodic minute ti
   scheduler.wake();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(claims, 2, 'topic setup wakes the same worker immediately');
+});
+
+test('search completion queues candidates and source reads run separately with candidate-level outcomes', async () => {
+  const sourceResults: TopicSourceResult[] = [];
+  const completions: TopicCandidateCompletion[] = [];
+  let claims = 0, releases = 0;
+  const queued: TopicCandidateWork = {
+    ...topic, leaseToken: 'candidate-lease', leaseUntil: new Date(moment.getTime() + 300_000),
+    candidates: [{ id: 'candidate-1', domain: 'example.org', url: 'https://example.org/read', quote: 'Bitcoin adoption depends on reliable custody.',
+      speaker: 'Fixture Author', kind: 'media', from: '2026-12-15', to: day, attempts: 0 }],
+  };
+  const deps = fixture(null).deps;
+  deps.repo = {
+    claimTopicWork: async () => topic.remaining.length === 2 ? { ...topic, remaining: [window('media')] } : null,
+    canWriteTopicWork: async () => true,
+    recordTopicSource: async (_work, result) => { sourceResults.push(result); return { accepted: true, inserted: 0 }; },
+    finishTopicWork: async () => true,
+    claimTopicCandidateWork: async () => claims++ ? null : queued,
+    canWriteTopicCandidateWork: async () => true,
+    completeTopicCandidate: async (_work, _id, completion) => { completions.push(completion); return { accepted: true, inserted: 1 }; },
+    releaseTopicCandidateWork: async () => { releases++; },
+  };
+  deps.discover = async () => ({ searched: true, candidates: queued.candidates.map(({ id: _id, attempts: _attempts, kind: _kind, from: _from, to: _to, ...candidate }) => candidate) });
+  let verifications = 0;
+  deps.verify = async candidate => {
+    verifications++;
+    return { evidence: { evidenceKey: 'queued-evidence', canonicalUrl: candidate.url, sourceTitle: 'Fixture',
+      speaker: candidate.speaker, quote: candidate.quote, publishedDay: day, verifiedAt: moment.toISOString(),
+      kind: 'media', context: candidate.quote } };
+  };
+  deps.classify = async () => [{ index: 0, relevant: true, summary: '采用受托管可靠性影响。' }];
+
+  await runTopicWatchTick(moment, deps);
+
+  assert.equal(sourceResults[0].status, 'searched');
+  assert.equal(sourceResults[0].needsRetry, false, 'a candidate read is never reclassified as a failed search');
+  assert.equal(sourceResults[0].candidates?.length, 1);
+  assert.equal(verifications, 1);
+  assert.equal(completions[0].state, 'verified');
+  assert.equal(completions[0].domainOutcome, 'accessible');
+  assert.equal(releases, 1);
+  assert.equal(claims, 1, 'the candidate phase claims independently after the search lease is released');
 });

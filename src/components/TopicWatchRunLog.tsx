@@ -4,7 +4,7 @@ import { apiGet } from '../lib/api.ts';
 import { publicationDate } from '../lib/publicationWindow.ts';
 import { topicCoverageLabel, topicFailureLabel, topicSourceLabel, topicSyncLabel, topicTime } from '../lib/topicWatchLabels.ts';
 import { TOPIC_OPS_PAGE_SIZE } from '../lib/topicWatchPolicy.ts';
-import type { TopicFailureReason, TopicOpsAttempt, TopicOpsPage } from '../types/topicWatch.ts';
+import type { TopicFailureReason, TopicOpsAttempt, TopicOpsPage, TopicOpsStats } from '../types/topicWatch.ts';
 
 const controls = 'h-9 rounded-md border border-slate-200 px-3 text-xs text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800';
 const brief = 'text-xs text-slate-600 dark:text-slate-400';
@@ -31,15 +31,58 @@ function Attempt({ item }: { item: TopicOpsAttempt }) {
   </details>;
 }
 
+function OpsStatsPanel({ item }: { item: TopicOpsStats }) {
+  const cards = [
+    ['候选尝试', item.attempts], ['核验入池', item.verified], ['已排除', item.rejected], ['安排重试', item.retrying],
+    ['受限停止', item.restricted], ['当前待读', item.backlog.pending + item.backlog.retrying + item.backlog.processing],
+  ] as const;
+  return <section aria-labelledby="topic-health-heading" className="border-b border-slate-200 px-4 py-4 sm:px-5 dark:border-slate-800">
+    <div className="flex flex-wrap items-baseline justify-between gap-2">
+      <h3 id="topic-health-heading" className="text-sm font-semibold">原文读取与信源健康</h3>
+      <p className={brief}>来源成功率按“页面可读取”计算；连续受限的域名会自动暂停一段时间。</p>
+    </div>
+    <dl className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+      {cards.map(([label, value]) => <div key={label} className="rounded-md bg-slate-50 px-3 py-2 dark:bg-slate-900/60">
+        <dt className={brief}>{label}</dt><dd className="mt-0.5 text-lg font-semibold tabular-nums">{value}</dd>
+      </div>)}
+    </dl>
+    {!!item.reasons.length && <div className="mt-3 flex flex-wrap gap-2">
+      {item.reasons.map(({ reason, count }) => <span key={reason} className="rounded-full border border-slate-200 px-2.5 py-1 text-xs dark:border-slate-700">
+        {topicFailureLabel[reason] ?? '读取异常'} · {count}
+      </span>)}
+    </div>}
+    {item.domains.length ? <div className="mt-4 overflow-x-auto">
+      <table className="w-full min-w-[620px] text-left text-xs">
+        <thead className="border-b border-slate-200 text-slate-500 dark:border-slate-800 dark:text-slate-400">
+          <tr><th className="py-2 pr-4 font-medium">信源域名</th><th className="py-2 pr-4 font-medium">尝试</th><th className="py-2 pr-4 font-medium">可读率</th><th className="py-2 pr-4 font-medium">核验入池</th><th className="py-2 pr-4 font-medium">受限</th><th className="py-2 font-medium">熔断</th></tr>
+        </thead>
+        <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+          {item.domains.slice(0, 12).map(domain => <tr key={domain.domain}>
+            <td className="py-2 pr-4 font-mono">{domain.domain}</td>
+            <td className="py-2 pr-4 tabular-nums">{domain.attempts}</td>
+            <td className="py-2 pr-4 tabular-nums">{Math.round(domain.readableRate * 100)}%</td>
+            <td className="py-2 pr-4 tabular-nums">{domain.verified}</td>
+            <td className="py-2 pr-4 tabular-nums">{domain.restricted}</td>
+            <td className="py-2">{domain.breakerActive ? <span className="text-amber-700 dark:text-amber-400">暂停至 {domain.blockedUntil ? topicTime(domain.blockedUntil) : '稍后'}</span> : '正常'}</td>
+          </tr>)}
+        </tbody>
+      </table>
+    </div> : <p className={`mt-4 ${brief}`}>该日还没有候选读取记录。</p>}
+  </section>;
+}
+
 export function TopicWatchRunLog() {
   const [today, setToday] = useState(() => publicationDate(new Date()));
   const [picked, setPicked] = useState<string | null>(null);
   const [page, setPage] = useState(1);
   const [refresh, setRefresh] = useState(0);
   const [loaded, setLoaded] = useState<{ key: string; data?: TopicOpsPage; error?: string }>();
+  const [health, setHealth] = useState<{ key: string; data?: TopicOpsStats; error?: boolean }>();
   const date = picked ?? today;
   const key = `${date}/${page}`;
+  const healthKey = date;
   const current = loaded?.key === key ? loaded : undefined;
+  const currentHealth = health?.key === healthKey ? health : undefined;
 
   useEffect(() => {
     const updateDay = () => {
@@ -57,14 +100,21 @@ export function TopicWatchRunLog() {
     const load = async () => {
       if (pending) return;
       pending = true;
-      try {
-        const data = await apiGet<TopicOpsPage>(`/api/admin/topic-watch/logs?date=${encodeURIComponent(date)}&page=${page}`, {
+      const [logs, stats] = await Promise.allSettled([
+        apiGet<TopicOpsPage>(`/api/admin/topic-watch/logs?date=${encodeURIComponent(date)}&page=${page}`, {
           noStore: true, signal: controller.signal,
-        });
-        if (!controller.signal.aborted) setLoaded({ key, data });
-      } catch {
-        if (!controller.signal.aborted) setLoaded(old => ({ key, data: old?.key === key ? old.data : undefined, error: '加载话题日志失败。' }));
-      } finally { pending = false; }
+        }),
+        apiGet<TopicOpsStats>(`/api/admin/topic-watch/stats?date=${encodeURIComponent(date)}`, {
+          noStore: true, signal: controller.signal,
+        }),
+      ]);
+      if (!controller.signal.aborted) {
+        if (logs.status === 'fulfilled') setLoaded({ key, data: logs.value });
+        else setLoaded(old => ({ key, data: old?.key === key ? old.data : undefined, error: '加载话题日志失败。' }));
+        if (stats.status === 'fulfilled') setHealth({ key: healthKey, data: stats.value });
+        else setHealth(old => ({ key: healthKey, data: old?.key === healthKey ? old.data : undefined, error: true }));
+      }
+      pending = false;
     };
     void load();
     const timer = date === today && page === 1 ? window.setInterval(() => { if (!document.hidden) void load(); }, 15_000) : undefined;
@@ -87,6 +137,8 @@ export function TopicWatchRunLog() {
         <button type="button" onClick={() => setRefresh(n => n + 1)} className={`${controls} inline-flex items-center gap-1.5`}><RefreshCw aria-hidden="true" className="size-3.5" />刷新日志</button>
       </div>
     </div>
+    {currentHealth?.data && <OpsStatsPanel item={currentHealth.data} />}
+    {currentHealth?.error && <p className="border-b border-slate-100 px-5 py-2 text-xs text-amber-700 dark:border-slate-800 dark:text-amber-400">信源健康指标暂时加载失败，当前日志仍可查看。</p>}
     {!current && <p role="status" className={`px-5 py-7 text-center ${brief}`}>正在读取话题日志…</p>}
     {current?.error && <div role="alert" className="px-5 py-3 text-xs text-rose-700 dark:text-rose-400"><p>{current.error} {data ? '当前显示上次成功加载的记录。' : '请点击「刷新日志」重试。'}</p></div>}
     {!!data && <>

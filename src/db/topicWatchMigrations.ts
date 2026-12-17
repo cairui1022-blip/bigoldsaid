@@ -63,6 +63,31 @@ export async function ensureTopicWatchSchema(pool: Pool): Promise<void> {
         range text NOT NULL, input_hash text NOT NULL, plan jsonb NOT NULL,
         generated_at timestamptz NOT NULL, PRIMARY KEY(topic_id, range)
       );
+      CREATE TABLE IF NOT EXISTS topic_watch_candidates (
+        id uuid PRIMARY KEY, topic_id uuid NOT NULL REFERENCES topic_subscriptions(id) ON DELETE CASCADE,
+        rule_key text NOT NULL, trigger text NOT NULL, source_kind text NOT NULL,
+        window_from text NOT NULL, window_to text NOT NULL, candidate_key text NOT NULL,
+        url text NOT NULL, domain text NOT NULL, quote text NOT NULL, speaker text NOT NULL, date_hint text,
+        state text NOT NULL, attempts integer NOT NULL DEFAULT 0, next_attempt_at timestamptz,
+        last_reason text, lease_token uuid, lease_until timestamptz,
+        created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(), finished_at timestamptz,
+        UNIQUE(topic_id, candidate_key)
+      );
+      CREATE INDEX IF NOT EXISTS topic_watch_candidates_due_idx
+        ON topic_watch_candidates (state, next_attempt_at, created_at);
+      CREATE TABLE IF NOT EXISTS topic_watch_candidate_attempts (
+        id uuid PRIMARY KEY, candidate_id uuid REFERENCES topic_watch_candidates(id) ON DELETE SET NULL,
+        domain text NOT NULL, source_kind text NOT NULL, outcome text NOT NULL, domain_outcome text NOT NULL,
+        reason text, attempted_at timestamptz NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS topic_watch_candidate_attempts_day_idx
+        ON topic_watch_candidate_attempts (attempted_at, domain);
+      CREATE TABLE IF NOT EXISTS topic_watch_domain_health (
+        domain text PRIMARY KEY, attempts integer NOT NULL DEFAULT 0, accessible integer NOT NULL DEFAULT 0,
+        verified integer NOT NULL DEFAULT 0, restricted integer NOT NULL DEFAULT 0, transient integer NOT NULL DEFAULT 0,
+        consecutive_restricted integer NOT NULL DEFAULT 0, blocked_until timestamptz, last_reason text,
+        updated_at timestamptz NOT NULL DEFAULT now()
+      );
     `);
   });
 }

@@ -384,3 +384,61 @@ test('failed analysis preserves a prior snapshot, evidence access and a distinct
     assert.equal(await repo.saveTopicAnalysis(next, { day, state: 'failed', lastGood: null }), false);
   });
 });
+
+test('source search completion queues candidate reads, retries them without search quota, and circuits restricted domains', { skip: !dbUrl }, async () => {
+  await withIsolatedSchema(async (pool, repo) => {
+    const now = new Date();
+    const day = publicationDate(now);
+    const topic = await repo.addTopic('A', privateTopic('比特币发展'));
+    const first = (await repo.claimTopicWork(now))!;
+    const candidate = { url: 'https://restricted.example.org/article', speaker: 'Fixture Author',
+      quote: 'Bitcoin adoption depends on reliable custody.' };
+    await repo.recordTopicSource(first, { ...source('official', true), discovered: 1, candidates: [candidate] });
+    assert.equal((await pool.query(`SELECT state, attempts FROM topic_watch_candidates`)).rows[0].state, 'pending');
+    assert.equal((await repo.getTopicOpsStats(day)).backlog.pending, 1);
+    assert.equal(await repo.finishTopicWork(first, now), true);
+
+    const retry = await repo.claimTopicCandidateWork(now);
+    assert.ok(retry);
+    assert.deepEqual(retry.candidates.map(item => item.url), [candidate.url]);
+    const firstAttempt = await repo.completeTopicCandidate(retry, retry.candidates[0].id, {
+      state: 'retrying', reason: 'timeout', domainOutcome: 'transient',
+    });
+    assert.deepEqual(firstAttempt, { accepted: true, inserted: 0 });
+    await repo.releaseTopicCandidateWork(retry);
+    assert.equal((await pool.query(`SELECT attempts FROM topic_watch_daily_usage`)).rows[0].attempts, 1, 'candidate retry did not spend a search attempt');
+    await pool.query(`UPDATE topic_watch_candidates SET next_attempt_at=clock_timestamp()-interval '1 second'`);
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const restricted = await repo.claimTopicCandidateWork(now);
+      assert.ok(restricted);
+      await repo.completeTopicCandidate(restricted, restricted.candidates[0].id, {
+        state: 'retrying', reason: 'access_denied', domainOutcome: 'restricted',
+      });
+      await repo.releaseTopicCandidateWork(restricted);
+      await pool.query(`UPDATE topic_watch_candidates SET next_attempt_at=clock_timestamp()-interval '1 second'`);
+    }
+    assert.equal(await repo.claimTopicCandidateWork(now), null, 'two consecutive restrictions open the domain breaker');
+    const health = (await pool.query(`SELECT consecutive_restricted, blocked_until>clock_timestamp() AS blocked FROM topic_watch_domain_health WHERE domain=$1`,
+      ['restricted.example.org'])).rows[0];
+    assert.deepEqual(health, { consecutive_restricted: 2, blocked: true });
+
+    await pool.query(`UPDATE topic_watch_domain_health SET blocked_until=clock_timestamp()-interval '1 second'`);
+    await pool.query(`UPDATE topic_watch_candidates SET next_attempt_at=clock_timestamp()-interval '1 second'`);
+    const final = await repo.claimTopicCandidateWork(now);
+    assert.ok(final);
+    const evidence = original('queued-candidate', day);
+    assert.deepEqual(await repo.completeTopicCandidate(final, final.candidates[0].id, {
+      state: 'verified', domainOutcome: 'accessible', evidence,
+    }), { accepted: true, inserted: 1 });
+    await repo.releaseTopicCandidateWork(final);
+    assert.equal((await repo.listTopicEntries('A', { scope: 'history', page: 1 }))?.items[0].evidenceKey, evidence.evidenceKey);
+    const stats = await repo.getTopicOpsStats(day);
+    assert.equal(stats.attempts, 4);
+    assert.equal(stats.verified, 1);
+    assert.deepEqual(stats.domains[0], {
+      domain: 'restricted.example.org', attempts: 4, accessible: 1, verified: 1, restricted: 2, transient: 1,
+      readableRate: 0.25, breakerActive: false, blockedUntil: null,
+    });
+  });
+});

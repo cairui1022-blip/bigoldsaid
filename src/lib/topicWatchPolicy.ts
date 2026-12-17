@@ -3,6 +3,8 @@ import { beijingDayBounds, publicationDate } from './publicationWindow.ts';
 
 export const TOPIC_DAILY_BUDGET = 10;
 export const TOPIC_ANALYSIS_ATTEMPTS = 2;
+export const TOPIC_CANDIDATE_ATTEMPTS = 4;
+export const TOPIC_CANDIDATE_RETRY_MS = [10 * 60_000, 60 * 60_000, 6 * 60 * 60_000] as const;
 export const TOPIC_LEASE_MS = 300_000;
 export const TOPIC_RETRY_MS = 300_000;
 export const TOPIC_SOURCE_KINDS = ['official', 'media', 'transcript', 'x', 'social'] as const;
