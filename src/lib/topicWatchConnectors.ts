@@ -1,0 +1,648 @@
+import { load } from 'cheerio';
+import { z } from 'zod';
+import type { TopicCandidate, TopicInput, TopicSourceKind } from '../types/topicWatch.ts';
+import { beijingDayBounds, publicationDate } from './publicationWindow.ts';
+import { readPublicSource, readPublicText } from './readPublicSource.ts';
+import { isXPostUrl, publicCrawlCitationUrl, sourceKey } from './sourceEvidence.ts';
+import { foldTopicText } from './topicWatchText.ts';
+
+type TopicReadFailure = 'timeout' | 'dns' | 'network' | 'access_denied' | 'rate_limited' | 'not_found' | 'unsupported_format' | 'too_large' | 'empty_content' | 'http_error' | 'redirect' | 'unknown';
+
+export interface ConnectedTopicRead {
+  sourceTitle: string;
+  rawText: string;
+  verifiedPublishedAt: string;
+  sourcePublishedAt?: string;
+  finalUrl?: string;
+  topicSourceKind?: 'transcript' | 'social';
+  topicAccessRestricted?: true;
+}
+
+export interface ConnectedDiscovery {
+  searched: boolean;
+  candidates: TopicCandidate[];
+}
+
+class ConnectorError extends Error {
+  failure: TopicReadFailure;
+  constructor(failure: TopicReadFailure) {
+    super(`Publisher connector failed: ${failure}`);
+    this.failure = failure;
+  }
+}
+
+function fail(error: unknown): never {
+  if (error instanceof ConnectorError) throw error;
+  if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) throw new ConnectorError('timeout');
+  throw new ConnectorError('network');
+}
+
+function statusFailure(status: number): TopicReadFailure {
+  if (status === 401 || status === 403) return 'access_denied';
+  if (status === 429) return 'rate_limited';
+  if (status === 404 || status === 410) return 'not_found';
+  return 'http_error';
+}
+
+async function fetchAllowed(url: URL, init: RequestInit, maxBytes = 4 * 1024 * 1024) {
+  if (url.protocol !== 'https:' || url.username || url.password || url.port) throw new ConnectorError('unsupported_format');
+  let response: Response;
+  try {
+    response = await fetch(url, { ...init, redirect: 'error', signal: AbortSignal.timeout(9_000) });
+  } catch (error) {
+    fail(error);
+  }
+  if (!response.ok) throw new ConnectorError(statusFailure(response.status));
+  const text = await response.text().catch(error => fail(error));
+  if (Buffer.byteLength(text, 'utf8') > maxBytes) throw new ConnectorError('too_large');
+  return text;
+}
+
+async function fetchJson(url: URL, init: RequestInit = {}, maxBytes = 4 * 1024 * 1024): Promise<unknown> {
+  const text = await fetchAllowed(url, {
+    ...init,
+    headers: { 'User-Agent': 'BigOld/1.0 (public topic evidence)', Accept: 'application/json', ...init.headers },
+  }, maxBytes);
+  try { return JSON.parse(text); } catch { throw new ConnectorError('unsupported_format'); }
+}
+
+export function topicConnectorTerms(query: string, aliases: readonly string[]): string[] {
+  const stop = new Set(['the', 'and', 'for', 'with', 'about', 'from', 'into', 'that', 'this', 'will', '价格', '发展', '预测', '趋势', '分析']);
+  const terms = [query, ...aliases].flatMap(value => foldTopicText(value)
+    .replace(/(?:的|与|和|及|以及|或者|关于|相关)/gu, ' ')
+    .split(/[\s/|,，、。；;:：()（）【】\[\]“”"'!?？]+/u))
+    .map(term => term.trim())
+    .filter(term => (term.length >= 2 && /[\u3400-\u9fff]/u.test(term)) || term.length >= 3)
+    .filter(term => !stop.has(term));
+  return [...new Set(terms)].slice(0, 16);
+}
+
+function hasTerm(text: string, terms: readonly string[]) {
+  const folded = foldTopicText(text);
+  return terms.some(term => folded.includes(term));
+}
+
+function directQuoted(text: string) {
+  return /[“”"「」『』]/u.test(text);
+}
+
+function splitSentences(raw: string) {
+  const text = raw.replace(/\s+/gu, ' ').trim();
+  return text ? text.match(/[^.!?。！？]+(?:[.!?。！？]+|$)/gu)?.map(value => value.trim()).filter(Boolean) ?? [text] : [];
+}
+
+function labeledLines(speaker: string, raw: string) {
+  return splitSentences(raw).map(statement => `${speaker}: ${statement}`).join('\n');
+}
+
+export function extractOpinionQuote(raw: string, terms: readonly string[]): string | undefined {
+  const text = raw.replace(/<[^>]+>/g, ' ').replace(/\s+/gu, ' ').trim();
+  if (!text) return undefined;
+  const sentences = splitSentences(text);
+  for (const sentence of sentences) {
+    const quote = sentence.trim().replace(/\s+/g, ' ');
+    if (quote.length < 15 || quote.length > 500 || directQuoted(quote) || !hasTerm(quote, terms)) continue;
+    if (/^(?:https?:\/\/|www\.)/iu.test(quote) || /\.(?:mp3|m4a|vtt|srt)(?:\?|$)/iu.test(quote)) continue;
+    return quote;
+  }
+  return undefined;
+}
+
+function datedCandidate(url: string, speaker: string, text: string, publishedAt: Date, terms: readonly string[]): TopicCandidate | undefined {
+  if (!Number.isFinite(publishedAt.getTime()) || !speaker.trim() || speaker.trim().length > 100) return undefined;
+  const quote = extractOpinionQuote(text, terms);
+  return quote ? { url: publicCrawlCitationUrl(url)?.href ?? url, speaker: speaker.trim(), quote, dateHint: publicationDate(publishedAt) } : undefined;
+}
+
+function dedupeCandidates(candidates: TopicCandidate[], limit = 12) {
+  const seen = new Set<string>();
+  const out: TopicCandidate[] = [];
+  for (const candidate of candidates) {
+    const key = `${candidate.url}\n${foldTopicText(candidate.quote)}`;
+    if (seen.has(key)) continue;
+    seen.add(key); out.push(candidate);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+const xAuthor = z.object({ name: z.string(), screen_name: z.string(), username: z.string().optional() }).passthrough();
+const xTweet = z.object({
+  id: z.string(), text: z.string(), url: z.string().optional(), created_timestamp: z.number().int().optional(),
+  created_at: z.string().optional(), author: xAuthor.optional(), user_name: z.string().optional(), user_screen_name: z.string().optional(),
+}).passthrough();
+const fxPayload = z.object({ status: xTweet.optional(), tweet: xTweet.optional(), code: z.number().optional() }).passthrough();
+const vxTweet = z.object({
+  tweetID: z.string(), text: z.string(), tweetURL: z.string().optional(), date_epoch: z.number().int().optional(),
+  user_name: z.string().optional(), user_screen_name: z.string().optional(),
+}).passthrough();
+
+interface ParsedXTweet { id: string; text: string; name: string; screen: string; timestamp: number; url?: string }
+
+function normalizeXPayload(payload: unknown): ParsedXTweet | null {
+  const envelope = fxPayload.safeParse(payload);
+  if (envelope.success) {
+    const tweet = envelope.data.status ?? envelope.data.tweet;
+    if (tweet) {
+      const author = tweet.author;
+      const timestamp = tweet.created_timestamp ?? (tweet.created_at ? Math.floor(Date.parse(tweet.created_at) / 1000) : NaN);
+      return { id: tweet.id, text: tweet.text, url: tweet.url,
+        name: author?.name ?? tweet.user_name ?? '', screen: author?.screen_name ?? author?.username ?? tweet.user_screen_name ?? '', timestamp };
+    }
+  }
+  const vx = vxTweet.safeParse(payload);
+  if (!vx.success) return null;
+  return { id: vx.data.tweetID, text: vx.data.text, url: vx.data.tweetURL,
+    name: vx.data.user_name ?? '', screen: vx.data.user_screen_name ?? '', timestamp: vx.data.date_epoch ?? NaN };
+}
+
+function xIdentity(url: URL) {
+  const match = url.pathname.match(/\/(?:([A-Za-z0-9_]{1,15})\/status|i\/(?:web\/)?status)\/(\d{1,20})\/?$/u);
+  return match ? { screenName: match[1] ?? null, id: match[2]! } : null;
+}
+
+async function readXOfficial(url: URL, id: string, token: string): Promise<ConnectedTopicRead | null> {
+  const api = new URL(`https://api.x.com/2/tweets/${id}`);
+  api.searchParams.set('tweet.fields', 'created_at,author_id');
+  api.searchParams.set('expansions', 'author_id');
+  api.searchParams.set('user.fields', 'name,username');
+  const schema = z.object({
+    data: z.object({ id: z.string(), text: z.string(), created_at: z.string(), author_id: z.string() }),
+    includes: z.object({ users: z.array(z.object({ id: z.string(), name: z.string(), username: z.string() })) }),
+  }).passthrough();
+  const parsed = schema.safeParse(await fetchJson(api, { headers: { Authorization: `Bearer ${token}` } }));
+  if (!parsed.success || parsed.data.data.id !== id) throw new ConnectorError('unsupported_format');
+  const user = parsed.data.includes.users.find(item => item.id === parsed.data.data.author_id);
+  if (!user || !/^[A-Za-z0-9_]{1,15}$/u.test(user.username)) throw new ConnectorError('unsupported_format');
+  const canonical = `https://x.com/${user.username}/status/${id}`;
+  return {
+    sourceTitle: `X · @${user.username}`, rawText: labeledLines(user.name.replace(/[:：\n\r]+/g, ' ').trim(), parsed.data.data.text),
+    verifiedPublishedAt: publicationDate(new Date(parsed.data.data.created_at)), sourcePublishedAt: parsed.data.data.created_at,
+    finalUrl: canonical, ...(isXPostUrl(canonical) ? {} : { topicAccessRestricted: true as const }),
+  };
+}
+
+async function readXProxy(id: string, host: 'api.fxtwitter.com' | 'api.vxtwitter.com'): Promise<ConnectedTopicRead> {
+  const tweet = normalizeXPayload(await fetchJson(new URL(`https://${host}/2/status/${id}`)));
+  if (!tweet || tweet.id !== id || !tweet.text.trim()) throw new ConnectorError('unsupported_format');
+  const canonicalTextUrl = publicCrawlCitationUrl(tweet.url);
+  const responseId = canonicalTextUrl ? xIdentity(canonicalTextUrl)?.id : null;
+  if (!tweet.name || !/^[A-Za-z0-9_]{1,15}$/u.test(tweet.screen) || (responseId && responseId !== id)) throw new ConnectorError('unsupported_format');
+  if (!Number.isFinite(tweet.timestamp)) throw new ConnectorError('unsupported_format');
+  const canonical = `https://x.com/${tweet.screen}/status/${id}`;
+  return {
+    sourceTitle: `X · @${tweet.screen}`, rawText: labeledLines(tweet.name.replace(/[:：\n\r]+/g, ' ').trim(), tweet.text),
+    verifiedPublishedAt: publicationDate(new Date(tweet.timestamp * 1000)), sourcePublishedAt: new Date(tweet.timestamp * 1000).toISOString(),
+    finalUrl: canonical,
+  };
+}
+
+export function parseXConnectorPayload(payload: unknown, id: string) {
+  const tweet = normalizeXPayload(payload);
+  if (!tweet || tweet.id !== id) return null;
+  const responseUrl = tweet.url ? publicCrawlCitationUrl(tweet.url) : null;
+  const responseId = responseUrl ? xIdentity(responseUrl)?.id : null;
+  return tweet.name && /^[A-Za-z0-9_]{1,15}$/u.test(tweet.screen) && Number.isFinite(tweet.timestamp) && (!responseId || responseId === id)
+    ? { screen: tweet.screen, name: tweet.name, text: tweet.text, publishedAt: new Date(tweet.timestamp * 1000) } : null;
+}
+
+async function readX(url: URL): Promise<ConnectedTopicRead> {
+  const identity = xIdentity(url);
+  if (!identity) throw new ConnectorError('unsupported_format');
+  const token = process.env.X_BEARER_TOKEN?.trim() || process.env.TWITTER_BEARER_TOKEN?.trim();
+  let officialError: unknown;
+  if (token) {
+    try {
+      const official = await readXOfficial(url, identity.id, token);
+      if (official) return official;
+    } catch (error) { officialError = error; }
+  }
+  let lastError: unknown = officialError;
+  for (const host of ['api.fxtwitter.com', 'api.vxtwitter.com'] as const) {
+    try { return await readXProxy(identity.id, host); }
+    catch (error) { lastError = error; }
+  }
+  throw lastError instanceof ConnectorError ? lastError : new ConnectorError('network');
+}
+
+async function discoverX(input: Pick<TopicInput, 'query' | 'aliases'> & { from: string; to: string }): Promise<ConnectedDiscovery> {
+  const token = process.env.X_BEARER_TOKEN?.trim() || process.env.TWITTER_BEARER_TOKEN?.trim();
+  let candidates: TopicCandidate[] = [];
+  let searched = false;
+  let officialSearched = false;
+  if (token) {
+    try {
+      const terms = topicConnectorTerms(input.query, input.aliases);
+      if (!terms.length) return { searched: true, candidates: [] };
+      const api = new URL('https://api.x.com/2/tweets/search/recent');
+      api.searchParams.set('query', `(${terms.map(term => `"${term.replace(/["\\]/g, ' ')}"`).join(' OR ')}) -is:retweet`);
+      api.searchParams.set('start_time', beijingDayBounds(input.from).start.toISOString());
+      const end = Math.min(beijingDayBounds(input.to).end.getTime(), Date.now() - 1_000);
+      if (end <= beijingDayBounds(input.from).start.getTime()) return { searched: true, candidates: [] };
+      api.searchParams.set('end_time', new Date(end).toISOString());
+      api.searchParams.set('max_results', '25');
+      api.searchParams.set('tweet.fields', 'created_at,author_id');
+      api.searchParams.set('expansions', 'author_id');
+      api.searchParams.set('user.fields', 'name,username');
+      const schema = z.object({
+        data: z.array(z.object({ id: z.string(), text: z.string(), created_at: z.string(), author_id: z.string() })).optional(),
+        includes: z.object({ users: z.array(z.object({ id: z.string(), name: z.string(), username: z.string() })) }).optional(),
+      }).passthrough();
+      const parsed = schema.parse(await fetchJson(api, { headers: { Authorization: `Bearer ${token}` } }));
+      const users = new Map((parsed.includes?.users ?? []).map(user => [user.id, user]));
+      candidates = (parsed.data ?? []).flatMap(tweet => {
+        const user = users.get(tweet.author_id);
+        return user && /^[A-Za-z0-9_]{1,15}$/u.test(user.username)
+          ? [datedCandidate(`https://x.com/${user.username}/status/${tweet.id}`, user.name, tweet.text, new Date(tweet.created_at), terms)].filter((item): item is TopicCandidate => !!item)
+          : [];
+      });
+      searched = true;
+      officialSearched = true;
+    } catch { /* The public-link route below can still find an indexed exact post. */ }
+  }
+  if (!candidates.length) {
+    const publicLinks = await discoverXFromPublicDiscussions(input).catch(() => ({ searched: false, candidates: [] as TopicCandidate[] }));
+    searched ||= publicLinks.searched && publicLinks.candidates.length > 0;
+    candidates = publicLinks.candidates;
+  }
+  return { searched: searched || officialSearched, candidates: dedupeCandidates(candidates) };
+}
+
+const hnHit = z.object({ objectID: z.string(), author: z.string(), created_at_i: z.number().int(), comment_text: z.string().optional() }).passthrough();
+const hnResponse = z.object({ hits: z.array(hnHit) }).passthrough();
+
+function htmlText(value: string) {
+  return load(`<div>${value}</div>`).text().replace(/\s+/gu, ' ').trim();
+}
+
+async function discoverHackerNews(input: Pick<TopicInput, 'query' | 'aliases'> & { from: string; to: string }): Promise<ConnectedDiscovery> {
+  const terms = topicConnectorTerms(input.query, input.aliases);
+  const start = Math.floor(beijingDayBounds(input.from).start.getTime() / 1000);
+  const end = Math.floor(beijingDayBounds(input.to).end.getTime() / 1000) - 1;
+  const settled = await Promise.allSettled(terms.slice(0, 4).map(async term => {
+    const api = new URL('https://hn.algolia.com/api/v1/search');
+    api.searchParams.set('query', term);
+    api.searchParams.set('tags', 'comment');
+    api.searchParams.set('hitsPerPage', '20');
+    api.searchParams.set('numericFilters', `created_at_i>=${start},created_at_i<=${end}`);
+    return hnResponse.parse(await fetchJson(api)).hits;
+  }));
+  const successes = settled.filter((item): item is PromiseFulfilledResult<z.infer<typeof hnHit>[]> => item.status === 'fulfilled');
+  if (!successes.length) throw new ConnectorError('network');
+  const candidates = successes.flatMap(result => result.value).flatMap(hit => {
+    if (!hit.comment_text) return [];
+    const candidate = datedCandidate(`https://news.ycombinator.com/item?id=${hit.objectID}`, hit.author, htmlText(hit.comment_text), new Date(hit.created_at_i * 1000), terms);
+    return candidate ? [candidate] : [];
+  });
+  return { searched: true, candidates: dedupeCandidates(candidates).slice(0, 6) };
+}
+
+const lemmyCreator = z.object({ name: z.string() }).passthrough();
+const lemmyPostView = z.object({
+  post: z.object({ id: z.number().int(), name: z.string(), body: z.string().optional(), published: z.string(), removed: z.boolean().optional(), deleted: z.boolean().optional() }).passthrough(),
+  creator: lemmyCreator,
+}).passthrough();
+const lemmyCommentView = z.object({
+  comment: z.object({ id: z.number().int(), content: z.string(), published: z.string(), removed: z.boolean().optional(), deleted: z.boolean().optional() }).passthrough(),
+  creator: lemmyCreator,
+}).passthrough();
+const lemmySearch = z.object({ posts: z.array(lemmyPostView).optional(), comments: z.array(lemmyCommentView).optional() }).passthrough();
+
+async function discoverLemmy(input: Pick<TopicInput, 'query' | 'aliases'> & { from: string; to: string }): Promise<ConnectedDiscovery> {
+  const terms = topicConnectorTerms(input.query, input.aliases);
+  const start = beijingDayBounds(input.from).start.getTime(), end = beijingDayBounds(input.to).end.getTime();
+  const settled = await Promise.allSettled(terms.slice(0, 2).flatMap(term => (['Comments', 'Posts'] as const).map(async type_ => {
+    const api = new URL('https://lemmy.world/api/v3/search');
+    api.searchParams.set('q', term); api.searchParams.set('type_', type_);
+    api.searchParams.set('listing_type', 'All'); api.searchParams.set('sort', 'New'); api.searchParams.set('limit', '20');
+    return lemmySearch.parse(await fetchJson(api));
+  })));
+  const successes = settled.filter((item): item is PromiseFulfilledResult<z.infer<typeof lemmySearch>> => item.status === 'fulfilled');
+  if (!successes.length) throw new ConnectorError('network');
+  const candidates: TopicCandidate[] = [];
+  for (const result of successes) {
+    for (const view of result.value.comments ?? []) {
+      if (view.comment.removed || view.comment.deleted || !view.comment.content.trim()) continue;
+      const date = new Date(view.comment.published);
+      if (date.getTime() < start || date.getTime() >= end) continue;
+      const candidate = datedCandidate(`https://lemmy.world/comment/${view.comment.id}`, view.creator.name, view.comment.content, date, terms);
+      if (candidate) candidates.push(candidate);
+    }
+    for (const view of result.value.posts ?? []) {
+      if (view.post.removed || view.post.deleted || !view.post.body?.trim()) continue;
+      const date = new Date(view.post.published);
+      if (date.getTime() < start || date.getTime() >= end) continue;
+      const candidate = datedCandidate(`https://lemmy.world/post/${view.post.id}`, view.creator.name, view.post.body, date, terms);
+      if (candidate) candidates.push(candidate);
+    }
+  }
+  return { searched: true, candidates: dedupeCandidates(candidates).slice(0, 6) };
+}
+
+async function discoverXFromPublicDiscussions(input: Pick<TopicInput, 'query' | 'aliases'> & { from: string; to: string }): Promise<ConnectedDiscovery> {
+  const terms = topicConnectorTerms(input.query, input.aliases);
+  const start = beijingDayBounds(input.from).start.getTime(), end = beijingDayBounds(input.to).end.getTime();
+  const hn = Promise.allSettled(terms.slice(0, 4).map(async term => {
+    const api = new URL('https://hn.algolia.com/api/v1/search');
+    api.searchParams.set('query', term); api.searchParams.set('tags', 'comment'); api.searchParams.set('hitsPerPage', '50');
+    api.searchParams.set('numericFilters', `created_at_i>=${Math.floor(start / 1000)},created_at_i<=${Math.floor(end / 1000) - 1}`);
+    return hnResponse.parse(await fetchJson(api)).hits;
+  }));
+  const lemmy = Promise.allSettled(terms.slice(0, 2).map(async term => {
+    const api = new URL('https://lemmy.world/api/v3/search');
+    api.searchParams.set('q', term); api.searchParams.set('type_', 'Comments'); api.searchParams.set('listing_type', 'All');
+    api.searchParams.set('sort', 'New'); api.searchParams.set('limit', '50');
+    return lemmySearch.parse(await fetchJson(api));
+  }));
+  const [hnSettled, lemmySettled] = await Promise.all([hn, lemmy]);
+  const texts: string[] = [
+    ...hnSettled.flatMap(item => item.status === 'fulfilled' ? item.value.map(hit => htmlText(hit.comment_text ?? '')) : []),
+    ...lemmySettled.flatMap(item => item.status === 'fulfilled'
+      ? (item.value.comments ?? []).map(view => view.comment.content) : []),
+  ];
+  const searched = hnSettled.some(item => item.status === 'fulfilled') || lemmySettled.some(item => item.status === 'fulfilled');
+  const links = new Set<string>();
+  for (const text of texts) {
+    for (const match of text.matchAll(/https?:\/\/(?:www\.|mobile\.)?(?:x|twitter)\.com\/(?:[A-Za-z0-9_]{1,15}\/status|i\/(?:web\/)?status)\/\d{1,20}(?:\/[^\s"'<>)\]}]*)?/giu)) {
+      const url = publicCrawlCitationUrl(match[0]);
+      if (url && isXPostUrl(url.href)) links.add(url.href);
+      if (links.size >= 6) break;
+    }
+    if (links.size >= 6) break;
+  }
+  const loaded = await Promise.allSettled([...links].map(async link => {
+    const post = await readX(new URL(link));
+    const published = post.sourcePublishedAt ? new Date(post.sourcePublishedAt) : new Date(NaN);
+    if (published.getTime() < start || published.getTime() >= end) return undefined;
+    const lines = post.rawText.split('\n');
+    const separator = lines[0]?.indexOf(': ') ?? -1;
+    if (separator < 1) return undefined;
+    const speaker = lines[0]!.slice(0, separator);
+    const body = lines.map(line => line.startsWith(`${speaker}: `) ? line.slice(speaker.length + 2) : line).join(' ');
+    return datedCandidate(post.finalUrl ?? link, speaker, body, published, terms);
+  }));
+  return { searched, candidates: dedupeCandidates(loaded.flatMap(item => item.status === 'fulfilled' && item.value ? [item.value] : [])) };
+}
+
+async function discoverSocial(input: Pick<TopicInput, 'query' | 'aliases'> & { from: string; to: string }): Promise<ConnectedDiscovery> {
+  const results = await Promise.allSettled([discoverHackerNews(input), discoverLemmy(input)]);
+  const successes = results.filter((item): item is PromiseFulfilledResult<ConnectedDiscovery> => item.status === 'fulfilled' && item.value.searched);
+  if (!successes.length) throw new ConnectorError('network');
+  return { searched: true, candidates: dedupeCandidates(successes.flatMap(item => item.value.candidates)) };
+}
+
+interface TranscriptCue { speaker: string; text: string }
+export function parseLabeledTranscript(raw: string): TranscriptCue[] {
+  const cues: TranscriptCue[] = [];
+  const cleanSpeaker = (value: string) => value.replace(/<[^>]+>/g, '').replace(/[:：\n\r]/g, ' ').replace(/\s+/g, ' ').trim();
+  const push = (speaker: string, text: string) => {
+    const name = cleanSpeaker(speaker), body = text.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
+    if (!/^[\p{L}][\p{L}\p{N} .&'’_-]{0,79}$/u.test(name) || body.length < 2 || /^(?:https?:\/\/|www\.)/iu.test(body)) return;
+    for (const statement of splitSentences(body)) if (statement.length >= 2) cues.push({ speaker: name, text: statement });
+  };
+  if (/^\s*WEBVTT/mu.test(raw) || /\d{2}:\d{2}:\d{2}[,.]\d{3}\s+-->/u.test(raw)) {
+    for (const block of raw.split(/\r?\n\s*\r?\n/u)) {
+      const lines = block.split(/\r?\n/u).map(line => line.trim()).filter(Boolean);
+      const payload = lines.filter((line, index) => !/^WEBVTT\b/iu.test(line) && !/^NOTE\b/iu.test(line)
+        && !/^\d+$/u.test(line) && !/\d{2}:\d{2}:\d{2}[,.]\d{3}\s+-->/u.test(line) && !(index === 0 && lines.length > 1 && /^\d+$/u.test(lines[0]!)));
+      if (!payload.length) continue;
+      let speaker = '';
+      const text: string[] = [];
+      for (const line of payload) {
+        const voice = line.match(/^<v(?:\.[^ ]+)*\s+([^>]+)>(.*)$/u);
+        if (voice) { speaker = voice[1]!; text.push(voice[2]!); continue; }
+        const labeled = line.match(/^([^:：]{1,60})[:：]\s*(.+)$/u);
+        if (labeled && !/^(?:\d+|https?)$/iu.test(labeled[1]!.trim())) { push(labeled[1]!, labeled[2]!); speaker = ''; continue; }
+        if (speaker) text.push(line);
+      }
+      if (speaker && text.join(' ').trim()) push(speaker, text.join(' '));
+    }
+    return cues;
+  }
+  for (const line of raw.split(/\r?\n/u)) {
+    const match = line.trim().match(/^([^:：]{1,60})[:：]\s*(.+)$/u);
+    if (!match || /^(?:\d+|https?)$/iu.test(match[1]!.trim())) continue;
+    push(match[1]!, match[2]!);
+  }
+  return cues;
+}
+
+function labeledText(cues: TranscriptCue[]) {
+  return cues.map(cue => `${cue.speaker}: ${cue.text}`).join('\n');
+}
+
+function transcriptCandidates(url: string, title: string, publishedAt: Date, cues: TranscriptCue[], terms: readonly string[], max = 3) {
+  const candidates: TopicCandidate[] = [];
+  for (const cue of cues) {
+    const quote = extractOpinionQuote(cue.text, terms);
+    if (!quote) continue;
+    const candidate = datedCandidate(url, cue.speaker, quote, publishedAt, terms);
+    if (candidate) candidates.push(candidate);
+    if (candidates.length >= max) break;
+  }
+  return candidates;
+}
+
+const appleSearch = z.object({ results: z.array(z.object({
+  wrapperType: z.string().optional(), kind: z.string().optional(), trackId: z.number().int().optional(), collectionId: z.number().int().optional(),
+  trackName: z.string().optional(), collectionName: z.string().optional(), releaseDate: z.string().optional(), trackViewUrl: z.string().optional(),
+  feedUrl: z.string().url().optional(), episodeGuid: z.string().optional(), episodeUrl: z.string().optional(),
+}).passthrough()) }).passthrough();
+type AppleSearchResult = z.infer<typeof appleSearch>['results'][number];
+
+interface AppleEpisode { trackId: number; collectionId: number; trackName: string; collectionName: string; releaseDate: string; trackViewUrl: string; feedUrl: string; episodeGuid?: string; episodeUrl?: string }
+
+function completeAppleEpisode(item: AppleSearchResult, fallbackFeedUrl?: string): AppleEpisode | null {
+  const feedUrl = item.feedUrl ?? fallbackFeedUrl;
+  return feedUrl && item.trackId !== undefined && item.collectionId !== undefined && item.trackName && item.collectionName
+    && item.releaseDate && item.trackViewUrl
+    ? { trackId: item.trackId, collectionId: item.collectionId, trackName: item.trackName, collectionName: item.collectionName,
+      releaseDate: item.releaseDate, trackViewUrl: item.trackViewUrl, feedUrl, episodeGuid: item.episodeGuid, episodeUrl: item.episodeUrl }
+    : null;
+}
+
+const appleEpisodeCache = new Map<string, { expires: number; read: ConnectedTopicRead; fullText: string }>();
+
+function appleIdentity(url: URL) {
+  if (url.hostname.toLowerCase() !== 'podcasts.apple.com') return null;
+  const collectionId = url.pathname.match(/\/id(\d+)(?:\/|$)/u)?.[1];
+  const trackId = url.searchParams.get('i');
+  return collectionId && trackId && /^\d{1,20}$/u.test(collectionId) && /^\d{1,20}$/u.test(trackId)
+    ? { collectionId: Number(collectionId), trackId: Number(trackId) } : null;
+}
+
+function feedItems(xml: string) {
+  const $ = load(xml, { xmlMode: true });
+  const channelTitle = $('channel > title').first().text().trim();
+  const items = $('item').toArray().map(node => {
+    const item = $(node);
+    const transcript = item.find('podcast\\:transcript').toArray().flatMap(entry => {
+      const url = $(entry).attr('url'); const type = $(entry).attr('type') ?? ''; const language = $(entry).attr('language') ?? '';
+      return url && /^(?:text\/|application\/(?:json|x-subrip))/iu.test(type) ? [{ url, type, language }] : [];
+    });
+    return { title: item.find('title').first().text().trim(), guid: item.find('guid').first().text().trim(),
+      enclosure: item.find('enclosure').attr('url') ?? '', pubDate: item.find('pubDate').first().text().trim(), transcript };
+  });
+  return { channelTitle, items };
+}
+
+function sameGuid(left: string | undefined, right: string) {
+  if (!left || !right) return false;
+  const normalize = (value: string) => value.trim().toLowerCase().replace(/^gid:\/\/podcastindex\.org\/[^/]+\//u, '');
+  return normalize(left) === normalize(right) || normalize(left).endsWith(`/${right.trim().toLowerCase()}`);
+}
+
+async function loadAppleTranscriptByFeed(episode: AppleEpisode, timeoutMs = 9_000): Promise<{ read: ConnectedTopicRead; fullText: string }> {
+  const feed = await readPublicText(new URL(episode.feedUrl), timeoutMs);
+  if (!/xml|rss|atom/iu.test(feed.mime) && !feed.body.includes('<item')) throw new ConnectorError('unsupported_format');
+  const parsed = feedItems(feed.body);
+  const releaseDay = publicationDate(new Date(episode.releaseDate));
+  const item = parsed.items.find(entry => {
+    const day = entry.pubDate && Number.isFinite(Date.parse(entry.pubDate)) ? publicationDate(new Date(entry.pubDate)) : '';
+    const titleMatch = foldTopicText(entry.title) === foldTopicText(episode.trackName) && day === releaseDay;
+    const enclosureMatch = !!entry.enclosure && !!episode.episodeUrl && sourceKey(entry.enclosure) === sourceKey(episode.episodeUrl);
+    return sameGuid(entry.guid, episode.episodeGuid ?? '') || enclosureMatch || titleMatch;
+  });
+  if (!item) throw new ConnectorError('not_found');
+  if (!item.transcript.length) throw new ConnectorError('unsupported_format');
+  if (!entryDate(item.pubDate)) throw new ConnectorError('empty_content');
+  const published = new Date(item.pubDate);
+  for (const transcript of item.transcript) {
+    try {
+      const document = await readPublicText(new URL(transcript.url), timeoutMs);
+      const cues = parseLabeledTranscript(document.body);
+      if (!cues.length) continue;
+      const fullText = labeledText(cues);
+      return {
+        fullText,
+        read: {
+          sourceTitle: `${parsed.channelTitle || episode.collectionName} · ${item.title || episode.trackName}`,
+          rawText: fullText.slice(0, 40_000), verifiedPublishedAt: publicationDate(published),
+          sourcePublishedAt: published.toISOString(), finalUrl: publicCrawlCitationUrl(episode.trackViewUrl)?.href,
+          topicSourceKind: 'transcript',
+        },
+      };
+    } catch { /* Try another officially declared transcript format. */ }
+  }
+  throw new ConnectorError('empty_content');
+}
+
+function entryDate(value: string) {
+  const date = new Date(value);
+  return Number.isFinite(date.getTime());
+}
+
+async function appleEpisode(url: URL): Promise<AppleEpisode> {
+  const identity = appleIdentity(url);
+  if (!identity) throw new ConnectorError('unsupported_format');
+  const api = new URL('https://itunes.apple.com/lookup');
+  api.searchParams.set('id', String(identity.collectionId)); api.searchParams.set('entity', 'podcastEpisode'); api.searchParams.set('limit', '200');
+  const response = appleSearch.parse(await fetchJson(api, {}, 6 * 1024 * 1024));
+  const feedUrl = response.results.find(item => item.kind === 'podcast')?.feedUrl ?? response.results.find(item => item.feedUrl)?.feedUrl;
+  const episode = response.results.map(item => completeAppleEpisode(item, feedUrl)).find(item => item?.trackId === identity.trackId);
+  if (!feedUrl || !episode) throw new ConnectorError('not_found');
+  return episode;
+}
+
+async function readAppleTranscript(url: URL, candidate?: TopicCandidate): Promise<ConnectedTopicRead> {
+  const identity = appleIdentity(url); if (!identity) throw new ConnectorError('unsupported_format');
+  const cacheKey = `apple:${identity.collectionId}:${identity.trackId}`;
+  const cached = appleEpisodeCache.get(cacheKey);
+  if (cached && cached.expires > Date.now()) return selectTranscriptRead(cached.read, cached.fullText, candidate);
+  const episode = await appleEpisode(url);
+  const loaded = await loadAppleTranscriptByFeed(episode).catch(error => fail(error));
+  if (appleEpisodeCache.size >= 20) appleEpisodeCache.delete(appleEpisodeCache.keys().next().value!);
+  appleEpisodeCache.set(cacheKey, { expires: Date.now() + 10 * 60_000, ...loaded });
+  return selectTranscriptRead(loaded.read, loaded.fullText, candidate);
+}
+
+function selectTranscriptRead(read: ConnectedTopicRead, fullText: string, candidate?: TopicCandidate): ConnectedTopicRead {
+  if (!candidate) return { ...read, rawText: fullText.slice(0, 40_000) };
+  const lines = fullText.split('\n');
+  const index = lines.findIndex(line => foldTopicText(line).includes(foldTopicText(candidate.quote)));
+  if (index < 0) return { ...read, rawText: fullText.slice(0, 40_000) };
+  return { ...read, rawText: lines.slice(Math.max(0, index - 3), index + 4).join('\n').slice(0, 40_000) };
+}
+
+async function discoverAppleTranscripts(input: Pick<TopicInput, 'query' | 'aliases'> & { from: string; to: string }): Promise<ConnectedDiscovery> {
+  const terms = topicConnectorTerms(input.query, input.aliases);
+  const settled = await Promise.allSettled(terms.slice(0, 4).map(async term => {
+    const api = new URL('https://itunes.apple.com/search');
+    api.searchParams.set('term', term); api.searchParams.set('entity', 'podcastEpisode'); api.searchParams.set('limit', '30');
+    return appleSearch.parse(await fetchJson(api, {}, 6 * 1024 * 1024)).results;
+  }));
+  const successes = settled.filter((item): item is PromiseFulfilledResult<z.infer<typeof appleSearch>['results']> => item.status === 'fulfilled');
+  if (!successes.length) throw new ConnectorError('network');
+  const start = beijingDayBounds(input.from).start.getTime(), end = beijingDayBounds(input.to).end.getTime();
+  const unique = new Map<number, AppleEpisode>();
+  for (const raw of successes.flatMap(result => result.value)) {
+    const episode = completeAppleEpisode(raw);
+    const date = episode ? new Date(episode.releaseDate).getTime() : NaN;
+    if (!episode || !Number.isFinite(date) || date < start || date >= end || unique.has(episode.trackId)) continue;
+    unique.set(episode.trackId, episode);
+  }
+  const recent = [...unique.values()].sort((left, right) => Date.parse(right.releaseDate) - Date.parse(left.releaseDate)).slice(0, 6);
+  const loaded = await Promise.allSettled(recent.map(async episode => {
+    const transcript = await loadAppleTranscriptByFeed(episode, 7_000);
+    const url = publicCrawlCitationUrl(episode.trackViewUrl)?.href;
+    if (!url) return [];
+    const candidates = transcriptCandidates(url, episode.trackName, new Date(episode.releaseDate), parseLabeledTranscript(transcript.fullText), terms, 1);
+    if (candidates[0]) {
+      const identity = appleIdentity(new URL(url));
+      if (identity) appleEpisodeCache.set(`apple:${identity.collectionId}:${identity.trackId}`,
+        { expires: Date.now() + 10 * 60_000, ...transcript });
+    }
+    return candidates;
+  }));
+  return { searched: true, candidates: dedupeCandidates(loaded.flatMap(item => item.status === 'fulfilled' ? item.value : [])).slice(0, 6) };
+}
+
+const hnItemSchema = z.object({ id: z.number().int(), type: z.string(), by: z.string().optional(), time: z.number().int().optional(), text: z.string().optional(), title: z.string().optional(), dead: z.boolean().optional(), deleted: z.boolean().optional() }).passthrough();
+
+async function readHackerNews(url: URL): Promise<ConnectedTopicRead> {
+  const id = url.searchParams.get('id') ?? url.pathname.match(/\/item\/(\d+)/u)?.[1];
+  if (!id || !/^\d{1,20}$/u.test(id)) throw new ConnectorError('unsupported_format');
+  const item = hnItemSchema.parse(await fetchJson(new URL(`https://hacker-news.firebaseio.com/v0/item/${id}.json`)));
+  if (item.dead || item.deleted || !item.text || !item.by || !item.time) throw new ConnectorError(item.dead || item.deleted ? 'not_found' : 'empty_content');
+  const published = new Date(item.time * 1000);
+  return { sourceTitle: item.title ? `Hacker News · ${item.title.slice(0, 220)}` : `Hacker News · comment #${id}`,
+    rawText: labeledLines(item.by, htmlText(item.text)), verifiedPublishedAt: publicationDate(published), sourcePublishedAt: published.toISOString(),
+    finalUrl: `https://news.ycombinator.com/item?id=${id}`, topicSourceKind: 'social' };
+}
+
+const lemmyComment = z.object({ comment_view: lemmyCommentView }).passthrough();
+const lemmyPost = z.object({ post_view: lemmyPostView }).passthrough();
+
+async function readLemmy(url: URL): Promise<ConnectedTopicRead> {
+  const match = url.pathname.match(/^\/(comment|post)\/(\d+)\/?$/u);
+  if (!match) throw new ConnectorError('unsupported_format');
+  const [, kind, id] = match;
+  if (kind === 'comment') {
+    const view = lemmyComment.parse(await fetchJson(new URL(`https://lemmy.world/api/v3/comment?id=${id}`))).comment_view;
+    if (view.comment.removed || view.comment.deleted || !view.comment.content.trim()) throw new ConnectorError('not_found');
+    const published = new Date(view.comment.published);
+    return { sourceTitle: 'Lemmy · comment', rawText: labeledLines(view.creator.name, view.comment.content),
+      verifiedPublishedAt: publicationDate(published), sourcePublishedAt: published.toISOString(), finalUrl: url.href, topicSourceKind: 'social' };
+  }
+  const view = lemmyPost.parse(await fetchJson(new URL(`https://lemmy.world/api/v3/post?id=${id}`))).post_view;
+  if (view.post.removed || view.post.deleted || !view.post.body?.trim()) throw new ConnectorError('empty_content');
+  const published = new Date(view.post.published);
+  return { sourceTitle: `Lemmy · ${view.post.name.slice(0, 220)}`, rawText: labeledLines(view.creator.name, view.post.body),
+    verifiedPublishedAt: publicationDate(published), sourcePublishedAt: published.toISOString(), finalUrl: url.href, topicSourceKind: 'social' };
+}
+
+export async function discoverConnectedTopicCandidates(input: Pick<TopicInput, 'query' | 'aliases'> & { kind: TopicSourceKind; from: string; to: string }): Promise<ConnectedDiscovery> {
+  if (input.kind === 'x') return discoverX(input);
+  if (input.kind === 'social') return discoverSocial(input);
+  if (input.kind === 'transcript') return discoverAppleTranscripts(input);
+  return { searched: false, candidates: [] };
+}
+
+export async function readConnectedTopicSource(url: URL, candidate?: TopicCandidate): Promise<ConnectedTopicRead | null> {
+  if (isXPostUrl(url.href)) return readX(url);
+  const host = url.hostname.toLowerCase();
+  if (host === 'news.ycombinator.com' && url.pathname === '/item') return readHackerNews(url);
+  if (host === 'lemmy.world' && /^\/(?:comment|post)\/\d+\/?$/u.test(url.pathname)) return readLemmy(url);
+  if (host === 'podcasts.apple.com' && appleIdentity(url)) return readAppleTranscript(url, candidate);
+  return null;
+}

@@ -53,7 +53,7 @@ function readAt(url: URL, address: string, signal: AbortSignal): Promise<ReadRes
         return;
       }
       const mime = String(response.headers['content-type'] ?? '').toLowerCase();
-      if (status !== 200 || !/^(text\/|application\/(json|xhtml\+xml|x-subrip))/.test(mime)
+      if (status !== 200 || !/^(text\/|application\/(json|xhtml\+xml|x-subrip|rss\+xml|atom\+xml|xml))/.test(mime)
           || Number(response.headers['content-length']) > maxBytes) {
         response.destroy();
         reject(new Error(`Source text unavailable (${status})`));
@@ -108,6 +108,13 @@ async function getPublicText(input: URL, signal: AbortSignal): Promise<{ body: s
     url = new URL(result.redirect, url);
   }
   throw new Error('Too many redirects');
+}
+
+// Source connectors sometimes need the complete public document before deciding
+// which verified excerpt to keep (for example a long podcast transcript). This
+// keeps the same DNS-pinned SSRF protections as the reader used for evidence.
+export async function readPublicText(url: URL, timeoutMs = 12_000) {
+  return getPublicText(url, AbortSignal.timeout(timeoutMs));
 }
 
 export function youtubeVideoId(url: URL) {
@@ -405,7 +412,7 @@ export async function readPublicSource(url: URL, options: { topicWatch?: boolean
     try {
       const captions = await getPublicText(new URL(trackSrc, pageUrl), signal);
       if (/^\s*WEBVTT\b|\d\d:\d\d:\d\d[,.]\d{3}\s+-->/.test(captions.body)) {
-        return { ...originalMeta, sourceTitle, publishedAt, verifiedPublishedAt, author: '', rawText: captions.body.trim().slice(0, MAX_SOURCE_TEXT) };
+        return { ...originalMeta, topicSourceKind: 'transcript', sourceTitle, publishedAt, verifiedPublishedAt, author: '', rawText: captions.body.trim().slice(0, MAX_SOURCE_TEXT) };
       }
     } catch {
       // A page can still provide a readable transcript when the caption track is unavailable.
@@ -416,6 +423,12 @@ export async function readPublicSource(url: URL, options: { topicWatch?: boolean
     /^(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]* \d{1,2}, \d{4}$/i.test(line));
   const headerDate = displayedDate ? new Date(`${displayedDate} 12:00:00 UTC`) : null;
   const date = publishedAt || (headerDate && !Number.isNaN(headerDate.getTime()) ? headerDate.toISOString().slice(0, 10) : '');
-  return { ...originalMeta, sourceTitle, publishedAt: date, verifiedPublishedAt, author: signedArticle?.name || author,
+  // A PodcastEpisode / VideoObject record alone often contains only a blurb.
+  // Keep it as transcript evidence only when the fetched body carries explicit
+  // timing or speaker-labelled transcript text.
+  const explicitTranscript = /^\s*(?:WEBVTT\b|<v(?:\.[^ ]+)*\s)|^\s*\d{2}:\d{2}:\d{2}[,.]\d{3}\s+-->/mu.test(rawText)
+    || rawText.split(/\r?\n/u).some(line => /^[^:：\n]{1,60}[:：]\s*\S/u.test(line));
+  return { ...originalMeta, topicSourceKind: topicSourceKind === 'transcript' && !explicitTranscript ? undefined : topicSourceKind,
+    sourceTitle, publishedAt: date, verifiedPublishedAt, author: signedArticle?.name || author,
     rawText: rawText.slice(0, MAX_SOURCE_TEXT), signedArticle };
 }

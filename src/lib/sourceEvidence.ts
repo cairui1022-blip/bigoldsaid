@@ -28,8 +28,9 @@ export function publicCrawlCitationUrl(value: string | null | undefined): URL | 
   const isYouTube = ['youtube.com', 'www.youtube.com', 'm.youtube.com'].includes(host);
   for (const [key, identifier] of [...url.searchParams]) {
     const videoId = isYouTube && key === 'v' && /^[\w-]{11}$/.test(identifier);
+    const appleEpisode = host === 'podcasts.apple.com' && key === 'i' && /^\d{1,20}$/.test(identifier);
     const publicId = /^(id|p|article_?id|story_?id|post_?id|item_?id)$/i.test(key) && /^(\d{1,20}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.test(identifier);
-    if (!videoId && !publicId) url.searchParams.delete(key);
+    if (!videoId && !appleEpisode && !publicId) url.searchParams.delete(key);
   }
   url.hash = '';
   return url;

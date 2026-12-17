@@ -41,7 +41,7 @@ const reportedSpeech = /[“”"「」『』]|\b(?:said|says|stated|wrote|told|a
 
 export async function verifyTopicCandidate(
   candidate: TopicCandidate, scope: { from: string; to: string; kind: TopicSourceKind },
-  deps: { resolve(value: string, limited?: (failure: TopicReadFailure) => void): Promise<string | null>; read(url: URL): Promise<TopicRead> },
+  deps: { resolve(value: string, limited?: (failure: TopicReadFailure) => void): Promise<string | null>; read(url: URL, candidate: TopicCandidate): Promise<TopicRead> },
 ): Promise<TopicEvidenceResult> {
   let redirectFailure: TopicReadFailure | undefined;
   let initial: string | null;
@@ -51,7 +51,7 @@ export async function verifyTopicCandidate(
   if (!url) return redirectFailure ? { reason: 'source_unreadable', limited: true, readFailure: redirectFailure } : { reason: 'invalid_link', limited: false };
   if (scope.kind === 'x' && !isXPostUrl(url.href)) return { reason: 'wrong_source_kind', limited: false };
   let page: TopicRead;
-  try { page = await deps.read(url); }
+  try { page = await deps.read(url, candidate); }
   catch (error) {
     return { reason: 'source_unreadable', limited: true, readFailure: readFailure(error) };
   }

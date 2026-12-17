@@ -1,9 +1,12 @@
 import type { TopicAvailability, TopicCandidate, TopicCandidateCompletion, TopicSourceResult, TopicSourceWindow, TopicWork } from '../types/topicWatch.ts';
 import type { TopicWatchRepository } from '../db/topicWatchRepository.ts';
 import { classifyTopicOpinions, selectTopicOpinions, verifyTopicCandidate, type TopicEvidenceResult, type TopicRelevanceClassifier, type TopicVerifiedExcerpt } from './topicWatchEvidence.ts';
-import { discoverTopicCandidates, searchTopicPublicSources, topicAiProvider, type TopicSearchInput } from './topicWatchDiscovery.ts';
+import type { TopicSearchInput } from './topicWatchDiscovery.ts';
+import { discoverTopicCandidatesFromAllSources } from './topicWatchDiscoveryRouter.ts';
+import { readConnectedTopicSource } from './topicWatchConnectors.ts';
 import { readPublicSource } from './readPublicSource.ts';
 import { hasTopicTextConfiguration } from './gemini.ts';
+import { topicAiProvider } from './topicWatchDiscovery.ts';
 import { buildTopicDailyAnalysis, generateTopicAnalysis, type TopicAnalysisGenerator } from './topicWatchAnalysis.ts';
 import { foldTopicText } from './topicWatchText.ts';
 import { resolveGroundingRedirect } from './autoCrawler.ts';
@@ -55,9 +58,10 @@ export async function topicWatchAvailability(): Promise<TopicAvailability> {
 export function topicWorkerDependencies(repo: TopicWatchRepository, isPeopleCrawlActive: () => Promise<boolean>): TopicWorkerDeps {
   return {
     repo, isPeopleCrawlActive, now: () => new Date(),
-    discover: input => discoverTopicCandidates(input, searchTopicPublicSources),
+    discover: input => discoverTopicCandidatesFromAllSources(input),
     verify: (candidate, scope) => verifyTopicCandidate(candidate, scope, {
-      resolve: resolveGroundingRedirect, read: url => readPublicSource(url, { topicWatch: true }),
+      resolve: resolveGroundingRedirect,
+      read: async (url, cited) => await readConnectedTopicSource(url, cited) ?? readPublicSource(url, { topicWatch: true }),
     }),
     classify: classifyTopicOpinions,
     analysis: { repo, generate: generateTopicAnalysis },
