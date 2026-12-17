@@ -65,6 +65,7 @@ export async function ensureTopicWatchSchema(pool: Pool): Promise<void> {
       );
       CREATE TABLE IF NOT EXISTS topic_watch_candidates (
         id uuid PRIMARY KEY, topic_id uuid NOT NULL REFERENCES topic_subscriptions(id) ON DELETE CASCADE,
+        run_id uuid REFERENCES topic_watch_runs(id) ON DELETE SET NULL,
         rule_key text NOT NULL, trigger text NOT NULL, source_kind text NOT NULL,
         window_from text NOT NULL, window_to text NOT NULL, candidate_key text NOT NULL,
         url text NOT NULL, domain text NOT NULL, quote text NOT NULL, speaker text NOT NULL, date_hint text,
@@ -75,6 +76,17 @@ export async function ensureTopicWatchSchema(pool: Pool): Promise<void> {
       );
       CREATE INDEX IF NOT EXISTS topic_watch_candidates_due_idx
         ON topic_watch_candidates (state, next_attempt_at, created_at);
+      ALTER TABLE topic_watch_candidates ADD COLUMN IF NOT EXISTS run_id uuid REFERENCES topic_watch_runs(id) ON DELETE SET NULL;
+      UPDATE topic_watch_candidates c SET run_id = (
+        SELECT r.id FROM topic_watch_runs r
+        WHERE r.topic_id=c.topic_id AND r.rule_key=c.rule_key AND r.first_started_at<=c.created_at
+        ORDER BY r.first_started_at DESC, r.id DESC LIMIT 1
+      ) WHERE c.run_id IS NULL AND EXISTS (
+        SELECT 1 FROM topic_watch_runs r
+        WHERE r.topic_id=c.topic_id AND r.rule_key=c.rule_key AND r.first_started_at<=c.created_at
+      );
+      CREATE INDEX IF NOT EXISTS topic_watch_candidates_run_state_idx
+        ON topic_watch_candidates (run_id, state);
       CREATE TABLE IF NOT EXISTS topic_watch_candidate_attempts (
         id uuid PRIMARY KEY, candidate_id uuid REFERENCES topic_watch_candidates(id) ON DELETE SET NULL,
         domain text NOT NULL, source_kind text NOT NULL, outcome text NOT NULL, domain_outcome text NOT NULL,

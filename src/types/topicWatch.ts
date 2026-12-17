@@ -100,7 +100,7 @@ export interface TopicSyncRun {
   coverage: (TopicSourceWindow & Pick<TopicSourceResult, 'status' | 'searched' | 'reasons'>)[];
 }
 export interface TopicSyncSummary {
-  state: TopicRunResult | 'waiting_first' | 'waiting_daily' | 'running' | 'paused';
+  state: TopicRunResult | 'waiting_first' | 'waiting_daily' | 'running' | 'verifying' | 'paused';
   lastCompletedAt: string | null; latest: TopicSyncRun | null; waitReason: TopicFailureReason | null;
   pendingCandidates?: number;
 }

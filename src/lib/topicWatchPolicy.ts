@@ -1,4 +1,4 @@
-import type { TopicRunResult, TopicSourceCheckpoint, TopicSourceKind, TopicSourceResult, TopicTrigger } from '../types/topicWatch.ts';
+import type { TopicCandidateState, TopicRunResult, TopicSourceCheckpoint, TopicSourceKind, TopicSourceResult, TopicSyncSummary, TopicTrigger } from '../types/topicWatch.ts';
 import { beijingDayBounds, publicationDate } from './publicationWindow.ts';
 
 export const TOPIC_DAILY_BUDGET = 10;
@@ -36,6 +36,26 @@ export function summarizeTopicCoverage(rows: Pick<TopicSourceResult, 'kind' | 's
   if (REQUIRED_TOPIC_KINDS.every(kind => searchable.some(row => row.kind === kind && row.searched)) &&
       searchable.every(row => row.searched && !row.needsRetry)) return 'completed';
   return searchable.some(row => row.searched) ? 'partial' : 'failed';
+}
+
+export function applyTopicCandidateOutcome(
+  coverage: readonly TopicSourceCheckpoint[],
+  candidate: { source_kind: TopicSourceKind; window_from: string; window_to: string },
+  state: TopicCandidateState,
+  inserted: number,
+): TopicSourceCheckpoint[] {
+  if (state !== 'verified' && state !== 'rejected' && state !== 'restricted') return [...coverage];
+  return coverage.map(source => {
+    if (source.kind !== candidate.source_kind || source.from !== candidate.window_from || source.to !== candidate.window_to) return source;
+    if (state === 'verified') {
+      return inserted > 0 ? { ...source, inserted: source.inserted + 1 } : { ...source, duplicates: source.duplicates + 1 };
+    }
+    return { ...source, blocked: source.blocked + 1 };
+  });
+}
+
+export function topicSyncProgressState(state: TopicSyncSummary['state'], pendingCandidates: number): TopicSyncSummary['state'] {
+  return state === 'completed' && pendingCandidates > 0 ? 'verifying' : state;
 }
 
 export function optionalTopicKinds(value: string | undefined): TopicSourceKind[] {

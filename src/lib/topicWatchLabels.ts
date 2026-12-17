@@ -7,7 +7,7 @@ export const topicCoverageLabel: Record<TopicCoverageStatus, string> = {
   pending: '待检索', searched: '已检索', search_failed: '检索失败', unavailable: '未接入', read_limited: '原文读取或核验受限', deferred: '已延后',
 };
 export const topicSyncLabel: Record<TopicSyncSummary['state'] | 'cancelled', string> = {
-  waiting_first: '等待首采', waiting_daily: '等待日更', running: '采集中', completed: '已完成', partial: '部分完成', failed: '失败', paused: '暂停', cancelled: '已中断',
+  waiting_first: '等待首采', waiting_daily: '等待日更', running: '采集中', verifying: '核验原文中', completed: '已完成', partial: '部分完成', failed: '失败', paused: '暂停', cancelled: '已中断',
 };
 export const topicFailureLabel: Partial<Record<TopicFailureReason, string>> = {
   search_failed: '未能完成联网检索', budget: '本日话题采集额度已用完，将继续排队',

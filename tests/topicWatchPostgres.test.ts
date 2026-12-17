@@ -385,6 +385,80 @@ test('failed analysis preserves a prior snapshot, evidence access and a distinct
   });
 });
 
+test('queued verification updates the discovering run and clears the verifying state', { skip: !dbUrl }, async () => {
+  await withIsolatedSchema(async (pool, repo) => {
+    const now = new Date();
+    const day = publicationDate(now);
+    const topic = await repo.addTopic('A', privateTopic('比特币发展'));
+    const first = (await repo.claimTopicWork(now))!;
+    const candidates = ['verified', 'duplicate', 'rejected'].map(name => ({
+      url: `https://example.com/${name}`, speaker: 'Fixture Author',
+      quote: `Bitcoin adoption depends on reliable custody (${name}).`,
+    }));
+    await repo.recordTopicSource(first, {
+      ...source('official', true), discovered: candidates.length, candidates,
+    });
+    await repo.recordTopicSource(first, source('media', true));
+    assert.deepEqual(
+      (await pool.query<{ run_id: string }>('SELECT run_id FROM topic_watch_candidates')).rows.map(row => row.run_id),
+      candidates.map(() => first.runId),
+    );
+    assert.equal(await repo.finishTopicWork(first, now), true);
+
+    let progress = (await repo.getTopicDay('A', topic.id, day))!;
+    assert.equal(progress.sync.state, 'verifying');
+    assert.equal(progress.sync.pendingCandidates, 3);
+    assert.equal(progress.sync.latest?.inserted, 0);
+
+    const work = (await repo.claimTopicCandidateWork(now))!;
+    const byUrl = new Map(work.candidates.map(candidate => [candidate.url, candidate]));
+    const verified = byUrl.get('https://example.com/verified')!;
+    assert.deepEqual(await repo.completeTopicCandidate(work, verified.id, {
+      state: 'verified', domainOutcome: 'accessible',
+      evidence: { ...original('candidate-verified', day), canonicalUrl: verified.url },
+    }), { accepted: true, inserted: 1 });
+    progress = (await repo.getTopicDay('A', topic.id, day))!;
+    assert.equal(progress.sync.latest?.inserted, 1);
+    assert.equal(progress.sync.pendingCandidates, 2);
+
+    const duplicate = byUrl.get('https://example.com/duplicate')!;
+    assert.deepEqual(await repo.completeTopicCandidate(work, duplicate.id, {
+      state: 'verified', domainOutcome: 'accessible',
+      evidence: { ...original('candidate-verified', day), canonicalUrl: duplicate.url },
+    }), { accepted: true, inserted: 0 });
+    progress = (await repo.getTopicDay('A', topic.id, day))!;
+    assert.equal(progress.sync.latest?.duplicates, 1);
+    assert.equal(progress.sync.pendingCandidates, 1);
+
+    const rejected = byUrl.get('https://example.com/rejected')!;
+    assert.deepEqual(await repo.completeTopicCandidate(work, rejected.id, {
+      state: 'rejected', reason: 'not_relevant', domainOutcome: 'accessible',
+    }), { accepted: true, inserted: 0 });
+    await repo.releaseTopicCandidateWork(work);
+    progress = (await repo.getTopicDay('A', topic.id, day))!;
+    assert.equal(progress.sync.state, 'completed');
+    assert.equal(progress.sync.pendingCandidates, 0);
+    assert.equal(progress.sync.latest?.blocked, 1);
+  });
+});
+
+test('schema upgrade links pre-existing candidates to the run that created them', { skip: !dbUrl }, async () => {
+  await withIsolatedSchema(async (pool, repo) => {
+    const now = new Date();
+    await repo.addTopic('A', privateTopic('比特币发展'));
+    const first = (await repo.claimTopicWork(now))!;
+    await repo.recordTopicSource(first, {
+      ...source('official', true), discovered: 1, candidates: [{
+        url: 'https://example.com/legacy', speaker: 'Fixture Author',
+        quote: 'Bitcoin adoption depends on reliable custody.',
+      }],
+    });
+    await pool.query('ALTER TABLE topic_watch_candidates DROP COLUMN run_id');
+    await new TopicWatchRepository(pool).ensureReady();
+    assert.equal((await pool.query<{ run_id: string }>('SELECT run_id FROM topic_watch_candidates')).rows[0].run_id, first.runId);
+  });
+});
+
 test('source search completion queues candidate reads, retries them without search quota, and circuits restricted domains', { skip: !dbUrl }, async () => {
   await withIsolatedSchema(async (pool, repo) => {
     const now = new Date();

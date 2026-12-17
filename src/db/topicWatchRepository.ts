@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import type { TopicAnalysisEvidence, TopicAnalysisInput, TopicCandidate, TopicCandidateCompletion, TopicCandidateState, TopicCandidateWork, TopicConfig, TopicCoverageStatus, TopicDailyAnalysis, TopicDayResponse, TopicEntryCard, TopicEntryRef, TopicEvidence, TopicFailureReason, TopicFeedPage, TopicFeedQuery, TopicInput, TopicOpsAttempt, TopicOpsPage, TopicOpsStats, TopicPatch, TopicPerspectivePlan, TopicPerspectiveRange, TopicQueuedCandidate, TopicSourceCheckpoint, TopicSourceKind, TopicSourceResult, TopicSubscription, TopicSyncRun, TopicSyncSummary, TopicTrigger, TopicWork } from '../types/topicWatch.ts';
 import { beijingDayBounds, publicationDate } from '../lib/publicationWindow.ts';
-import { activateUnavailableTopicSources, optionalTopicKinds, planTopicWindow, REQUIRED_TOPIC_KINDS, scheduledTopicDayReady, shiftTopicDay, summarizeTopicCoverage, TOPIC_ANALYSIS_ATTEMPTS, TOPIC_CANDIDATE_ATTEMPTS, TOPIC_CANDIDATE_RETRY_MS, TOPIC_DAILY_BUDGET, TOPIC_LEASE_MS, TOPIC_OPS_PAGE_SIZE, TOPIC_RETRY_MS, TOPIC_SOURCE_KINDS } from '../lib/topicWatchPolicy.ts';
+import { activateUnavailableTopicSources, applyTopicCandidateOutcome, optionalTopicKinds, planTopicWindow, REQUIRED_TOPIC_KINDS, scheduledTopicDayReady, shiftTopicDay, summarizeTopicCoverage, TOPIC_ANALYSIS_ATTEMPTS, TOPIC_CANDIDATE_ATTEMPTS, TOPIC_CANDIDATE_RETRY_MS, TOPIC_DAILY_BUDGET, TOPIC_LEASE_MS, TOPIC_OPS_PAGE_SIZE, TOPIC_RETRY_MS, TOPIC_SOURCE_KINDS, topicSyncProgressState } from '../lib/topicWatchPolicy.ts';
 import { foldTopicText } from '../lib/topicWatchText.ts';
 import { publicCrawlCitationUrl } from '../lib/sourceEvidence.ts';
 import { ensureTopicWatchSchema, topicTransaction } from './topicWatchMigrations.ts';
@@ -40,7 +40,7 @@ interface WorkRunRow {
 }
 
 interface CandidateRow {
-  id: string; topic_id: string; rule_key: string; trigger: TopicTrigger; source_kind: TopicSourceKind;
+  id: string; topic_id: string; run_id: string | null; rule_key: string; trigger: TopicTrigger; source_kind: TopicSourceKind;
   window_from: string; window_to: string; url: string; quote: string; speaker: string; date_hint: string | null;
   domain: string; state: TopicCandidateState; attempts: number; lease_token: string | null;
   lease_until: Date | null;
@@ -396,6 +396,7 @@ export class TopicWatchRepository {
     let state: TopicSyncSummary['state'] = row.has_run ? 'waiting_daily' : 'waiting_first';
     if (!row.enabled) state = 'paused';
     else if (latest?.day === day && row.run_version === row.version && latest.status !== 'cancelled') state = latest.status;
+    if (row.enabled) state = topicSyncProgressState(state, row.pending_candidates);
     let waitReason: TopicSyncSummary['waitReason'] = null;
     if (day === today && (state === 'waiting_first' || (state === 'waiting_daily' && scheduledTopicDayReady(now)))) {
       if (row.attempts_used >= TOPIC_DAILY_BUDGET) waitReason = 'budget';
@@ -606,18 +607,18 @@ export class TopicWatchRepository {
         const domain = url ? candidateDomain(url) : '';
         if (!url || url.length > 2048 || quote.length < 10 || quote.length > 500 || speaker.length < 2 || speaker.length > 100 || !domain) continue;
         await client.query(`INSERT INTO topic_watch_candidates
-          (id, topic_id, rule_key, trigger, source_kind, window_from, window_to, candidate_key, url, domain,
+          (id, topic_id, run_id, rule_key, trigger, source_kind, window_from, window_to, candidate_key, url, domain,
            quote, speaker, date_hint, state, created_at, updated_at)
-          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'pending',$14,$14)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'pending',$15,$15)
           ON CONFLICT(topic_id, candidate_key) DO UPDATE SET
-            trigger=EXCLUDED.trigger, source_kind=EXCLUDED.source_kind, window_from=EXCLUDED.window_from,
+            run_id=EXCLUDED.run_id, trigger=EXCLUDED.trigger, source_kind=EXCLUDED.source_kind, window_from=EXCLUDED.window_from,
             window_to=EXCLUDED.window_to, date_hint=EXCLUDED.date_hint, state='pending', attempts=0,
             next_attempt_at=NULL, last_reason=NULL, lease_token=NULL, lease_until=NULL,
             updated_at=EXCLUDED.updated_at, finished_at=NULL
           WHERE topic_watch_candidates.state IN ('rejected','restricted')
             AND topic_watch_candidates.finished_at IS NOT NULL
             AND topic_watch_candidates.updated_at < EXCLUDED.updated_at - interval '1 hour'`, [
-          randomUUID(), work.id, work.ruleKey, work.trigger, result.kind, old.from, old.to,
+          randomUUID(), work.id, work.runId, work.ruleKey, work.trigger, result.kind, old.from, old.to,
           candidateKey({ url, quote, speaker }), url, domain, quote, speaker, candidate.dateHint ?? null, timestamp,
         ]);
       }
@@ -708,6 +709,20 @@ export class TopicWatchRepository {
         if (inserted) await client.query(`INSERT INTO topic_watch_analyses (topic_id, rule_key, day, state, attempts)
           VALUES ($1,$2,$3,'waiting',0) ON CONFLICT (topic_id,rule_key,day) DO UPDATE SET state='waiting', attempts=0`,
         [work.id, work.ruleKey, actualDay]);
+      }
+      if (candidate.run_id && state !== 'retrying') {
+        const run = (await client.query<{ coverage: TopicSourceCheckpoint[] }>(
+          'SELECT coverage FROM topic_watch_runs WHERE id=$1 AND topic_id=$2 AND rule_key=$3 FOR UPDATE',
+          [candidate.run_id, work.id, work.ruleKey],
+        )).rows[0];
+        if (run) {
+          const coverage = applyTopicCandidateOutcome(run.coverage, candidate, state, inserted);
+          if (coverage.some((source, index) => source !== run.coverage[index])) {
+            await client.query('UPDATE topic_watch_runs SET coverage=$2::jsonb WHERE id=$1', [
+              candidate.run_id, JSON.stringify(coverage),
+            ]);
+          }
+        }
       }
       return { accepted: true, inserted };
     });

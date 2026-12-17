@@ -1,6 +1,6 @@
 import type { TopicAvailability, TopicDailyAnalysisStatus, TopicSyncSummary } from '../types/topicWatch.ts';
 
-const activeSyncStates = new Set<TopicSyncSummary['state']>(['waiting_first', 'waiting_daily', 'running', 'partial', 'failed']);
+const activeSyncStates = new Set<TopicSyncSummary['state']>(['waiting_first', 'waiting_daily', 'running', 'verifying', 'partial', 'failed']);
 
 export function shouldPollTopicStatus(input: {
   availability?: TopicAvailability;
@@ -12,5 +12,6 @@ export function shouldPollTopicStatus(input: {
 }): boolean {
   return input.availability === 'ready' && input.topicEnabled && input.currentDay &&
     (input.section === 'pool' || input.section === 'analysis') &&
-    (!input.sync || activeSyncStates.has(input.sync.state) || input.analysis?.retryPending === true);
+    (!input.sync || activeSyncStates.has(input.sync.state) || (input.sync.pendingCandidates ?? 0) > 0
+      || input.analysis?.retryPending === true);
 }

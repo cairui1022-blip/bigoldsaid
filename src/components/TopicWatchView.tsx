@@ -69,22 +69,45 @@ function EvidenceContent({ item }: { item: TopicEntryCard }) {
 
 function TopicSync({ sync, available }: { sync: TopicSyncSummary; available: boolean }) {
   const latest = sync.latest;
+  const pending = sync.pendingCandidates ?? 0;
+  const activeSources = latest?.coverage.filter(source => source.status !== 'unavailable').length ?? 0;
+  const checkedSources = latest?.coverage.filter(source => source.status !== 'pending' && source.status !== 'unavailable').length ?? 0;
+  const live = available && (pending > 0 || ['waiting_first', 'waiting_daily', 'running', 'verifying', 'partial', 'failed'].includes(sync.state));
   return <section aria-label="话题同步状态" className={`${surface} space-y-2 p-4`}>
-    <div className="flex flex-wrap items-center justify-between gap-2"><h2 className="text-sm font-semibold">同步状态</h2><span className={quiet}>{!available && ['waiting_first', 'waiting_daily', 'running'].includes(sync.state) ? '自动采集不可用' : topicSyncLabel[sync.state]}</span></div>
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <h2 className="text-sm font-semibold">同步状态</h2>
+      <div className="flex flex-wrap items-center gap-2">
+        {live && <span className={quiet}>每 30 秒自动更新</span>}
+        <span role="status" className={quiet}>{!available && ['waiting_first', 'waiting_daily', 'running', 'verifying'].includes(sync.state) ? '自动采集不可用' : topicSyncLabel[sync.state]}</span>
+      </div>
+    </div>
     {available && sync.waitReason && <p className={quiet}>{topicFailureLabel[sync.waitReason]}</p>}
-    <p className={quiet}>上次完整同步：{sync.lastCompletedAt ? `${topicTime(sync.lastCompletedAt)}（北京时间）` : '尚无'}</p>
-    {latest && <details open={latest.status === 'partial' || latest.status === 'failed' ? true : undefined} className="text-sm">
-      <summary className="cursor-pointer">{latest.day} · <span>发现 {latest.discovered} 条候选</span> · 已核验入池 {latest.inserted} 条{(sync.pendingCandidates ?? 0) > 0 && ` · 待读取 ${sync.pendingCandidates} 条`}</summary>
-      {(sync.pendingCandidates ?? 0) > 0 && <p className={quiet}>原文仍在后台分批读取与核验，通过后会进入关注池。</p>}
-      <ul className={`mt-2 space-y-2 ${quiet}`}>
-        {latest.coverage.map(source => <li key={source.kind}>
-          <span>{topicSourceLabel[source.kind]}：{topicCoverageLabel[source.status]}</span>
-          {source.status !== 'unavailable' && <span>（{source.from} 至 {source.to}）</span>}
-          {source.gap && source.status !== 'unavailable' && <p>回溯上限之外未补采：{source.gap.from} 至 {source.gap.to}</p>}
-          {Object.entries(source.reasons).map(([key, total]) => <p key={key}>{topicFailureLabel[key as keyof typeof topicFailureLabel] ?? '信源受限'}：{total}</p>)}
-        </li>)}
-      </ul>
-    </details>}
+    <p className={quiet}>上次检索完成：{sync.lastCompletedAt ? `${topicTime(sync.lastCompletedAt)}（北京时间）` : '尚无'}</p>
+    {latest && <>
+      <div aria-live="polite" className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+        <div className="rounded-lg bg-slate-50 p-3 dark:bg-slate-800/70"><div className="text-xl font-semibold">{latest.discovered}</div><div className={quiet}>本轮发现候选</div></div>
+        <div className="rounded-lg bg-slate-50 p-3 dark:bg-slate-800/70"><div className="text-xl font-semibold">{latest.inserted}</div><div className={quiet}>已核验入池</div></div>
+        <div className="rounded-lg bg-slate-50 p-3 dark:bg-slate-800/70"><div className="text-xl font-semibold">{pending}</div><div className={quiet}>当前待核验</div></div>
+        <div className="rounded-lg bg-slate-50 p-3 dark:bg-slate-800/70"><div className="text-xl font-semibold">{checkedSources}/{activeSources}</div><div className={quiet}>信源已检查</div></div>
+      </div>
+      {pending > 0 && <p className={quiet}>原文仍在后台分批读取与核验；暂时不可读的会自动重试，通过后逐条进入关注池。</p>}
+      {(latest.duplicates > 0 || latest.blocked > 0) && <p className={quiet}>
+        {latest.duplicates > 0 && `重复未再次入池 ${latest.duplicates} 条`}
+        {latest.duplicates > 0 && latest.blocked > 0 && ' · '}
+        {latest.blocked > 0 && `未通过或原文受限 ${latest.blocked} 条`}
+      </p>}
+      <details open={['running', 'verifying', 'partial', 'failed'].includes(sync.state) ? true : undefined} className="text-sm">
+        <summary className="cursor-pointer">{latest.day} · 查看信源明细</summary>
+        <ul className={`mt-2 space-y-2 ${quiet}`}>
+          {latest.coverage.map(source => <li key={source.kind}>
+            <span>{topicSourceLabel[source.kind]}：{topicCoverageLabel[source.status]}</span>
+            {source.status !== 'unavailable' && <span>（{source.from} 至 {source.to}）</span>}
+            {source.gap && source.status !== 'unavailable' && <p>回溯上限之外未补采：{source.gap.from} 至 {source.gap.to}</p>}
+            {Object.entries(source.reasons).map(([key, total]) => <p key={key}>{topicFailureLabel[key as keyof typeof topicFailureLabel] ?? '信源受限'}：{total}</p>)}
+          </li>)}
+        </ul>
+      </details>
+    </>}
   </section>;
 }
 
@@ -238,7 +261,7 @@ function TopicFollow() {
   }
   const formTopic = form && 'topic' in form ? form.topic : undefined;
   const firstAdd = !topics.length && !!config?.data;
-  const noResults = scope === 'unread' ? '没有未读观点。' : availability === 'ready' && scope === 'today' && topicId && sync?.state === 'completed'
+  const noResults = scope === 'unread' ? '没有未读观点。' : availability === 'ready' && scope === 'today' && topicId && sync?.state === 'completed' && (sync.pendingCandidates ?? 0) === 0
     ? '本轮无已核验新增。' : scope === 'today' ? '今天尚未收到已核验观点。可选择话题查看同步状态。' : '暂无已核验的历史观点。';
   const analysisWaitingText = availability !== 'ready'
     ? '自动搜源与总结当前不可用，已核验观点仍可阅读。'
@@ -248,13 +271,15 @@ function TopicFollow() {
         ? '话题已暂停；恢复后会继续公开搜源并生成总结结论。'
         : sync?.state === 'running'
         ? '正在公开搜源、核验原话并整理总结；完成后会自动更新此页。'
-        : sync?.state === 'completed'
-          ? analysis?.retryPending ? '搜源已完成，正在整理总结结论。' : '搜源已完成；本轮总结暂未生成。'
-          : sync && ['partial', 'failed'].includes(sync.state)
-            ? analysis?.retryPending ? '本轮搜源尚未完成，系统会自动补采并继续生成总结。' : '本轮搜源尚未完成，已核验观点仍可在关注池阅读。'
-            : sync?.state === 'waiting_daily'
-              ? '下一次公开搜源已进入队列，完成后会自动输出新的总结结论。'
-              : '首轮公开搜源已进入队列，开始后会自动完成核验并在此输出总结结论。';
+        : sync?.state === 'verifying'
+          ? '公开搜源已完成，正在后台读取原文并核验观点；逐条核验结果会自动进入关注池并更新本页。'
+          : sync?.state === 'completed'
+            ? analysis?.retryPending ? '搜源已完成，正在整理总结结论。' : '搜源已完成；本轮总结暂未生成。'
+            : sync && ['partial', 'failed'].includes(sync.state)
+              ? analysis?.retryPending ? '本轮搜源尚未完成，系统会自动补采并继续生成总结。' : '本轮搜源尚未完成，已核验观点仍可在关注池阅读。'
+              : sync?.state === 'waiting_daily'
+                ? '下一次公开搜源已进入队列，完成后会自动输出新的总结结论。'
+                : '首轮公开搜源已进入队列，开始后会自动完成核验并在此输出总结结论。';
   return <div className="space-y-4">
     <div className="flex flex-wrap gap-2">
       <button className={primary} disabled={!config?.data || busy || topics.length >= 5} onClick={() => openForm({ kind: 'create' })}>新增话题</button>
