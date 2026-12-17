@@ -1,6 +1,7 @@
 import { load } from 'cheerio';
 import { z } from 'zod';
 import type { TopicCandidate, TopicInput, TopicSourceKind } from '../types/topicWatch.ts';
+import { agentReachConfigured, invokeAgentReach, type AgentReachInvoke, type AgentReachItem, type AgentReachResponse } from './agentReachBridge.ts';
 import { beijingDayBounds, publicationDate } from './publicationWindow.ts';
 import { readPublicSource, readPublicText } from './readPublicSource.ts';
 import { isXPostUrl, publicCrawlCitationUrl, sourceKey } from './sourceEvidence.ts';
@@ -339,6 +340,164 @@ async function discoverLemmy(input: Pick<TopicInput, 'query' | 'aliases'> & { fr
   return { searched: true, candidates: dedupeCandidates(candidates).slice(0, 6) };
 }
 
+interface AgentReachSocialTarget {
+  channel: 'github' | 'v2ex';
+  url: string;
+  kind: 'issue' | 'pull' | 'topic';
+  identity: string;
+}
+
+interface AgentReachSocialEntry {
+  author: string;
+  date: Date;
+  body: string;
+  url: string;
+  title: string;
+}
+
+function agentReachSocialTarget(value: string | undefined): AgentReachSocialTarget | null {
+  const url = publicCrawlCitationUrl(value);
+  if (!url) return null;
+  const host = url.hostname.toLowerCase();
+  if (host === 'github.com' || host === 'www.github.com') {
+    const match = url.pathname.match(/^\/([\w.-]+)\/([\w.-]+)\/(issues|pull)\/(\d{1,20})\/?$/u);
+    if (!match) return null;
+    const [, owner, repo, type, number] = match;
+    return {
+      channel: 'github', kind: type === 'pull' ? 'pull' : 'issue', identity: `${owner!.toLowerCase()}/${repo!.toLowerCase()}#${number}`,
+      url: `https://github.com/${owner}/${repo}/${type}/${number}`,
+    };
+  }
+  if (host === 'v2ex.com' || host === 'www.v2ex.com') {
+    const match = url.pathname.match(/^\/t\/(\d{1,20})\/?$/u);
+    if (!match) return null;
+    return { channel: 'v2ex', kind: 'topic', identity: match[1]!, url: `https://www.v2ex.com/t/${match[1]}` };
+  }
+  return null;
+}
+
+function agentReachDate(value: string | number | undefined): Date | null {
+  if (value === undefined) return null;
+  const date = typeof value === 'number' ? new Date(value * 1000) : new Date(value);
+  return Number.isFinite(date.getTime()) ? date : null;
+}
+
+function githubIssueBody(item: AgentReachItem) {
+  const text = item.text ?? '';
+  // Agent-Reach appends comments as "\n@author: body" but the normalized item
+  // does not retain per-comment timestamps. Keep only the issue/PR body whose
+  // author and creation time are unambiguous.
+  const comment = text.search(/\n@[^:\n]{1,100}:\s/u);
+  return (comment >= 0 ? text.slice(0, comment) : text).trim();
+}
+
+function agentReachEntries(target: AgentReachSocialTarget, item: AgentReachItem): AgentReachSocialEntry[] {
+  if (target.channel === 'github') {
+    const returned = agentReachSocialTarget(item.url);
+    const date = agentReachDate(item.publishedAt);
+    const author = item.author?.trim();
+    const body = githubIssueBody(item);
+    if (!returned || returned.channel !== 'github' || returned.identity !== target.identity || !date || !author || !body) return [];
+    return [{
+      author, date, body, url: target.url,
+      title: `${target.kind === 'pull' ? 'GitHub PR' : 'GitHub Issue'} · ${(item.title ?? target.identity).slice(0, 180)}`,
+    }];
+  }
+  const raw = item.raw;
+  if (!raw || (raw.topic.id !== undefined && String(raw.topic.id) !== target.identity)) return [];
+  const entries: AgentReachSocialEntry[] = [];
+  const topicAuthor = raw.topic.member?.username?.trim() || item.author?.trim();
+  const topicDate = agentReachDate(raw.topic.created) ?? agentReachDate(item.publishedAt);
+  const topicBody = [raw.topic.content, item.title].map(value => value?.trim()).filter(Boolean).join('\n');
+  if (topicAuthor && topicDate && topicBody) {
+    entries.push({ author: topicAuthor, date: topicDate, body: topicBody, url: target.url,
+      title: `V2EX · ${(item.title ?? `topic #${target.identity}`).slice(0, 220)}` });
+  }
+  for (const reply of raw.replies.slice(0, 60)) {
+    const author = reply.member?.username?.trim();
+    const date = agentReachDate(reply.created);
+    const body = reply.content?.trim();
+    if (author && date && body) {
+      entries.push({ author, date, body, url: target.url,
+        title: `V2EX · ${(item.title ?? `topic #${target.identity}`).slice(0, 220)}` });
+    }
+  }
+  return entries;
+}
+
+function selectAgentReachEntry(entries: AgentReachSocialEntry[], candidate?: TopicCandidate) {
+  if (!candidate) return entries[0];
+  const speaker = foldTopicText(candidate.speaker), quote = foldTopicText(candidate.quote);
+  return entries.find(entry => foldTopicText(entry.author) === speaker &&
+    foldTopicText(entry.body).includes(quote) &&
+    (!candidate.dateHint || publicationDate(entry.date) === candidate.dateHint)) ??
+    entries.find(entry => foldTopicText(entry.author) === speaker && foldTopicText(entry.body).includes(quote));
+}
+
+async function readAgentReachSocialSource(target: AgentReachSocialTarget, candidate?: TopicCandidate, invoke: AgentReachInvoke = invokeAgentReach): Promise<ConnectedTopicRead> {
+  let response: AgentReachResponse;
+  try { response = await invoke({ channel: target.channel, action: 'read', target: target.url, timeoutMs: 15_000 }); }
+  catch (error) { fail(error); }
+  const entries = response.items.slice(0, 1).flatMap(item => agentReachEntries(target, item));
+  const selected = selectAgentReachEntry(entries, candidate);
+  if (!selected) throw new ConnectorError('empty_content');
+  return {
+    sourceTitle: selected.title,
+    rawText: labeledLines(selected.author, htmlText(selected.body)).slice(0, 40_000),
+    verifiedPublishedAt: publicationDate(selected.date),
+    sourcePublishedAt: selected.date.toISOString(),
+    finalUrl: selected.url,
+    topicSourceKind: 'social',
+  };
+}
+
+/** Discover exact GitHub / V2EX threads with Agent-Reach, then derive quotes only from source reads. */
+export async function discoverAgentReachSocialCandidates(
+  input: Pick<TopicInput, 'query' | 'aliases'> & { from: string; to: string },
+  invoke: AgentReachInvoke = invokeAgentReach,
+): Promise<ConnectedDiscovery> {
+  if (invoke === invokeAgentReach && !agentReachConfigured()) return { searched: false, candidates: [] };
+  const terms = topicConnectorTerms(input.query, input.aliases);
+  const start = beijingDayBounds(input.from).start.getTime(), end = beijingDayBounds(input.to).end.getTime();
+  const subject = terms.slice(0, 4).join(' ');
+  const searches = await Promise.allSettled([
+    invoke({ channel: 'web', action: 'search', limit: 6, timeoutMs: 15_000,
+      query: `${subject} site:github.com issue discussion` }),
+    invoke({ channel: 'web', action: 'search', limit: 6, timeoutMs: 15_000,
+      query: `${subject} site:v2ex.com/t discussion` }),
+  ]);
+  const successful = searches.filter((result): result is PromiseFulfilledResult<AgentReachResponse> => result.status === 'fulfilled');
+  if (!successful.length) return { searched: false, candidates: [] };
+
+  const targets: AgentReachSocialTarget[] = [];
+  const seen = new Set<string>();
+  let github = 0, v2ex = 0;
+  for (const item of successful.flatMap(result => result.value.items)) {
+    const target = agentReachSocialTarget(item.url);
+    if (!target || seen.has(`${target.channel}:${target.identity}`)) continue;
+    const indexedDate = agentReachDate(item.publishedAt);
+    if (indexedDate && (indexedDate.getTime() < start || indexedDate.getTime() >= end)) continue;
+    if (target.channel === 'github' && github >= 2) continue;
+    if (target.channel === 'v2ex' && v2ex >= 1) continue;
+    seen.add(`${target.channel}:${target.identity}`);
+    targets.push(target);
+    if (target.channel === 'github') github++; else v2ex++;
+    if (targets.length >= 3) break;
+  }
+  if (!targets.length) return { searched: true, candidates: [] };
+
+  const loaded = await Promise.allSettled(targets.map(async target => {
+    const response = await invoke({ channel: target.channel, action: 'read', target: target.url, timeoutMs: 15_000 });
+    return response.items.slice(0, 1).flatMap(item => agentReachEntries(target, item));
+  }));
+  const candidates = loaded.flatMap(result => result.status === 'fulfilled' ? result.value : []).flatMap(entry => {
+    if (entry.date.getTime() < start || entry.date.getTime() >= end) return [];
+    const candidate = datedCandidate(entry.url, entry.author, htmlText(entry.body), entry.date, terms);
+    return candidate ? [candidate] : [];
+  });
+  return { searched: true, candidates: dedupeCandidates(candidates, 6) };
+}
+
 async function discoverXFromPublicDiscussions(input: Pick<TopicInput, 'query' | 'aliases'> & { from: string; to: string }): Promise<ConnectedDiscovery> {
   const terms = topicConnectorTerms(input.query, input.aliases);
   const start = beijingDayBounds(input.from).start.getTime(), end = beijingDayBounds(input.to).end.getTime();
@@ -385,7 +544,7 @@ async function discoverXFromPublicDiscussions(input: Pick<TopicInput, 'query' | 
 }
 
 async function discoverSocial(input: Pick<TopicInput, 'query' | 'aliases'> & { from: string; to: string }): Promise<ConnectedDiscovery> {
-  const results = await Promise.allSettled([discoverHackerNews(input), discoverLemmy(input)]);
+  const results = await Promise.allSettled([discoverHackerNews(input), discoverLemmy(input), discoverAgentReachSocialCandidates(input)]);
   const successes = results.filter((item): item is PromiseFulfilledResult<ConnectedDiscovery> => item.status === 'fulfilled' && item.value.searched);
   if (!successes.length) throw new ConnectorError('network');
   return { searched: true, candidates: dedupeCandidates(successes.flatMap(item => item.value.candidates)) };
@@ -638,8 +797,17 @@ export async function discoverConnectedTopicCandidates(input: Pick<TopicInput, '
   return { searched: false, candidates: [] };
 }
 
-export async function readConnectedTopicSource(url: URL, candidate?: TopicCandidate): Promise<ConnectedTopicRead | null> {
+export async function readConnectedTopicSource(
+  url: URL,
+  candidate?: TopicCandidate,
+  dependencies: { agentReach?: AgentReachInvoke } = {},
+): Promise<ConnectedTopicRead | null> {
   if (isXPostUrl(url.href)) return readX(url);
+  const agentReachTarget = agentReachSocialTarget(url.href);
+  if (agentReachTarget && (dependencies.agentReach || agentReachConfigured())) {
+    try { return await readAgentReachSocialSource(agentReachTarget, candidate, dependencies.agentReach); }
+    catch { return null; }
+  }
   const host = url.hostname.toLowerCase();
   if (host === 'news.ycombinator.com' && url.pathname === '/item') return readHackerNews(url);
   if (host === 'lemmy.world' && /^\/(?:comment|post)\/\d+\/?$/u.test(url.pathname)) return readLemmy(url);

@@ -1,4 +1,5 @@
 import type { TopicCandidate, TopicSourceKind } from '../types/topicWatch.ts';
+import { agentReachConfigured } from './agentReachBridge.ts';
 import { diverseTopicCandidates, discoverTopicCandidates, searchTopicPublicSources, type TopicSearchInput } from './topicWatchDiscovery.ts';
 import { discoverConnectedTopicCandidates } from './topicWatchConnectors.ts';
 import { isXPostUrl, publicCrawlCitationUrl } from './sourceEvidence.ts';
@@ -16,8 +17,12 @@ function aiCandidateAllowed(candidate: TopicCandidate, kind: TopicSourceKind) {
   }
   if (kind === 'social') {
     const host = url.hostname.toLowerCase();
+    const agentReachLink = agentReachConfigured() && (
+      ((host === 'github.com' || host === 'www.github.com') && /^\/[\w.-]+\/[\w.-]+\/(?:issues|pull)\/\d{1,20}\/?$/u.test(url.pathname))
+      || ((host === 'v2ex.com' || host === 'www.v2ex.com') && /^\/t\/\d{1,20}\/?$/u.test(url.pathname)));
     return (host === 'news.ycombinator.com' && url.pathname === '/item' && /^\d{1,20}$/u.test(url.searchParams.get('id') ?? ''))
-      || (host === 'lemmy.world' && /^\/(?:comment|post)\/\d+\/?$/u.test(url.pathname));
+      || (host === 'lemmy.world' && /^\/(?:comment|post)\/\d+\/?$/u.test(url.pathname))
+      || agentReachLink;
   }
   return true;
 }

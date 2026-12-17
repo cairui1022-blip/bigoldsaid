@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { gzipSync } from 'node:zlib';
 import {
-  discoverConnectedTopicCandidates, extractOpinionQuote, parseLabeledTranscript, parseXConnectorPayload,
+  discoverAgentReachSocialCandidates,
+  discoverConnectedTopicCandidates, extractOpinionQuote, parseLabeledTranscript, parseXConnectorPayload, readConnectedTopicSource,
 } from '../src/lib/topicWatchConnectors.ts';
+import { AgentReachError, buildAgentReachArgs, parseAgentReachEnvelope, type AgentReachInvoke } from '../src/lib/agentReachBridge.ts';
 import { publicCrawlCitationUrl } from '../src/lib/sourceEvidence.ts';
 import { discoverTopicCandidatesFromAllSources } from '../src/lib/topicWatchDiscoveryRouter.ts';
 
@@ -127,4 +129,147 @@ test('a zero-result dedicated source search may fall back only to discovery of s
     if (priorProvider === undefined) delete process.env.TOPIC_WATCH_SEARCH_PROVIDER;
     else process.env.TOPIC_WATCH_SEARCH_PROVIDER = priorProvider;
   }
+});
+
+test('Agent-Reach platforms enter AI fallback only while the Agent-Reach switch is enabled', async () => {
+  const priorEnabled = process.env.AGENT_REACH_ENABLED;
+  const priorPython = process.env.AGENT_REACH_PYTHON;
+  try {
+    delete process.env.AGENT_REACH_ENABLED;
+    delete process.env.AGENT_REACH_PYTHON;
+    const candidates = [
+      { url: 'https://github.com/acme/model/issues/42', quote: 'Bitcoin may rise this year.', speaker: 'Alice' },
+      { url: 'https://news.ycombinator.com/item?id=42', quote: 'Bitcoin may rise this year.', speaker: 'Bob' },
+    ];
+    const disabled = await discoverTopicCandidatesFromAllSources({
+      query: 'Bitcoin forecast', aliases: [], kind: 'social', from: '2026-12-17', to: '2026-12-17',
+    }, {
+      connected: async () => ({ searched: true, candidates: [] }),
+      ai: async () => ({ searched: true as const, candidates }),
+    });
+    assert.deepEqual(disabled.candidates.map(candidate => candidate.url), ['https://news.ycombinator.com/item?id=42']);
+
+    process.env.AGENT_REACH_ENABLED = '1';
+    process.env.AGENT_REACH_PYTHON = '/usr/bin/python3';
+    const enabled = await discoverTopicCandidatesFromAllSources({
+      query: 'Bitcoin forecast', aliases: [], kind: 'social', from: '2026-12-17', to: '2026-12-17',
+    }, {
+      connected: async () => ({ searched: true, candidates: [] }),
+      ai: async () => ({ searched: true as const, candidates }),
+    });
+    assert.deepEqual(enabled.candidates.map(candidate => candidate.url),
+      ['https://github.com/acme/model/issues/42', 'https://news.ycombinator.com/item?id=42']);
+  } finally {
+    if (priorEnabled === undefined) delete process.env.AGENT_REACH_ENABLED;
+    else process.env.AGENT_REACH_ENABLED = priorEnabled;
+    if (priorPython === undefined) delete process.env.AGENT_REACH_PYTHON;
+    else process.env.AGENT_REACH_PYTHON = priorPython;
+  }
+});
+
+test('Agent-Reach bridge accepts only pinned public actions and maps structured failures', () => {
+  assert.deepEqual(buildAgentReachArgs({
+    channel: 'web', action: 'search', query: '  Bitcoin\n forecast  ', limit: 99, timeoutMs: 10_000,
+  }), ['web', 'search', 'Bitcoin forecast', '--limit', '12', '--backend', 'exa', '--timeout', '9']);
+  assert.deepEqual(buildAgentReachArgs({
+    channel: 'github', action: 'read', target: 'https://github.com/acme/model/issues/42?token=secret#bad',
+  }), ['github', 'read', 'https://github.com/acme/model/issues/42', '--backend', 'github-api', '--timeout', '19']);
+  assert.throws(() => buildAgentReachArgs({
+    channel: 'github', action: 'read', target: 'https://github.com/acme/model',
+  }), AgentReachError);
+  const parsed = parseAgentReachEnvelope(JSON.stringify({
+    schema_version: 1, ok: true, channel: 'web', action: 'search', backend: 'exa', items: [
+      { title: 'Candidate', url: 'https://github.com/acme/model/issues/42', hidden: 'drop me' },
+    ], error: null,
+  }), 'web', 'search');
+  assert.deepEqual(parsed.items, [{ title: 'Candidate', url: 'https://github.com/acme/model/issues/42' }]);
+  assert.throws(() => parseAgentReachEnvelope(JSON.stringify({
+    schema_version: 1, ok: false, channel: 'web', action: 'search', items: [],
+    error: { code: 'TIMEOUT', message: 'late' },
+  }), 'web', 'search'), (error: unknown) => error instanceof AgentReachError && error.failure === 'timeout');
+  assert.throws(() => parseAgentReachEnvelope(JSON.stringify({
+    schema_version: 1, ok: true, channel: 'github', action: 'read', items: [],
+  }), 'web', 'search'), AgentReachError);
+});
+
+test('Agent-Reach social discovery keeps only quotes present in the original GitHub and V2EX reads', async () => {
+  const prior = process.env.AGENT_REACH_ENABLED;
+  process.env.AGENT_REACH_ENABLED = '1';
+  const calls: string[] = [];
+  const invoke: AgentReachInvoke = async request => {
+    calls.push(`${request.channel}:${request.action}`);
+    if (request.channel === 'web') return {
+      channel: 'web', action: 'search', backend: 'exa', items: [
+        { url: 'https://github.com/acme/model/issues/42' },
+        { url: 'https://github.com/acme/model/issues' },
+        { url: 'https://www.v2ex.com/t/123' },
+      ],
+    };
+    if (request.channel === 'github') return {
+      channel: 'github', action: 'read', backend: 'github-api', items: [{
+        title: 'Bitcoin forecast model', url: 'https://github.com/acme/model/issues/42', author: 'alice',
+        publishedAt: '2026-12-17T04:00:00Z',
+        text: 'Bitcoin will rise above 100,000 by December if ETF demand keeps growing.\n\n@bob: Bitcoin could crash after that point.',
+      }],
+    };
+    return {
+      channel: 'v2ex', action: 'read', backend: 'v2ex-api', items: [{
+        title: 'Bitcoin discussion', url: 'https://www.v2ex.com/t/123', author: 'carol',
+        publishedAt: '2026-12-17T02:00:00Z', text: 'ignored normalized text',
+        raw: {
+          topic: { id: 123, content: '', created: 1_797_220_800, member: { username: 'carol' } },
+          replies: [{
+            content: 'Bitcoin may fall below 50,000 because the leverage trade is crowded.',
+            created: Math.floor(Date.parse('2026-12-17T06:00:00Z') / 1000), member: { username: 'dave' },
+          }],
+        },
+      }],
+    };
+  };
+  try {
+    const result = await discoverAgentReachSocialCandidates({
+      query: 'Bitcoin forecast', aliases: [], from: '2026-12-17', to: '2026-12-17',
+    }, invoke);
+    assert.equal(result.searched, true);
+    assert.deepEqual(result.candidates.map(candidate => [candidate.speaker, candidate.url]), [
+      ['alice', 'https://github.com/acme/model/issues/42'],
+      ['dave', 'https://www.v2ex.com/t/123'],
+    ]);
+    assert.ok(result.candidates.every(candidate => candidate.dateHint === '2026-12-17'));
+    assert.ok(!result.candidates.some(candidate => candidate.speaker === 'bob'),
+      'comments without a retained timestamp are not attributed or dated from the issue body');
+    assert.deepEqual(calls, ['web:search', 'web:search', 'github:read', 'v2ex:read']);
+  } finally {
+    if (prior === undefined) delete process.env.AGENT_REACH_ENABLED;
+    else process.env.AGENT_REACH_ENABLED = prior;
+  }
+});
+
+test('Agent-Reach reads select the exact attributed V2EX reply and retain its own date', async () => {
+  const replyTimestamp = Math.floor(Date.parse('2026-12-17T06:00:00Z') / 1000);
+  const invoke: AgentReachInvoke = async request => {
+    assert.equal(request.channel, 'v2ex');
+    return {
+      channel: 'v2ex', action: 'read', backend: 'v2ex-api', items: [{
+        title: 'Bitcoin discussion', url: 'https://www.v2ex.com/t/123', author: 'carol',
+        publishedAt: '2026-12-17T02:00:00Z',
+        raw: {
+          topic: { id: 123, content: 'Bitcoin adoption is still early.', created: 1_797_220_800, member: { username: 'carol' } },
+          replies: [{
+            content: 'Bitcoin may fall below 50,000 because the leverage trade is crowded.',
+            created: replyTimestamp, member: { username: 'dave' },
+          }],
+        },
+      }],
+    };
+  };
+  const candidate = {
+    url: 'https://www.v2ex.com/t/123', speaker: 'dave',
+    quote: 'Bitcoin may fall below 50,000 because the leverage trade is crowded.', dateHint: '2026-12-17',
+  };
+  const read = await readConnectedTopicSource(new URL(candidate.url), candidate, { agentReach: invoke });
+  assert.ok(read);
+  assert.equal(read.topicSourceKind, 'social');
+  assert.equal(read.sourcePublishedAt, '2026-12-17T06:00:00.000Z');
+  assert.match(read.rawText, /^dave: Bitcoin may fall below 50,000 because the leverage trade is crowded\.$/u);
 });
