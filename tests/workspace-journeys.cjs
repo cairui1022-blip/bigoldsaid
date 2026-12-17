@@ -78,7 +78,14 @@ function journey(name, steps, handlers = {}, viewport = { width: 1280, height: 6
 
 async function home(page) {
   await page.goto(origin, { waitUntil: 'domcontentloaded' });
-  await show(page, `简报范围 ${dates[0]}`);
+  await page.getByRole('heading', { name: '近期异动流', exact: true }).waitFor();
+}
+
+async function openBriefing(page, name = '今日 3 分钟早报') {
+  await button(page, name).click();
+  const dialog = page.getByRole('dialog', { name, exact: true });
+  await dialog.waitFor();
+  return dialog;
 }
 
 async function signIn(page, waitForWorkspace = true) {
@@ -92,41 +99,123 @@ async function signIn(page, waitForWorkspace = true) {
   await painted(page);
 }
 
-journey('mobile search is visible before the briefing and today updates show the exact recorded day', async page => {
-  await home(page);
+const recordedFeedGate = hold();
+const xViewpoint = { ...vp, summary: 'X 电力容量预测', source: { ...vp.source, platform: 'x', sourceUrl: 'https://x.com/fixture/status/123' } };
+journey('source and date-basis changes keep the selected time range', async page => {
+  await page.goto(origin, { waitUntil: 'domcontentloaded' });
+  await show(page, '共 21 条');
+  const source = page.getByLabel('按信源类型筛选');
+  assert.equal(await source.isVisible(), true);
+  const xRequest = page.waitForRequest(r => {
+    const url = new URL(r.url());
+    return url.pathname === '/api/viewpoints' && url.searchParams.get('platform') === 'x';
+  });
+  await source.selectOption('x');
+  assert.equal(new URL((await xRequest).url()).searchParams.get('days'), '7');
+  const results = page.getByRole('region', { name: '观点列表' });
+  await results.getByText('共 1 条', { exact: true }).waitFor();
+  await button(results, xViewpoint.summary).waitFor();
+  assert.equal(await button(page, '按原文日期').getAttribute('aria-pressed'), 'true');
+  assert.equal(await button(page, '近 7 天').getAttribute('aria-pressed'), 'true');
+  await button(page, '高级筛选').click();
+  const reviewRequest = page.waitForRequest(r => new URL(r.url()).searchParams.get('verification') === 'reviewed');
+  await page.getByLabel('预测复盘状态').selectOption('reviewed');
+  const reviewQuery = new URL((await reviewRequest).url()).searchParams;
+  assert.equal(reviewQuery.get('days'), '7');
+  assert.equal(reviewQuery.get('platform'), 'x');
+  await button(results, xViewpoint.summary).waitFor();
+  const recordedRequest = page.waitForRequest(r => new URL(r.url()).searchParams.get('dateBasis') === 'recorded');
+  try {
+    await button(page, '按入库日期').click();
+    const query = new URL((await recordedRequest).url()).searchParams;
+    assert.equal(query.get('platform'), 'x');
+    assert.equal(query.get('days'), '7');
+    assert.equal(query.get('verification'), 'reviewed');
+    assert.equal(query.get('page'), '1');
+    await results.getByText('加载中…', { exact: true }).waitFor();
+    assert.equal(await button(results, xViewpoint.summary).isVisible(), false);
+    recordedFeedGate.resolve();
+    await results.getByText('共 0 条', { exact: true }).waitFor();
+    await results.getByText('当前筛选条件下暂无符合条件的观点记录').waitFor();
+    assert.equal(await source.inputValue(), 'x');
+    assert.equal(await button(page, '近 7 天').getAttribute('aria-pressed'), 'true');
+  } finally {
+    recordedFeedGate.resolve();
+  }
+}, { '/api/viewpoints': async (route, url) => {
+  if (url.searchParams.get('dateBasis') === 'recorded') {
+    await recordedFeedGate.promise;
+    return ok(route, { viewpoints: [], total: 0 });
+  }
+  return url.searchParams.get('platform') === 'x'
+    ? ok(route, { viewpoints: [xViewpoint], total: 1 }) : ok(route, { viewpoints: [vp], total: 21 });
+} });
+
+journey('on mobile, the briefing is separate and today updates open the exact recorded day', async page => {
+  const requestPaths = [];
+  page.on('request', req => requestPaths.push(new URL(req.url()).pathname));
+  await page.goto(origin, { waitUntil: 'domcontentloaded' });
+  await show(page, '共 21 条');
+  assert.equal(await page.getByRole('region', { name: '今日 3 分钟投研早报' }).isVisible(), false, 'briefing content should not sit above the feed');
+  assert.equal(requestPaths.includes('/api/daily-briefing'), false);
+  const results = page.getByRole('region', { name: '观点列表' });
+  const firstCard = await button(results, vp.summary).boundingBox();
+  assert.ok(firstCard && firstCard.y + firstCard.height < 844, 'the first result should be on screen without scrolling');
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390);
   const search = page.getByRole('searchbox', { name: '搜索观点' });
-  const briefing = page.getByRole('region', { name: '今日 3 分钟投研早报' });
-  assert.ok((await search.boundingBox()).y < (await briefing.boundingBox()).y);
-  assert.equal(await button(page, '展开早报').getAttribute('aria-expanded'), 'false');
-  const sourceMode = button(page, '按来源日期');
-  assert.equal(await sourceMode.getAttribute('aria-pressed'), 'true');
-  const updates = button(page, '今日入库 3 条');
+  await search.fill('电力');
+  await show(page, '共 8 条');
+  const entry = button(page, '今日 3 分钟早报');
+  const before = await page.evaluate(() => { window.scrollTo({ top: 16, behavior: 'instant' }); return scrollY; });
+  assert.ok(before > 0, 'the page must be scrolled before checking restoration');
+  await entry.click();
+  const briefing = page.getByRole('dialog', { name: '今日 3 分钟早报' });
+  await briefing.getByLabel('选择早报日期').waitFor();
+  await page.keyboard.press('Escape');
+  await briefing.waitFor({ state: 'hidden' });
+  assert.equal(await entry.evaluate(el => document.activeElement === el), true);
+  assert.equal(await search.inputValue(), '电力');
+  assert.equal(await page.evaluate(() => scrollY), before);
+  await entry.click();
   const requested = page.waitForRequest(r => {
     const url = new URL(r.url());
     return url.pathname === '/api/viewpoints' && url.searchParams.get('day') === dates[0] && url.searchParams.get('dateBasis') === 'recorded';
   });
-  await updates.click();
+  await button(briefing, '今日入库 3 条').click();
   await requested;
-  await show(page, '共 3 条');
+  await briefing.waitFor({ state: 'hidden' });
+  await results.getByText('共 3 条', { exact: true }).waitFor();
   assert.equal(await button(page, '按入库日期').getAttribute('aria-pressed'), 'true');
+  assert.equal(await results.evaluate(el => document.activeElement === el), true);
 }, {
   '/api/daily-briefing': route => ok(route, { ...brief(), recordedCount: 3 }),
-  '/api/viewpoints': (route, url) => ok(route, { viewpoints: [vp], total: url.searchParams.has('day') ? 3 : 21 }),
+  '/api/viewpoints': (route, url) => {
+    const isDay = url.searchParams.has('day');
+    const viewpoints = Array.from({ length: isDay ? 3 : 8 }, (_, i) => i === 0 ? vp : {
+      ...vp, id: `${vp.id}-${i}`, summary: `电力样本 ${i}`,
+    });
+    const total = isDay || url.searchParams.has('q') ? viewpoints.length : 21;
+    return ok(route, { viewpoints, total });
+  },
 }, { width: 390, height: 844 });
 
 journey('briefing freshness labels describe calendar dates instead of rolling hours', async page => {
   await home(page);
+  await openBriefing(page);
   const counts = page.getByRole('button', { name: /近 2 \/ 4 个自然日/ });
   await counts.waitFor();
   assert.match(await counts.innerText(), /4\s*\/\s*18/);
   assert.equal(await counts.getAttribute('title'), '按北京时间，含所选日期');
+  await button(page, '关闭早报').click();
   await button(page, '切换中英文').click();
+  await openBriefing(page, 'Daily 3-Minute Briefing');
   await page.getByRole('button', { name: /Last 2 \/ 4 calendar days/ }).waitFor();
 }, { '/api/daily-briefing': route => ok(route, { ...brief(), recent24hCount: 4, recent72hCount: 18 }) });
 
 const dateGate = hold();
 journey('a late briefing GET cannot replace the latest date', async page => {
   await home(page);
+  await openBriefing(page);
   const picker = page.getByLabel('选择早报日期');
   const requested = page.waitForRequest(r => new URL(r.url()).searchParams.get('date') === dates[1]);
   await picker.selectOption(dates[1]);
@@ -149,6 +238,7 @@ journey('a late briefing GET cannot replace the latest date', async page => {
 const aiGate = hold();
 journey('AI briefing belongs to the date and watchlist that requested it', async page => {
   await home(page);
+  await openBriefing(page);
   const requested = page.waitForRequest(r => new URL(r.url()).pathname === '/api/daily-briefing/generate');
   await button(page, '生成今日 AI 晨报').click();
   assert.equal((await requested).postDataJSON().date, dates[0]);
@@ -212,6 +302,7 @@ let secondSentTooEarly = false;
 journey('watchlist writes serialize and only the last failure rolls back to confirmed state', async page => {
   await home(page);
   await signIn(page);
+  await openBriefing(page);
   await button(page, '订阅配置').click();
   const first = page.waitForRequest(r => new URL(r.url()).pathname === '/api/watchlist' && r.method() === 'PUT');
   await button(page, '能源').click();
@@ -236,10 +327,11 @@ journey('watchlist writes serialize and only the last failure rolls back to conf
 
 journey('briefing evidence error is visible and retry opens the drawer', async page => {
   await home(page);
-  await page.getByRole('tab', { name: /分歧与转向/ }).click();
-  const trigger = button(page, '[2025] Earlier stance');
+  const briefing = await openBriefing(page);
+  await briefing.getByRole('tab', { name: /分歧与转向/ }).click();
+  const trigger = button(briefing, '[2025] Earlier stance');
   await trigger.press('Enter');
-  const alert = page.getByRole('alert').filter({ hasText: '无法打开原声溯源' });
+  const alert = briefing.getByRole('alert').filter({ hasText: '无法打开原声溯源' });
   await alert.getByRole('button', { name: '重试' }).press('Enter');
   await expectArchivedSourceLink(page.getByRole('dialog', { name: '原声溯源抽屉' }), vp.source.sourceUrl);
   await page.keyboard.press('Escape');
@@ -394,6 +486,7 @@ journey('timeline sends the keyword, keeps citations clickable, and ignores resu
 const changeScopeGate = hold();
 journey('leaving a briefing scope suppresses a late evidence drawer', async page => {
   await home(page);
+  await openBriefing(page);
   await page.getByRole('tab', { name: /分歧与转向/ }).click();
   const requested = page.waitForRequest(r => new URL(r.url()).pathname === earlierId);
   await button(page, '[2025] Earlier stance').click();
@@ -404,7 +497,7 @@ journey('leaving a briefing scope suppresses a late evidence drawer', async page
   changeScopeGate.resolve();
   await (await late).finished();
   await painted(page);
-  assert.equal(await page.getByRole('dialog').count(), 0);
+  assert.equal(await page.getByRole('dialog', { name: '原声溯源抽屉' }).count(), 0);
 }, { [earlierId]: async route => { await changeScopeGate.promise; return ok(route, { viewpoint: full }); } });
 
 journey('the drawer does not mix a new source body with the previous source link', async page => {
@@ -422,12 +515,15 @@ let cloudDomains = [];
 journey('same-account re-login waits for an already-sent save and blocks premature AI generation', async page => {
   await home(page);
   await signIn(page);
+  await openBriefing(page);
   await button(page, '订阅配置').click();
   const first = page.waitForRequest(r => new URL(r.url()).pathname === '/api/watchlist' && r.method() === 'PUT');
   await button(page, '能源').click();
   await first;
+  await button(page, '关闭早报').click();
   await page.getByTitle('退出登录', { exact: true }).click();
   await signIn(page, false);
+  await openBriefing(page);
   await show(page, '正在同步关注范围…');
   assert.equal(await button(page, '生成今日 AI 晨报').isDisabled(), true);
   assert.equal(watchReads, 1);
@@ -516,6 +612,7 @@ journey('feed corrects page number when the total shrinks', async page => {
 
 journey('the briefing separates the selected day’s scheduled outcome from the most recent publication', async page => {
   await home(page);
+  await openBriefing(page);
   await show(page, '本日定时采集失败');
   await show(page, '本日定时任务累计发布 3 条');
   await show(page, '本日补跑已结束，仍有采集未完成');
@@ -541,6 +638,7 @@ journey('the briefing separates the selected day’s scheduled outcome from the 
 
 journey('a paused crawler reports failure without promising a retry', async page => {
   await home(page);
+  await openBriefing(page);
   await show(page, '定时采集已暂停');
   await show(page, '本日定时采集失败');
   assert.equal(await page.getByText('可补跑，视采集服务可用性而定', { exact: true }).count(), 0);
@@ -555,6 +653,7 @@ journey('expanding and acknowledging a briefing does not mark an unseen late com
     if (!localStorage.getItem(key)) localStorage.setItem(key, '2026-12-06T13:00:00.000Z');
   });
   await home(page);
+  await openBriefing(page);
   await button(page, '未读样本 6').waitFor();
   assert.equal(await button(page, '未读样本 7').isVisible(), false);
   assert.equal(await page.getByRole('button', { name: /全部标为已读/ }).isVisible(), false);
@@ -564,6 +663,7 @@ journey('expanding and acknowledging a briefing does not mark an unseen late com
   await button(page, '全部标为已读').waitFor({ state: 'hidden' });
   latePublished = true;
   await page.reload({ waitUntil: 'domcontentloaded' });
+  await openBriefing(page);
   await button(page, '晚提交的未读观点').waitFor();
   assert.equal(await button(page, '未读样本 1').count(), 0, 'only the visible IDs were saved and stay read after reload');
 }, { '/api/daily-briefing': (route, url) => {
@@ -629,10 +729,10 @@ const adminCandidate = { id: 'cand-1', runId: 'run-partial', leaderId: leader.id
 const adminLogRecords = [
   adminRun({ id: 'run-failed', status: 'failed', retryOfRunId: 'same-day-first-run', leadersScanned: 0, leadersFailed: 6, itemsDiscovered: 0, itemsPublished: 0, itemsQueued: 0, errorMessage: '全部 6 位人物检索失败。' }),
   adminRun({ id: 'run-partial', leadersScanned: 4, leadersFailed: 2, errorMessage: '2/6 位人物采集未完成。' }),
-  adminRun({ id: 'run-retry', retryOfRunId: 'previous-try-fixture', retryOfDate: dates[1], itemsPublished: 0, finishedAt: `${dates[0]}T09:01:40+08:00`,
+  adminRun({ id: 'run-retry', retryOfRunId: 'previous-try-fixture', retryOfDate: dates[1], itemsPublished: 0, itemsPublishedOnX: 0, finishedAt: `${dates[0]}T09:01:40+08:00`,
     targets: [{ leaderId: leader.id, leaderName: leader.name, leaderNameCn: null }],
     details: [{ leaderId: leader.id, leaderName: leader.name, leaderNameCn: null, status: 'completed', discovered: 1, published: 0, queued: 1, deduplicated: 0, rejected: 0,
-      finishedAt: `${dates[0]}T09:01:39+08:00`, sourceChecks: [{ host: 'x.com', outcome: 'date_unverified', checkedAt: `${dates[0]}T09:01:20+08:00` }] }],
+      finishedAt: `${dates[0]}T09:01:39+08:00`, sourceChecks: [{ host: 'x.com', xPost: true, outcome: 'date_unverified', checkedAt: `${dates[0]}T09:01:20+08:00` }] }],
   }),
 ];
 const adminState = {
@@ -654,6 +754,29 @@ async function openAdminCrawl(page) {
   await show(page, '抓取即更新（原文核对通过）');
 }
 
+let schedulePhase = 'overdue';
+journey('admin sees an overdue scheduled start, then a late completion with zero published', async page => {
+  await page.clock.install({ time: new Date(now) });
+  await openAdminCrawl(page);
+  const status = page.getByRole('region', { name: '今日定时采集状态' });
+  await status.getByRole('alert').getByText('截至 08:15 仍未启动', { exact: true }).waitFor();
+  await status.getByText('请在「AI 设置」检查联网检索配置。', { exact: true }).waitFor();
+  schedulePhase = 'completed_zero';
+  await page.clock.fastForward(16_000);
+  await status.getByText('本轮完成 · 无新增发布', { exact: true }).waitFor();
+  await status.getByText('首次启动 09:00（启动已超时）', { exact: true }).waitFor();
+  assert.equal(await status.getByText('截至 08:15 仍未启动', { exact: true }).count(), 0);
+}, {
+  ...adminAuth,
+  '/api/admin/auto-crawl/status': route => ok(route, { ...adminState, scheduleToday: {
+    date: dates[0], dueAt: `${dates[0]}T08:00:00+08:00`, alertAt: `${dates[0]}T08:15:00+08:00`, status: schedulePhase,
+    blocker: schedulePhase === 'overdue' ? 'search_unavailable' : null,
+    firstStartedAt: schedulePhase === 'overdue' ? null : now, startedLate: schedulePhase !== 'overdue',
+    runId: schedulePhase === 'overdue' ? null : 'late-run', latestRunItemsPublished: schedulePhase === 'overdue' ? null : 0, retry: null,
+  } }),
+  '/api/admin/auto-crawl/logs': route => ok(route, { date: dates[0], page: 1, hasNext: false, runs: [] }),
+}, { width: 390, height: 740 });
+
 journey('admin can approve only the explicitly checked candidates', async page => {
   await openAdminCrawl(page);
   await page.getByRole('heading', { name: /待核验队列（人工确认）/ }).waitFor();
@@ -671,6 +794,36 @@ journey('admin can approve only the explicitly checked candidates', async page =
   '/api/admin/auto-crawl/logs': route => ok(route, { date: dates[0], page: 1, hasNext: false, runs: [] }),
   '/api/admin/auto-crawl/candidates/approve-all': route => ok(route, { approved: 1, duplicates: 0, skipped: 0, failed: 0,
     items: [{ id: 'cand-1', status: 'published', viewpointId: vp.id }] }),
+});
+
+journey('admin switches between people and anonymous topic logs without mistaking an error for no work', async page => {
+  await openAdminCrawl(page);
+  const logs = page.getByRole('region', { name: '每日抓取同步日志' });
+  await logs.getByText('该日没有抓取记录。', { exact: true }).waitFor();
+  await button(page, '话题任务').click();
+  await logs.getByText('已完成 · 无已核验新增', { exact: true }).waitFor();
+  await logs.getByText('部分完成', { exact: true }).click();
+  await logs.getByText('X 原帖：原文读取或核验受限', { exact: true }).waitFor();
+  const picker = logs.getByLabel('日志日期（北京时间）');
+  await picker.fill(dates[1]);
+  await logs.getByRole('alert').getByText(/加载话题日志失败/).waitFor();
+  assert.equal(await logs.getByText('该日未运行话题采集。', { exact: true }).count(), 0);
+  await picker.fill(dates[2]);
+  await logs.getByText('该日未运行话题采集。', { exact: true }).waitFor();
+  await button(page, '人物任务').click();
+  await logs.getByText('该日没有抓取记录。', { exact: true }).waitFor();
+}, {
+  ...adminAuth,
+  '/api/admin/auto-crawl/status': route => ok(route, adminState),
+  '/api/admin/auto-crawl/logs': route => ok(route, { date: dates[0], page: 1, hasNext: false, runs: [] }),
+  '/api/admin/topic-watch/logs': (route, url) => {
+    const day = url.searchParams.get('date');
+    if (day === dates[1]) return fail(route, '加载话题日志失败');
+    const record = { startedAt: now, finishedAt: now, discovered: 0, inserted: 0, duplicates: 0, blocked: 0, coverage: [] };
+    const items = day === dates[0] ? [{ ...record, status: 'completed' }, { ...record, status: 'partial', discovered: 1, blocked: 1,
+      coverage: [{ kind: 'x', status: 'read_limited', reasons: { timeout: 1 } }] }] : [];
+    return ok(route, { day, page: 1, total: items.length, attempts: items.length, items });
+  },
 });
 
 let mixedBatchPending = [
@@ -725,7 +878,9 @@ journey('daily logs expose actual checks, pagination and retry details, and igno
   await logs.getByText('采集失败', { exact: true }).click();
   await logs.getByText('定时补跑已用完，下一次定时任务将继续轮巡。', { exact: true }).waitFor();
   await logs.getByText('已完成 · 无新增发布', { exact: true }).click();
+  await logs.getByText('X 原帖来源 0', { exact: true }).waitFor();
   await logs.getByText('x.com', { exact: true }).waitFor();
+  await logs.getByText('X 原帖链接', { exact: true }).waitFor();
   await logs.getByText('无法核实原文发布日期', { exact: true }).waitFor();
   await logs.locator(`time[datetime="${dates[0]}T09:01:20+08:00"]`).waitFor();
   await logs.locator(`time[datetime="${dates[0]}T09:01:39+08:00"]`).waitFor();
@@ -794,7 +949,7 @@ journey('focusing the timeline navigation preloads its chunk without changing th
   await button(page, '预测时间线').focus();
   await transfer;
   assert.equal(new URL(page.url()).searchParams.has('tab'), false);
-  assert.equal(await page.getByText(`简报范围 ${dates[0]}`, { exact: true }).isVisible(), true);
+  assert.equal(await page.getByRole('heading', { name: '近期异动流', exact: true }).isVisible(), true);
 });
 
 journey('a rejected hover preload leaves the current page and error handling intact', async page => {
@@ -873,7 +1028,7 @@ journey('first visit loads the timeline chunk on demand and Back restores Pulse'
     chunk.resolve();
     await page.getByRole('region', { name: '预测时间线' }).waitFor();
     await page.goBack();
-    await show(page, `简报范围 ${dates[0]}`);
+    await page.getByRole('heading', { name: '近期异动流', exact: true }).waitFor();
     assert.equal(new URL(page.url()).searchParams.has('tab'), false);
   } finally {
     chunk.resolve();
@@ -911,7 +1066,7 @@ journey('admin deep link loads its requested section without preloading the evid
     assert.equal(await page.getByText('抓取即更新（原文核对通过）', { exact: true }).count(), 0);
     assert.deepEqual(drawerRequests, []);
     await button(page, '返回用户端').click();
-    await show(page, `简报范围 ${dates[0]}`);
+    await page.getByRole('heading', { name: '近期异动流', exact: true }).waitFor();
     await page.goBack();
     await page.getByRole('heading', { name: 'AI 设置', exact: true }).waitFor();
     await button(page, '观点纠偏管理').click();

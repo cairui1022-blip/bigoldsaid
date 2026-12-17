@@ -155,6 +155,36 @@ test('blank or malformed discovery output falls back to a usable Gemini result',
   assert.equal(generate.mock.callCount(), 2);
 });
 
+test('one grounded search requests targeted X permalinks and first-party sources for a known handle', async t => {
+  const f = await fixture(t);
+  await saveDeepSeekApiKey('fake-provider-key');
+  const calls = f.chat((_n, options) => {
+    const prompt = JSON.parse(String(options.body)).messages.map((message: { content: string }) => message.content).join('\n');
+    assert.match(prompt, /site:x\.com\/Fixture_1\/status/i);
+    assert.match(prompt, /site:twitter\.com\/Fixture_1\/status/i);
+    assert.match(prompt, /优先.*官网.*逐字稿/);
+    assert.match(prompt, /2026-11-30 至 2026-12-07/);
+    assert.match(prompt, /主页.*不.*原帖/);
+    return discoveryResponse('[]', 'completed');
+  }, 'deepseek_web_search');
+  await discoverLeaderPublicVoicesWithSearch({ ...discoveryInput, xHandle: ' @Fixture_1 ', lookbackDays: 8 });
+  assert.equal(calls(), 1);
+});
+
+test('missing or invalid X handle does not create an account-targeted query', async t => {
+  const f = await fixture(t);
+  await saveDeepSeekApiKey('fake-provider-key');
+  const injected = 'bad/handle?fixture';
+  const calls = f.chat((_n, options) => {
+    const body = String(options.body);
+    assert.ok(!body.includes(injected));
+    assert.doesNotMatch(body, /site:(?:x|twitter)\.com\//);
+    return discoveryResponse('[]', 'completed');
+  }, 'deepseek_web_search');
+  for (const xHandle of [undefined, injected]) await discoverLeaderPublicVoicesWithSearch({ ...discoveryInput, xHandle });
+  assert.equal(calls(), 2);
+});
+
 test('search results with missing or malformed date hints remain available for source verification', async t => {
   const f = await fixture(t);
   await saveDeepSeekApiKey('fake-provider-key');

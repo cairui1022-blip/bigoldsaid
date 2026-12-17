@@ -5,7 +5,7 @@ import { BlockList, isIP } from 'node:net';
 import { load } from 'cheerio';
 import { z } from 'zod';
 import { MAX_SOURCE_TEXT } from './manualSourceTypes.ts';
-import { manualPublicSourceUrl } from './sourceEvidence.ts';
+import { manualPublicSourceUrl, sourceKey } from './sourceEvidence.ts';
 
 const resolver = new Resolver({ timeout: 2500, tries: 1 });
 const blocked = new BlockList();
@@ -168,10 +168,163 @@ function readSignedGoogleArticle($: ReturnType<typeof load>, url: URL) {
   return paragraphs.length ? { name, paragraphs } : null;
 }
 
-// Explicit reprint credit makes the wrapper's publication date unsuitable as original evidence.
-const reprintCredit = /(?:^|[\r\n。.!?]\s*)(?:originally published (?:at|in|on|by)\b|republished (?:with permission|from)\b|(?:本文|原文|原稿)?\s*(?:转载自|转引自|最初发表于|首次发表于|原载于))/i;
+const articleSchemaTypes = new Set(['Article', 'NewsArticle', 'BlogPosting', 'Report', 'ScholarlyArticle']);
 
-export async function readPublicSource(url: URL) {
+function jsonRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+// Only use metadata nodes that explicitly identify the fetched page.
+function pagePublicationRecords($: ReturnType<typeof load>, pageUrl: URL) {
+  const pageAddress = (value: unknown) => {
+    if (typeof value !== 'string' || !/^(?:https?:\/\/|\/(?!\/))/i.test(value)) return null;
+    try {
+      const url = new URL(value, pageUrl);
+      url.hash = '';
+      return url.href;
+    } catch {
+      return null;
+    }
+  };
+  const pageAddressKey = pageAddress(pageUrl.href);
+  const records: { article: Record<string, unknown>; types: string[] }[] = [];
+  $('script[type="application/ld+json"]').each((_, script) => {
+    let root: unknown;
+    try {
+      root = JSON.parse($(script).text());
+    } catch {
+      return;
+    }
+    for (const entry of Array.isArray(root) ? root : [root]) {
+      const graph = jsonRecord(entry)?.['@graph'];
+      for (const node of Array.isArray(graph) ? [entry, ...graph] : [entry]) {
+        const article = jsonRecord(node);
+        if (!article) continue;
+        const rawTypes = Array.isArray(article['@type']) ? article['@type'] : [article['@type']];
+        const types = rawTypes.flatMap(type => typeof type === 'string' ? [type.replace(/^https?:\/\/schema\.org\//, '')] : []);
+        const entity = jsonRecord(article.mainEntityOfPage);
+        const ids = [article.url, ...(entity ? [entity['@id'], entity.url] : [article.mainEntityOfPage])].filter(value => value != null);
+        if (!ids.length || !ids.every(id => pageAddress(id) === pageAddressKey)) continue;
+        records.push({ article, types });
+      }
+    }
+  });
+  return records;
+}
+
+type TopicPublicKind = 'media' | 'transcript' | 'social';
+const topicShape = (types: string[]): TopicPublicKind | undefined => {
+  if (types.some(type => /^(?:Analysis|Reportage|Review|Opinion|Background|AskPublic)?NewsArticle$/u.test(type))) return 'media';
+  if (types.some(type => type === 'PodcastEpisode' || type === 'VideoObject')) return 'transcript';
+  if (types.some(type => type === 'SocialMediaPosting' || type === 'DiscussionForumPosting')) return 'social';
+};
+
+function publicationDates(records: ReturnType<typeof pagePublicationRecords>, topicWatch: boolean): string[] {
+  return records.flatMap(({ article, types }) => {
+    if (typeof article.datePublished !== 'string' || !types.some(type => articleSchemaTypes.has(type)) && !(topicWatch && topicShape(types))) return [];
+    const date = article.datePublished.trim();
+    return /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2}))?$/.test(date) ? [date] : [];
+  });
+}
+
+function signedTopicOrganization(records: ReturnType<typeof pagePublicationRecords>, url: URL): string | null {
+  const organization = (value: unknown) => {
+    const item = jsonRecord(value);
+    const types = Array.isArray(item?.['@type']) ? item['@type'] : [item?.['@type']];
+    if (!item || !types.some(type => typeof type === 'string' && /^(?:(?:https?:\/\/schema\.org\/)?(?:Government|Research|Educational|Corporation)?)Organization$/u.test(type)) ||
+        typeof item.name !== 'string' || typeof item.url !== 'string' || manualPublicSourceUrl(item.url)?.origin !== url.origin) return null;
+    return item.name.trim() || null;
+  };
+  const names = new Set(records.flatMap(({ article, types }) => {
+    if (!types.some(type => type === 'Report' || type === 'ScholarlyArticle' || type === 'Article')) return [];
+    const authors = Array.isArray(article.author) ? article.author : [article.author];
+    if (authors.length !== 1) return [];
+    const author = organization(authors[0]);
+    const publisher = organization(article.publisher);
+    return author && author === publisher ? [author] : [];
+  }));
+  return names.size === 1 ? [...names][0] : null;
+}
+
+// A page-level timestamp must not be paired with a quote from a sidebar,
+// a related article, or an ambiguous list of several articles.
+const relatedHeading = /^(?:(?:related|recommended)(?: articles| stories| reading| content)?|read also|相关阅读|相关推荐)$/iu;
+function topicArticleContent($: ReturnType<typeof load>) {
+  $('nav, aside, [role=complementary], [rel~=related], .related-articles, .related-stories, .related-content, .recommended-articles').remove();
+  $('[aria-label]').filter((_, node) => relatedHeading.test($(node).attr('aria-label')?.trim() ?? '')).remove();
+  $('section, [role=region]').filter((_, node) => relatedHeading.test($(node).children('h2, h3, h4').first().text().trim())).remove();
+  const main = $('main, [role=main]');
+  const scope = main.length === 1 ? main : $('body');
+  const articles = scope.find('article').filter((_, node) => !$(node).parents('article').length);
+  if (articles.length > 1) return { scope, article: $(), body: $() };
+  const article = articles.length === 1 ? articles : scope;
+  article.find('article').remove();
+  const bodies = article.find('[itemprop~=articleBody]').filter((_, node) => !$(node).parents('[itemprop~=articleBody]').length);
+  return { scope, article, body: bodies.length ? (bodies.length === 1 ? bodies : $()) : article };
+}
+
+const editorialBlocks = 'p, div, section, h1, h2, h3, h4, li, small, header, footer, button, [role=alert]';
+function topicEditorialBlocks($: ReturnType<typeof load>, scope: ReturnType<typeof topicArticleContent>['body']) {
+  return scope.find(editorialBlocks).filter((_, node) => !$(node).children(editorialBlocks).length);
+}
+
+const accessNotice = /^(?:(?:please )?(?:subscribe|sign in|log in|register) to (?:continue reading|read (?:the )?(?:full article|full story|rest of (?:this|the) article))\b|continue reading with (?:an? )?(?:paid )?(?:subscription|membership)\b|(?:请)?(?:订阅|登录|开通会员)(?:后|才可|以)?(?:继续阅读|阅读全文|查看全文))/iu;
+const accessWall = '.paywall, .paywalled-content, .subscriber-only, [data-paywall]:not([data-paywall="false" i])';
+function restrictTopicContent($: ReturnType<typeof load>, content: ReturnType<typeof topicArticleContent>, records: ReturnType<typeof pagePublicationRecords>) {
+  const restricted = (value: unknown) => value === false || typeof value === 'string' && /^false$/i.test(value.trim());
+  const declarations = records.filter(({ types }) => types.some(type => articleSchemaTypes.has(type) || type === 'WebPage') || topicShape(types));
+  const parts = declarations.flatMap(({ article }) => [article.hasPart].flat().flatMap(value => {
+    const part = jsonRecord(value);
+    return part && restricted(part.isAccessibleForFree) ? [part] : [];
+  }));
+  const pageRestricted = declarations.some(({ article }) => restricted(article.isAccessibleForFree));
+  // Only follow simple locked-section class markers that actually identify a
+  // section of this article. Never take prose from metadata or unmapped paid parts.
+  let locked = $();
+  for (const part of parts) {
+    const selector = part.cssSelector;
+    if (typeof selector !== 'string' || !/^\.[\w-]{1,100}$/u.test(selector)) return { restricted: true, body: $() };
+    const matches = content.article.find(selector).add(content.article.filter(selector));
+    if (!matches.length) return { restricted: true, body: $() };
+    locked = locked.add(matches);
+  }
+  locked.remove();
+  const attached = (selection: typeof content.body) => selection.filter((_, node) => $(node).parents('html').length > 0);
+  const articleBoundary = attached(content.article).filter('article').get(0) ?? attached(content.body).filter('[itemprop~=articleBody]').get(0);
+  let boundedPreview = false;
+  const cutAt = (markers: typeof content.body) => {
+    for (const node of markers.toArray()) {
+      const marker = attached($(node));
+      if (!marker.length) continue;
+      if (articleBoundary && marker.parents().toArray().includes(articleBoundary)) {
+        boundedPreview = true;
+        // Everything from the gate onward is outside the readable preview,
+        // even bare text nodes that do not appear in element sibling queries.
+        for (let part = marker; part.length && part.get(0) !== articleBoundary; part = part.parent()) {
+          const siblings = part.parent().contents();
+          siblings.slice(siblings.toArray().indexOf(part.get(0)!) + 1).remove();
+        }
+      }
+      marker.remove();
+    }
+  };
+  const walls = attached(content.scope).find(accessWall).add(attached(content.scope).closest(accessWall));
+  cutAt(walls);
+  const notices = topicEditorialBlocks($, attached(content.scope)).filter((_, node) => accessNotice.test($(node).text().trim().replace(/\s+/gu, ' ')));
+  cutAt(notices);
+  const limited = pageRestricted || !!(parts.length || walls.length || notices.length);
+  return { restricted: limited, body: !limited || boundedPreview || parts.length ? attached(content.body) : $() };
+}
+
+// Explicit reprint credit makes the wrapper's publication date unsuitable as original evidence.
+const reprintCredit = /(?:^|[\r\n。.!?]\s*)(?:(?:this (?:article|story|piece|post) (?:was )?)?(?:originally published (?:at|in|on|by)\b|originally appeared (?:at|in|on)\b|republished (?:with permission|from)\b)|(?:本文|原文|原稿)?\s*(?:转载自|转引自|最初发表于|首次发表于|原载于))/i;
+
+export async function readPublicSource(url: URL, options: { topicWatch?: boolean } = {}): Promise<{
+  sourceTitle: string; publishedAt: string; verifiedPublishedAt: string; author: string; rawText: string;
+  finalUrl?: string; sourcePublishedAt?: string; signedArticle?: ReturnType<typeof readSignedGoogleArticle>;
+  topicSourceKind?: TopicPublicKind; topicAccessRestricted?: true;
+}> {
+  const { topicWatch = false } = options;
   const signal = AbortSignal.timeout(12_000);
   const videoId = youtubeVideoId(url);
   const pageUrl = videoId ? new URL(`https://www.youtube.com/watch?v=${videoId}`) : url;
@@ -180,28 +333,71 @@ export async function readPublicSource(url: URL) {
     return { sourceTitle: '', publishedAt: '', verifiedPublishedAt: '', author: '', rawText: body.trim().slice(0, MAX_SOURCE_TEXT) };
   }
   const $ = load(body);
-  const meta = (key: string) => $(`meta[property="${key}"], meta[name="${key}"], meta[itemprop="${key}"]`).first().attr('content')?.trim() ?? '';
+  const metaValues = (key: string) => $(`meta[property="${key}"], meta[name="${key}"], meta[itemprop="${key}"]`)
+    .map((_, node) => $(node).attr('content')?.trim() || undefined).get();
+  const meta = (key: string) => metaValues(key)[0] ?? '';
   const sourceTitle = meta('og:title') || $('h1').first().text().trim() || $('title').first().text().trim();
-  const structuredDate = $('time[datetime][itemprop=datePublished]').first().attr('datetime')?.trim() ?? '';
-  const explicitDates = [meta('article:published_time'), meta('datePublished'), structuredDate, ...(videoId ? [meta('uploadDate')] : [])];
+  const records = pagePublicationRecords($, finalUrl);
+  const topicKinds = new Set(topicWatch ? records.map(record => topicShape(record.types)).filter(Boolean) : []);
+  const topicSourceKind = topicKinds.size === 1 ? [...topicKinds][0] : undefined;
+  const namesAnotherPage = topicWatch && $('link[rel=canonical][href]').toArray().some(node => {
+    try { return sourceKey(new URL($(node).attr('href')!, finalUrl).href) !== sourceKey(finalUrl.href); }
+    catch { return true; }
+  });
+  let topicContent: ReturnType<typeof topicArticleContent> | undefined;
+  let topicAccessRestricted = false;
+  if (topicWatch) {
+    $('template, [hidden], [inert], [aria-hidden=true], details:not([open]), [itemprop~=abstract], [role=doc-abstract], .article-summary, .uni-ai-summary').remove();
+    $('[style]').filter((_, node) => /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse))\s*(?:!important)?\s*(?:;|$)/i.test($(node).attr('style') ?? '')).remove();
+    const content = topicArticleContent($);
+    const access = restrictTopicContent($, content, records);
+    topicAccessRestricted = access.restricted;
+    topicContent = { ...content, body: access.body };
+  }
+  const readable = !topicAccessRestricted || !!topicContent?.body.length;
+  const articleAuthor = readable ? readSignedGoogleArticle($, finalUrl) : null;
+  const author = articleAuthor?.name || meta('author') || $('[rel=author]').first().text().trim();
+  // Inspect editorial credits separately; a sibling notice can invalidate the
+  // page date but cannot supply a quote that wasn't in the selected body.
+  const creditBlocks = topicContent ? (readable ? topicEditorialBlocks($, topicContent.scope) : $()) : $('article header, footer, footer p, footer li');
+  const sourceCredit = [meta('og:description'), ...creditBlocks.map((_, node) => $(node).text().trim()).get()].filter(Boolean).join('\n');
+  const dateNodes = 'time[datetime][itemprop=datePublished]';
+  const structuredDates = (readable ? (topicContent ? topicContent.article.find(dateNodes) : $(dateNodes)) : $())
+    .map((_, node) => $(node).attr('datetime')?.trim()).get();
+  const explicitDates = [...metaValues('article:published_time'), ...metaValues('datePublished'), ...structuredDates,
+    ...(videoId ? metaValues('uploadDate') : publicationDates(records, topicWatch)),
+  ];
   const verifiedDates = [...new Set(explicitDates.filter(value => value.length === 10 || Number.isFinite(Date.parse(value)))
     .map(value => z.iso.date().safeParse(value.slice(0, 10)).data).filter(Boolean))];
   const dateHint = explicitDates.find(Boolean) || meta('uploadDate') || meta('date');
   const publishedAt = z.iso.date().safeParse(dateHint.slice(0, 10)).data ?? '';
-  const articleAuthor = readSignedGoogleArticle($, finalUrl);
-  const author = articleAuthor?.name || meta('author') || $('[rel=author]').first().text().trim();
-  const dateEvidence = (context: string) => verifiedDates.length === 1 && !reprintCredit.test(context.trim()) ? verifiedDates[0] ?? '' : '';
-  const sourceCredit = [meta('og:description'), $('article header').first().text()].filter(Boolean).join('\n');
+  const dateEvidence = (context: string) => verifiedDates.length === 1 && !namesAnotherPage && !reprintCredit.test(context.trim()) ? verifiedDates[0] ?? '' : '';
+  const timestamps = explicitDates.filter(value => /(?:Z|[+-]\d{2}:\d{2})$/i.test(value) && Number.isFinite(Date.parse(value)));
+  const sourcePublishedAt = new Set(timestamps.map(value => Date.parse(value))).size === 1 ? timestamps[0] : undefined;
+  const originalMeta = { finalUrl: finalUrl.href, sourcePublishedAt, ...(topicSourceKind && { topicSourceKind }),
+    ...(topicAccessRestricted && { topicAccessRestricted: true as const }) };
 
   if (videoId) {
-    return { sourceTitle, publishedAt, verifiedPublishedAt: dateEvidence(sourceCredit), author: '', rawText: (await youtubeCaptions(body, signal)).slice(0, MAX_SOURCE_TEXT) };
+    const sameVideo = !topicWatch || youtubeVideoId(finalUrl) === videoId;
+    const captions = sameVideo && !topicAccessRestricted ? (await youtubeCaptions(body, signal)).slice(0, MAX_SOURCE_TEXT) : '';
+    return { ...originalMeta, ...(topicWatch && { topicSourceKind: captions ? 'transcript' : undefined }),
+      sourceTitle, publishedAt, verifiedPublishedAt: sameVideo ? dateEvidence(sourceCredit) : '', author: '', rawText: captions };
   }
 
-  const trackSrc = $('track[kind=captions][src], track[kind=subtitles][src]').first().attr('src');
+  // Topic proof comes from the cited page, not an unrelated track embedded in it.
+  const trackSrc = topicWatch ? undefined : $('track[kind=captions][src], track[kind=subtitles][src]').first().attr('src');
   $('script, style, noscript, nav, header, footer, aside, form, svg').remove();
-  const containers = $('article, [itemprop=articleBody], main, [role=main]').toArray();
-  const container = containers.sort((a, b) => $(b).text().length - $(a).text().length)[0];
-  const root = container ? $(container) : $('body');
+  const root = topicContent?.body ?? (() => {
+    const containers = $('article, [itemprop=articleBody], main, [role=main]').toArray();
+    const container = containers.sort((a, b) => $(b).text().length - $(a).text().length)[0];
+    return container ? $(container) : $('body');
+  })();
+  const organization = topicWatch ? signedTopicOrganization(records, finalUrl) : null;
+  const signedParagraphs = organization ? root.find('p')
+    .filter((_, node) => $(node).closest('article, [itemprop=articleBody]').length > 0 &&
+      !$(node).closest('blockquote, q, figure, summary').length && !$(node).find('blockquote, q, figure, summary').length)
+    .map((_, node) => $(node).text().trim().replace(/\s+/g, ' ')).get().filter(Boolean) : [];
+  const signedArticle = organization && signedParagraphs.length ? { name: organization, paragraphs: signedParagraphs } : articleAuthor;
   root.find('br, p, li, blockquote, h2, h3').after('\n');
   const rawText = root.text().split(/\r?\n/).map(line => line.replace(/\s+/g, ' ').trim()).filter(Boolean).join('\n');
   const verifiedPublishedAt = dateEvidence(`${sourceCredit}\n${rawText.slice(0, MAX_SOURCE_TEXT)}`);
@@ -209,7 +405,7 @@ export async function readPublicSource(url: URL) {
     try {
       const captions = await getPublicText(new URL(trackSrc, pageUrl), signal);
       if (/^\s*WEBVTT\b|\d\d:\d\d:\d\d[,.]\d{3}\s+-->/.test(captions.body)) {
-        return { sourceTitle, publishedAt, verifiedPublishedAt, author: '', rawText: captions.body.trim().slice(0, MAX_SOURCE_TEXT) };
+        return { ...originalMeta, sourceTitle, publishedAt, verifiedPublishedAt, author: '', rawText: captions.body.trim().slice(0, MAX_SOURCE_TEXT) };
       }
     } catch {
       // A page can still provide a readable transcript when the caption track is unavailable.
@@ -220,5 +416,6 @@ export async function readPublicSource(url: URL) {
     /^(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]* \d{1,2}, \d{4}$/i.test(line));
   const headerDate = displayedDate ? new Date(`${displayedDate} 12:00:00 UTC`) : null;
   const date = publishedAt || (headerDate && !Number.isNaN(headerDate.getTime()) ? headerDate.toISOString().slice(0, 10) : '');
-  return { sourceTitle, publishedAt: date, verifiedPublishedAt, author, rawText: rawText.slice(0, MAX_SOURCE_TEXT), signedArticle: articleAuthor };
+  return { ...originalMeta, sourceTitle, publishedAt: date, verifiedPublishedAt, author: signedArticle?.name || author,
+    rawText: rawText.slice(0, MAX_SOURCE_TEXT), signedArticle };
 }

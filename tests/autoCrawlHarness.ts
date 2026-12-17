@@ -103,7 +103,7 @@ export function createHarness(options: HarnessOptions = {}) {
     }));
 
   const state = {
-    runs: (options.existingRuns ?? []).map(row => ({ finishedAt: null, ...row })) as Array<Record<string, any>>,
+    runs: (options.existingRuns ?? []).map(row => ({ details: [], finishedAt: null, ...row })) as Array<Record<string, any>>,
     candidates: (options.existingCandidates ?? []).map(row => ({ ...row })),
     viewpoints: [] as Array<Record<string, any>>,
     raws: [] as Array<Record<string, any>>,
@@ -376,6 +376,9 @@ export function createHarness(options: HarnessOptions = {}) {
       const list = context.getAutoCrawlRunLogs as ((d: string, p: number) => Promise<any>) | undefined;
       assert.ok(list, 'daily crawl log listing is not implemented yet');
       return list(date, page);
+    },
+    async readStatus() {
+      return (context.getAutoCrawlDashboardState as () => Promise<any>)();
     },
     async tick(nextNow?: string) {
       if (nextNow) now = nextNow;

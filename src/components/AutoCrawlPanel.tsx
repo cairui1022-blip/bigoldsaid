@@ -22,6 +22,7 @@ import {
 import { matchesLeaderQuery } from '../lib/leaderSearch.ts';
 import { publicationDate, validPublicationDay } from '../lib/publicationWindow.ts';
 import type { AutoCrawlBatchApprovalResult } from '../lib/autoCrawler.ts';
+import type { ScheduleToday } from '../lib/autoCrawlPolicy.ts';
 import { publicCrawlCitationUrl } from '../lib/sourceEvidence.ts';
 import type {
   LeaderRecord,
@@ -31,6 +32,7 @@ import type {
 } from '../types/research.ts';
 import { AutoCrawlRunLog, HOLD_REASON_LABELS, type AutoCrawlRunRecord } from './AutoCrawlRunLog.tsx';
 import { LeaderAvatar } from './LeaderAvatar.tsx';
+import { TopicWatchRunLog } from './TopicWatchRunLog.tsx';
 
 type PublishMode = 'auto_publish' | 'review_queue';
 
@@ -83,6 +85,7 @@ interface AutoCrawlDashboardState {
   activeRunId: string | null;
   hasApiKey: boolean;
   nextScheduledRunLabel: string;
+  scheduleToday?: ScheduleToday;
   runs: AutoCrawlRunRecord[];
   hasMorePending: boolean;
   pendingCandidates: AutoCrawlCandidateRecord[];
@@ -98,6 +101,48 @@ function holdReasonLabel(reason: string | null | undefined): string {
   return HOLD_REASON_LABELS[reason] ?? reason;
 }
 
+const scheduleTime = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+});
+
+function TodayScheduleStatus({ schedule }: { schedule: ScheduleToday }) {
+  const threshold = scheduleTime.format(new Date(schedule.alertAt));
+  const titles: Record<ScheduleToday['status'], string> = {
+    disabled: '定时采集已暂停',
+    not_due: `等待 ${scheduleTime.format(new Date(schedule.dueAt))} 触发`,
+    waiting: '已到计划时间，等待启动',
+    overdue: `截至 ${threshold} 仍未启动`,
+    running: schedule.retry === 'in_progress' ? '定时补跑中' : '定时任务运行中',
+    completed: '本轮完成',
+    completed_zero: '本轮完成 · 无新增发布',
+    partial: '定时采集部分失败',
+    failed: '定时采集失败或中断',
+  };
+  const warning = ['overdue', 'partial', 'failed'].includes(schedule.status);
+  const blockerHint = schedule.blocker === 'search_unavailable'
+    ? '请在「AI 设置」检查联网检索配置。'
+    : schedule.blocker === 'another_run' ? '另一个采集轮次仍标为运行中，请检查该轮日志及采集服务。' : null;
+  const hint = blockerHint ?? (schedule.status === 'overdue' ? '请检查服务及调度器是否运行；手动采集不计作这次定时任务。' : null);
+  const retryHint = schedule.status !== 'disabled' && (schedule.retry === 'exhausted' ? '自动补跑次数已用完，请展开日志检查原因。'
+    : schedule.retry === 'eligible' ? '请查看失败明细；调度将按冷却策略检查是否补跑。' : null);
+  return (
+    <section aria-labelledby="today-schedule-heading" className={`rounded-lg border p-4 ${warning || schedule.startedLate
+      ? 'border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200'
+      : 'border-slate-200 bg-white text-slate-700 dark:border-slate-800 dark:bg-[#11141B] dark:text-slate-200'}`}>
+      <h2 id="today-schedule-heading" className="text-sm font-semibold">今日定时采集状态</h2>
+      <div role={warning ? 'alert' : 'status'} className="mt-1.5 flex flex-wrap items-baseline gap-x-3 gap-y-1 text-xs">
+        <strong>{titles[schedule.status]}</strong>
+        <span className="tabular-nums">{schedule.date} · 北京时间</span>
+        {schedule.firstStartedAt && (
+          <span className="tabular-nums">首次启动 {scheduleTime.format(new Date(schedule.firstStartedAt))}{schedule.startedLate ? '（启动已超时）' : ''}</span>
+        )}
+        {schedule.latestRunItemsPublished !== null && <span>最新定时轮次发布 {schedule.latestRunItemsPublished} 条</span>}
+      </div>
+      {(hint || retryHint) && <p className="mt-1.5 text-xs">{hint ?? retryHint}</p>}
+    </section>
+  );
+}
+
 export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) {
   const [state, setState] = useState<AutoCrawlDashboardState | null>(null);
   const [loading, setLoading] = useState(true);
@@ -105,6 +150,7 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [logRefreshVersion, setLogRefreshVersion] = useState(0);
+  const [logType, setLogType] = useState<'people' | 'topics'>('people');
 
   // Config draft fields
   const [enabled, setEnabled] = useState(true);
@@ -371,7 +417,18 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
 
   return (
     <div className="space-y-6">
-      <AutoCrawlRunLog activeRunDate={activeRun ? publicationDate(new Date(activeRun.startedAt)) : null} refreshVersion={logRefreshVersion} />
+      {state?.scheduleToday && !statusError && <TodayScheduleStatus schedule={state.scheduleToday} />}
+      <div className="space-y-2">
+        <div role="group" aria-label="每日抓取同步日志类型" className="flex flex-wrap gap-2">
+          {(['people', 'topics'] as const).map(type => <button key={type} type="button" onClick={() => setLogType(type)} aria-pressed={type === logType}
+            className="rounded-md border border-slate-200 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 aria-pressed:border-sky-500 aria-pressed:bg-sky-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 dark:aria-pressed:border-sky-500 dark:aria-pressed:bg-slate-800">
+            {type === 'people' ? '人物任务' : '话题任务'}
+          </button>)}
+        </div>
+        {logType === 'people'
+          ? <AutoCrawlRunLog activeRunDate={activeRun ? publicationDate(new Date(activeRun.startedAt)) : null} refreshVersion={logRefreshVersion} />
+          : <TopicWatchRunLog />}
+      </div>
       {statusError && (
         <div role="alert" className="p-3 rounded-lg border border-rose-200 dark:border-rose-900/60 text-xs text-rose-700 dark:text-rose-300 flex flex-wrap items-center gap-3">
           <span>{statusError}</span>
@@ -445,9 +502,9 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
       </div>
 
       {/* Alerts */}
-      {state && !state.hasApiKey && (
+      {state && !state.hasApiKey && state.scheduleToday?.blocker !== 'search_unavailable' && (
         <div className="p-3.5 rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 text-xs text-amber-800 dark:text-amber-300">
-          尚未配置联网采集密钥。请在「AI 设置」中添加 DeepSeek API Key。
+          联网检索服务暂不可用，请在「AI 设置」检查配置。
         </div>
       )}
 

@@ -1,4 +1,4 @@
-import { publicationDate } from './publicationWindow.ts';
+import { beijingDayBounds, publicationDate } from './publicationWindow.ts';
 
 export const AUTO_CRAWL_DEFAULTS_VERSION = 2;
 export const MAX_LOOKBACK_DAYS = 30;
@@ -131,6 +131,55 @@ export function scheduledRetryState(run: ScheduledOutcome | null): 'in_progress'
   if (retryExhausted(run)) return 'exhausted';
   if (run.finishedAt && !completedScheduleDate(run)) return 'eligible';
   return null;
+}
+
+export interface ScheduleToday {
+  date: string;
+  dueAt: string;
+  alertAt: string;
+  status: 'disabled' | 'not_due' | 'waiting' | 'overdue' | 'running' | 'completed' | 'completed_zero' | 'partial' | 'failed';
+  blocker: 'search_unavailable' | 'another_run' | null;
+  firstStartedAt: string | null;
+  startedLate: boolean;
+  runId: string | null;
+  latestRunItemsPublished: number | null;
+  retry: ReturnType<typeof scheduledRetryState>;
+}
+
+export function describeScheduleToday(input: {
+  now: Date;
+  enabled: boolean;
+  scheduleHourUtc8: number;
+  hasApiKey: boolean;
+  anotherRunActive: boolean;
+  latestScheduled: (ScheduledOutcome & { id: string; itemsPublished: number }) | null;
+  firstStartedAt: Date | null;
+}): ScheduleToday {
+  const date = publicationDate(input.now);
+  const { start } = beijingDayBounds(date);
+  const dueAt = new Date(start.getTime() + input.scheduleHourUtc8 * 3_600_000);
+  const alertAt = new Date(dueAt.getTime() + 15 * 60_000);
+  const run = input.latestScheduled;
+  const todayRun = run && publicationDate(run.startedAt) === date ? run : null;
+  const firstStartedAt = todayRun ? input.firstStartedAt ?? todayRun.startedAt : null;
+  const blocker = !todayRun && input.enabled && input.now >= dueAt
+    ? !input.hasApiKey ? 'search_unavailable' : input.anotherRunActive ? 'another_run' : null
+    : null;
+  let status: ScheduleToday['status'];
+  if (!input.enabled) status = 'disabled';
+  else if (!todayRun) status = input.now < dueAt ? 'not_due' : input.now < alertAt ? 'waiting' : 'overdue';
+  else if (todayRun.status === 'running') status = 'running';
+  else if (completedScheduleDate(todayRun)) status = todayRun.itemsPublished > 0 ? 'completed' : 'completed_zero';
+  else status = todayRun.status === 'completed' ? 'partial' : 'failed';
+
+  return {
+    date, status, blocker, dueAt: dueAt.toISOString(), alertAt: alertAt.toISOString(),
+    firstStartedAt: firstStartedAt?.toISOString() ?? null,
+    startedLate: !!firstStartedAt && firstStartedAt >= alertAt,
+    runId: todayRun?.id ?? null,
+    latestRunItemsPublished: todayRun?.itemsPublished ?? null,
+    retry: scheduledRetryState(todayRun),
+  };
 }
 
 export function staleRunCutoff(now: Date): Date {

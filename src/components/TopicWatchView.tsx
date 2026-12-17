@@ -1,0 +1,336 @@
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { BellPlus, ExternalLink } from 'lucide-react';
+import { useAuth } from '../context/AuthContext.tsx';
+import { apiDelete, apiGet, apiPatch, apiPost } from '../lib/api.ts';
+import { beijingDayBounds, publicationDate } from '../lib/publicationWindow.ts';
+import { publicCrawlCitationUrl } from '../lib/sourceEvidence.ts';
+import { topicCoverageLabel, topicFailureLabel, topicHighlightLabel, topicSourceLabel, topicSyncLabel, topicTime } from '../lib/topicWatchLabels.ts';
+import type { TopicAvailability, TopicDayResponse, TopicEntryCard, TopicEntryRef, TopicFeedPage, TopicFeedScope, TopicInput, TopicPerspectiveRange, TopicPerspectiveStatement, TopicPerspectivesResponse, TopicSubscription, TopicSyncSummary } from '../types/topicWatch.ts';
+import { WorkspaceDialog } from './WorkspaceDialog.tsx';
+
+const surface = 'rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900';
+const button = 'rounded-lg border border-slate-300 px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100 focus-visible:outline-2 focus-visible:outline-sky-500 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800';
+const primary = 'rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-700 focus-visible:outline-2 focus-visible:outline-sky-500 disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900';
+const field = 'mt-1 min-w-0 w-full rounded-lg border border-slate-300 bg-transparent px-3 py-2 text-sm dark:border-slate-700 dark:[color-scheme:dark]';
+const quiet = 'text-sm text-slate-600 dark:text-slate-400';
+const dialogPanel = `${surface} w-full max-w-lg max-h-[85dvh] overflow-y-auto p-5 shadow-xl`;
+const privacy = '外部搜源仅接收必要的检索词；分析只接收话题与必要的公开证据节选。请勿输入姓名、账号或其他私人信息。';
+const scopeLabels = { today: '今日新增', unread: '未读', history: '历史' } as const;
+const perspectiveRangeLabels = { '7d': '近7天', '30d': '近30天', all: '全部' } as const;
+const sectionLabels = { pool: '我的关注池', perspectives: '各方观点', analysis: '观点变化', manage: '话题管理' } as const;
+
+type Section = keyof typeof sectionLabels;
+type FormState = { kind: 'create' } | { kind: 'edit' | 'delete'; topic: TopicSubscription };
+
+function usePrivateRead<T>(url: string | null, revision = 0) {
+  const [result, setResult] = useState<{ url: string; data?: T; error?: string }>();
+  useEffect(() => {
+    if (!url) return;
+    const controller = new AbortController();
+    void apiGet<T>(url, { noStore: true, signal: controller.signal }).then(data => {
+      if (!controller.signal.aborted) setResult({ url, data });
+    }, error => {
+      if (!controller.signal.aborted) setResult(old => ({ url, data: old?.url === url ? old.data : undefined,
+        error: error instanceof Error ? error.message : '连接异常，请重试。' }));
+    });
+    return () => controller.abort();
+  }, [url, revision]);
+  return result?.url === url ? result : undefined;
+}
+
+function ErrorLine({ children }: { children?: string }) {
+  return children ? <p role="alert" className="text-sm text-red-700 dark:text-red-300">{children}</p> : null;
+}
+
+function EvidenceContent({ item }: { item: TopicEntryCard }) {
+  const link = publicCrawlCitationUrl(item.canonicalUrl);
+  return <>
+    <div className={`flex flex-wrap gap-x-3 gap-y-1 ${quiet}`}>
+      <strong className="text-slate-800 dark:text-slate-100">{item.speaker}</strong><span>{topicSourceLabel[item.kind]}</span>
+      {item.isBackfill && <span>历史回填</span>}
+    </div>
+    {item.summary !== item.quote && <p className="font-medium [overflow-wrap:anywhere]">{item.summary}</p>}
+    <div className={quiet}>原文节选</div>
+    <blockquote className="border-l-2 border-slate-200 pl-3 text-sm whitespace-pre-wrap [overflow-wrap:anywhere] dark:border-slate-700">{item.quote}</blockquote>
+    {item.forecast && <dl className={`grid gap-1 sm:grid-cols-[6em_1fr] ${quiet}`}>
+      <dt>原文目标</dt><dd>{item.forecast.targetQuote}</dd>
+      {item.forecast.unitQuote && <><dt>计价单位</dt><dd>{item.forecast.unitQuote}</dd></>}
+      {item.forecast.horizonQuote && <><dt>时间区间</dt><dd>{item.forecast.horizonQuote}</dd></>}
+      {item.forecast.conditionQuote && <><dt>前提</dt><dd>{item.forecast.conditionQuote}</dd></>}
+    </dl>}
+    <div className={`flex flex-wrap gap-x-4 gap-y-1 ${quiet}`}>
+      <span title={item.sourcePublishedAt ?? '来源只提供日期'}>原文日期 {item.publishedDay}</span>
+      <time dateTime={item.firstAddedAt} title="北京时间">首次入池 {item.firstAddedDay} · 北京时间 {topicTime(item.firstAddedAt).split(' ').at(-1)}</time>
+    </div>
+    {link && <a className="inline-flex items-center gap-1 text-sm font-medium text-sky-700 underline underline-offset-2 dark:text-sky-300" href={link.href} target="_blank" rel="noreferrer noopener"><ExternalLink size={14} aria-hidden="true" /> 查看原文</a>}
+  </>;
+}
+
+function TopicSync({ sync, available }: { sync: TopicSyncSummary; available: boolean }) {
+  const latest = sync.latest;
+  return <section aria-label="话题同步状态" className={`${surface} space-y-2 p-4`}>
+    <div className="flex flex-wrap items-center justify-between gap-2"><h2 className="text-sm font-semibold">同步状态</h2><span className={quiet}>{!available && ['waiting_first', 'waiting_daily', 'running'].includes(sync.state) ? '自动采集不可用' : topicSyncLabel[sync.state]}</span></div>
+    {available && sync.waitReason && <p className={quiet}>{topicFailureLabel[sync.waitReason]}</p>}
+    <p className={quiet}>上次完整同步：{sync.lastCompletedAt ? `${topicTime(sync.lastCompletedAt)}（北京时间）` : '尚无'}</p>
+    {latest && <details open={latest.status === 'partial' || latest.status === 'failed' ? true : undefined} className="text-sm">
+      <summary className="cursor-pointer">{latest.day} · <span>发现 {latest.discovered} 条候选</span> · 已核验入池 {latest.inserted} 条</summary>
+      <ul className={`mt-2 space-y-2 ${quiet}`}>
+        {latest.coverage.map(source => <li key={source.kind}>
+          <span>{topicSourceLabel[source.kind]}：{topicCoverageLabel[source.status]}</span>
+          {source.status !== 'unavailable' && <span>（{source.from} 至 {source.to}）</span>}
+          {source.gap && source.status !== 'unavailable' && <p>回溯上限之外未补采：{source.gap.from} 至 {source.gap.to}</p>}
+          {Object.entries(source.reasons).map(([key, total]) => <p key={key}>{topicFailureLabel[key as keyof typeof topicFailureLabel] ?? '信源受限'}：{total}</p>)}
+        </li>)}
+      </ul>
+    </details>}
+  </section>;
+}
+
+function PerspectiveStatement({ statement, onEvidence }: { statement: TopicPerspectiveStatement; onEvidence(): void }) {
+  return <li className="space-y-2 rounded-lg border border-slate-200 p-3 dark:border-slate-800">
+    <div className={`flex flex-wrap gap-x-3 gap-y-1 ${quiet}`}>
+      <strong className="text-slate-800 dark:text-slate-100">{statement.speaker}</strong>
+      <span>{topicSourceLabel[statement.kind]}</span>
+      {!statement.isCurrentRule && <span>旧规则收录</span>}
+      {statement.duplicateCount > 1 && <span>同原话收录 {statement.duplicateCount} 条</span>}
+    </div>
+    <blockquote className="text-sm whitespace-pre-wrap [overflow-wrap:anywhere]">{statement.quote}</blockquote>
+    <div className={`flex flex-wrap items-center gap-x-3 gap-y-2 ${quiet}`}>
+      <span>原文日期 {statement.publishedDay}</span><span>首次入池 {statement.firstAddedDay}</span>
+      <button type="button" className={button} aria-label={`查看 ${statement.speaker} 的原话证据`} onClick={onEvidence}>查看原话证据</button>
+    </div>
+  </li>;
+}
+
+function TopicPerspectives({ read, range, onRange, onEvidence }: {
+  read?: { data?: TopicPerspectivesResponse; error?: string };
+  range: TopicPerspectiveRange; onRange(value: TopicPerspectiveRange): void; onEvidence(entryId: string): void;
+}) {
+  const data = read?.data;
+  const statementById = new Map(data?.statements.map(statement => [statement.id, statement]) ?? []);
+  return <section aria-label="各方观点比较" className={`${surface} space-y-4 p-4`}>
+    <div className="space-y-1">
+      <h2 className="font-semibold">各方观点与相近判断</h2>
+      <p className={quiet}>按已核验的公开原话比较不同发言人。人数按当前范围内的不同发言人计数；重复转载、同一人的重复表达不会增加发言人数。统计只代表已收录材料，不代表全网民意或预测准确率。</p>
+    </div>
+    <div role="group" aria-label="首次入池时间范围" className="flex flex-wrap gap-2">
+      {(Object.keys(perspectiveRangeLabels) as TopicPerspectiveRange[]).map(key =>
+        <button key={key} type="button" aria-pressed={range === key} className={`${button} aria-pressed:border-sky-500 aria-pressed:ring-1 aria-pressed:ring-sky-500`} onClick={() => onRange(key)}>{perspectiveRangeLabels[key]}</button>)}
+    </div>
+    <ErrorLine>{read?.error}</ErrorLine>
+    {!read && <p role="status" className={quiet}>正在比较各方观点…</p>}
+    {data && <>
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+        <div className="rounded-lg bg-slate-50 p-3 dark:bg-slate-800/70"><div className="text-xl font-semibold">{data.counts.speakers}</div><div className={quiet}>位不同发言人</div></div>
+        <div className="rounded-lg bg-slate-50 p-3 dark:bg-slate-800/70"><div className="text-xl font-semibold">{data.counts.statements}</div><div className={quiet}>条不同表述</div></div>
+        <div className="rounded-lg bg-slate-50 p-3 dark:bg-slate-800/70"><div className="text-xl font-semibold">{data.counts.sources}</div><div className={quiet}>篇来源</div></div>
+        <div className="rounded-lg bg-slate-50 p-3 dark:bg-slate-800/70"><div className="text-xl font-semibold">{data.counts.groups}</div><div className={quiet}>组相近判断</div></div>
+      </div>
+      <p className={quiet}>范围按首次入池日期计算；每条原话仍单独展示原文日期。分析于 {topicTime(data.generatedAt)}（北京时间）。</p>
+      {data.semanticState === 'unavailable' && <p role="status" className={`rounded-lg bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-950/40 dark:text-amber-200`}>跨措辞的相似观点统计暂不可用；以下仅保留口径明确的价格目标相近组，逐人观点仍完整可用。</p>}
+      {data.truncated && <p role="status" className={quiet}>共 {data.totalEntries} 条入池材料，当前只比较最近 {data.analyzedStatements} 条不同表述；未比较的表述不会计入下面的数量。</p>}
+      {!data.statements.length ? <p className={`rounded-lg bg-slate-50 p-4 ${quiet} dark:bg-slate-800/60`}>这个时间范围内还没有已核验观点。</p> : <>
+        <section aria-label="相似观点统计" className="space-y-3">
+          <div><h3 className="font-semibold">相似观点统计</h3><p className={quiet}>AI 只建议相近组；服务端按发言人、原话和原文来源重算人数，并拒绝口径冲突的价格预测归组。</p></div>
+          {!data.groups.length && <p className={`rounded-lg bg-slate-50 p-3 ${quiet} dark:bg-slate-800/60`}>当前没有足够证据组成相似观点组；所有逐人观点仍保留在下方。</p>}
+          {data.groups.map(group => <article key={group.id} aria-label={`相近判断：${group.label}`} className="space-y-3 rounded-xl border border-slate-200 p-4 dark:border-slate-800">
+            <div className="space-y-1"><h4 className="font-semibold">{group.label}</h4>
+              <div className={`flex flex-wrap gap-x-3 gap-y-1 ${quiet}`}><span>{group.speakerCount} 位发言人 · {group.statementCount} 条不同表述</span><span>独立原文 {group.sourceCount} 篇</span>
+                {group.sourceReferenceCount > group.sourceCount && <span>共找到 {group.sourceReferenceCount} 篇引用</span>}
+              </div>
+              {group.independentSourceWarning && <p className="text-sm text-amber-800 dark:text-amber-300">其中部分发言人来自同一原文，不代表独立来源共同支持。</p>}
+            </div>
+            <ul className="space-y-2">{group.statements.map(statement => <PerspectiveStatement key={`${group.id}-${statement.id}`} statement={statement} onEvidence={() => onEvidence(statement.entryId)} />)}</ul>
+          </article>)}
+        </section>
+        <section aria-label="逐人观点" className="space-y-3">
+          <div><h3 className="font-semibold">逐人观点</h3><p className={quiet}>按核验时的发言人显示名归并，尚未建立全局人物 ID；同名可能不是同一人，同一人的多条不同判断会全部保留。</p></div>
+          {data.speakers.map(speaker => <article key={speaker.speaker} className="space-y-3 rounded-xl border border-slate-200 p-4 dark:border-slate-800">
+            <div className="flex flex-wrap items-baseline justify-between gap-2"><h4 className="font-semibold">{speaker.speaker}</h4><span className={quiet}>{speaker.statementIds.length} 条不同表述 · 最近入池 {speaker.latestFirstAddedDay}</span></div>
+            <ul className="space-y-2">{speaker.statementIds.map(id => {
+              const statement = statementById.get(id);
+              return statement ? <PerspectiveStatement key={id} statement={statement} onEvidence={() => onEvidence(statement.entryId)} /> : null;
+            })}</ul>
+          </article>)}
+        </section>
+      </>}
+    </>}
+  </section>;
+}
+
+function TopicFollow() {
+  const [revision, setRevision] = useState(0);
+  const refresh = useCallback(() => setRevision(value => value + 1), []);
+  const config = usePrivateRead<{ topics: TopicSubscription[]; availability: TopicAvailability }>('/api/topics', revision);
+  const topics = config?.data?.topics ?? [];
+  const availability = config?.data?.availability;
+  const [section, setSection] = useState<Section>('pool');
+  const [scope, setScope] = useState<TopicFeedScope>('today');
+  const [page, setPage] = useState(1);
+  const [selected, setSelected] = useState('');
+  const [day, setDay] = useState('');
+  const [perspectiveRange, setPerspectiveRange] = useState<TopicPerspectiveRange>('7d');
+  const [today, setToday] = useState(() => publicationDate(new Date()));
+  const [form, setForm] = useState<FormState | null>(null);
+  const [ref, setRef] = useState<TopicEntryRef | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [actionError, setActionError] = useState('');
+  const write = useRef<AbortController | null>(null);
+  useEffect(() => () => write.current?.abort(), []);
+  const currentTopic = topics.find(item => item.id === selected) ?? (section === 'pool' ? undefined : topics[0]);
+  const topicId = currentTopic?.id;
+  const dayQuery = section === 'analysis' && day ? day : today;
+  const feedParams = new URLSearchParams({ scope, page: String(page), ...(scope === 'today' ? { day: today } : {}), ...(topicId ? { topicId } : {}) });
+  const feed = usePrivateRead<TopicFeedPage>(topics.length && section === 'pool' ? `/api/topics/feed?${feedParams}` : null, revision);
+  const daily = usePrivateRead<TopicDayResponse>(topicId && section !== 'manage' && section !== 'perspectives' ? `/api/topics/${topicId}/day?day=${dayQuery}` : null, revision);
+  const perspectives = usePrivateRead<TopicPerspectivesResponse>(topicId && section === 'perspectives'
+    ? `/api/topics/${topicId}/perspectives?range=${perspectiveRange}` : null, revision);
+  const evidence = usePrivateRead<{ item: TopicEntryCard }>(ref ? `/api/topics/${ref.topicId}/entries/${ref.entryId}` : null);
+  const sync = daily?.data?.sync;
+  const shouldPoll = availability === 'ready' && topics.some(item => item.enabled) && dayQuery === today && section !== 'manage' && section !== 'perspectives' &&
+    (!sync || ['waiting_first', 'waiting_daily', 'running', 'partial', 'failed'].includes(sync.state));
+  useEffect(() => {
+    const checkDay = () => {
+      const current = publicationDate(new Date());
+      if (current === today) return;
+      setToday(current);
+      if (scope === 'today') setPage(1);
+    };
+    const whenVisible = () => { if (document.visibilityState === 'visible') { checkDay(); refresh(); } };
+    document.addEventListener('visibilitychange', whenVisible);
+    const timer = shouldPoll ? window.setInterval(whenVisible, 30_000) : undefined;
+    // A completed topic stops polling, but the default day is still live.
+    const midnight = window.setTimeout(checkDay, Math.max(1, beijingDayBounds(today).end.getTime() - Date.now()));
+    return () => { document.removeEventListener('visibilitychange', whenVisible); window.clearInterval(timer); window.clearTimeout(midnight); };
+  }, [refresh, scope, shouldPoll, today]);
+
+  function openForm(value: FormState | null) { setActionError(''); setForm(value); }
+  async function perform<T>(request: (signal: AbortSignal) => Promise<T>, onSuccess?: (value: T) => void) {
+    if (write.current) return;
+    const controller = new AbortController();
+    write.current = controller;
+    setBusy(true); setActionError('');
+    try {
+      const result = await request(controller.signal);
+      if (!controller.signal.aborted) { onSuccess?.(result); refresh(); }
+    } catch (error) {
+      if (!controller.signal.aborted) setActionError(error instanceof Error ? error.message : '操作失败，请重试。');
+    } finally {
+      write.current = null;
+      if (!controller.signal.aborted) setBusy(false);
+    }
+  }
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const values = new FormData(event.currentTarget);
+    const split = (key: string) => String(values.get(key) ?? '').split(/[,，\n]/u).map(term => term.trim()).filter(Boolean);
+    const input: TopicInput = { query: String(values.get('query') ?? '').trim(), aliases: split('aliases'), excludes: split('excludes') };
+    const editing = form?.kind === 'edit' ? form.topic.id : null;
+    void perform(signal => editing
+      ? apiPatch<{ topic: TopicSubscription }>(`/api/topics/${editing}`, input, { signal })
+      : apiPost<{ topic: TopicSubscription }>('/api/topics', input, { signal }), result => {
+      openForm(null); setSelected(result.topic.id); setSection('pool'); setScope('today'); setPage(1);
+    });
+  }
+  const formTopic = form && 'topic' in form ? form.topic : undefined;
+  const analysis = daily?.data?.analysis;
+  const firstAdd = !topics.length && !!config?.data;
+  const noResults = scope === 'unread' ? '没有未读观点。' : availability === 'ready' && scope === 'today' && topicId && sync?.state === 'completed'
+    ? '本轮无已核验新增。' : scope === 'today' ? '今天尚未收到已核验观点。可选择话题查看同步状态。' : '暂无已核验的历史观点。';
+  return <div className="space-y-4">
+    <div className="flex flex-wrap gap-2">
+      <button className={primary} disabled={!config?.data || busy || topics.length >= 5} onClick={() => openForm({ kind: 'create' })}>新增话题</button>
+      <button className={button} onClick={refresh}>刷新关注池</button>
+      <span className={`self-center ${quiet}`}>{topics.length} / 5 个话题</span>
+    </div>
+    <ErrorLine>{config?.error}</ErrorLine>
+    {!form && <ErrorLine>{actionError}</ErrorLine>}
+    {availability === 'worker_disabled' && <p role="status" className={`${surface} ${quiet} p-3`}>自动搜源已暂停，历史观点仍可阅读。</p>}
+    {availability === 'search_unconfigured' && <p role="status" className={`${surface} ${quiet} p-3`}>公开搜源或分析服务尚未配置，历史观点仍可阅读。</p>}
+    {availability === 'provider_unavailable' && <p role="status" className={`${surface} ${quiet} p-3`}>暂时无法读取搜源或分析配置，历史观点仍可阅读。</p>}
+    {!config && <p role="status" className={quiet}>正在读取话题…</p>}
+    {firstAdd && <div className={`${surface} p-5`}><h2 className="font-semibold">还没有关注话题。</h2><p className={`mt-1 ${quiet}`}>先添加一个想长期追踪的问题，例如「比特币的价格 / 发展预测」。保存后自动排队，不需要在页面等待。</p></div>}
+    {!!topics.length && <>
+      <nav aria-label="话题功能" className="flex flex-wrap gap-2">{(Object.keys(sectionLabels) as Section[]).map(key => <button key={key} className={`${button} aria-pressed:border-sky-500 aria-pressed:ring-1 aria-pressed:ring-sky-500`} aria-pressed={section === key} onClick={() => { setSection(key); setPage(1); }}>{sectionLabels[key]}</button>)}</nav>
+      {section === 'manage' ? <section aria-label="已配置话题" className="space-y-3">{topics.map(item => <article key={item.id} className={`${surface} p-4 space-y-2`}>
+        <div className="font-medium [overflow-wrap:anywhere]">{item.query}</div>
+        <p className={quiet}>{item.enabled ? '追踪中' : '已暂停，保留历史'}{item.rulesChangedAt && ` · 规则更新于 ${topicTime(item.rulesChangedAt)}`}</p>
+        <div className="flex flex-wrap gap-2"><button className={button} disabled={busy} onClick={() => openForm({ kind: 'edit', topic: item })}>编辑</button>
+          <button className={button} disabled={busy} onClick={() => void perform(signal => apiPatch(`/api/topics/${item.id}`, { enabled: !item.enabled }, { signal }))}>{item.enabled ? '暂停' : '恢复'}</button>
+          <button className={button} disabled={busy} onClick={() => openForm({ kind: 'delete', topic: item })}>删除</button></div>
+      </article>)}</section> : <>
+        <div className="flex flex-wrap items-end gap-3">
+          <label className={`min-w-0 w-full sm:w-72 ${quiet}`}>筛选话题<select className={field} value={topicId ?? ''} onChange={event => { setSelected(event.target.value); setPage(1); }}>
+            {section === 'pool' && <option value="">全部话题</option>}{topics.map(item => <option key={item.id} value={item.id}>{item.query}</option>)}
+          </select></label>
+          {section === 'pool' ? <div role="group" aria-label="按入池范围筛选" className="flex flex-wrap gap-2">{(Object.keys(scopeLabels) as TopicFeedScope[]).map(key => <button key={key} aria-pressed={scope === key} className={`${button} aria-pressed:border-sky-500 aria-pressed:ring-1 aria-pressed:ring-sky-500`} onClick={() => { setScope(key); setPage(1); }}>{scopeLabels[key]}</button>)}</div>
+            : section === 'analysis' ? <label className={quiet}>分析日期（北京时间）<input type="date" className={field} max={today} value={dayQuery} onChange={event => setDay(event.target.value === today ? '' : event.target.value)} /></label>
+              : <span className={quiet}>观点范围按首次入池日期筛选</span>}
+        </div>
+        {section === 'pool' ? <section aria-label="关注池观点" className="space-y-3">
+          <ErrorLine>{feed?.error}</ErrorLine>
+          {!feed && <p role="status" className={quiet}>正在读取关注池…</p>}
+          {feed?.data?.total === 0 && !feed.error && <p className={`${surface} ${quiet} p-4`}>{noResults}</p>}
+          {feed?.data?.items.map(item => <article key={item.evidenceKey} className={`${surface} space-y-2 p-4`}>
+            <EvidenceContent item={item} />
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <ul aria-label="命中话题" className="flex flex-wrap gap-1">{item.topics.map(topic => <li key={topic.entryId} className="rounded-md bg-slate-100 px-2 py-1 text-xs [overflow-wrap:anywhere] dark:bg-slate-800">{topic.query}{!topic.usesCurrentRule && ' · 旧规则'}</li>)}</ul>
+              {item.isRead ? <span className={quiet}>已读</span> : <button className={button} disabled={busy} onClick={() => void perform(signal => apiPost('/api/topics/read', { items: item.topics.map(({ topicId, entryId }) => ({ topicId, entryId })) }, { signal }), () => {
+                if (scope === 'unread' && feed.data?.items.length === 1 && page > 1) setPage(value => value - 1);
+              })}>标记已读</button>}
+            </div>
+          </article>)}
+          {feed?.data && (page > 1 || feed.data.total > 25) && <div className="flex flex-wrap items-center gap-2"><button className={button} disabled={page <= 1} onClick={() => setPage(page - 1)}>上一页</button>
+            <span className={quiet}>第 {page} 页 · 共 {feed.data.total} 条</span><button className={button} disabled={page * 25 >= feed.data.total} onClick={() => setPage(page + 1)}>下一页</button></div>}
+        </section> : section === 'analysis' ? <section aria-label="每日观点变化" className={`${surface} space-y-3 p-4`}>
+          <h2 className="font-semibold">每日观点变化</h2><p className={quiet}>AI 基于已核验材料的引用整理，不是平台预测或投资建议。</p>
+          {!daily && <p role="status" className={quiet}>正在读取观点变化…</p>}
+          {analysis?.state === 'failed' && <p role="status" className={quiet}>{analysis.lastGood ? '分析暂不可用，以下为上一次成功的摘要。' : '分析暂不可用，已核验观点仍可在关注池阅读。'}</p>}
+          {analysis?.state === 'waiting' && <p className={quiet}>{availability !== 'ready' ? '自动分析当前不可用。' : analysis.lastGood ? '等待补充分析，以下为上一次成功的摘要。' : '尚未生成，等待采集和分析。'}</p>}
+          {analysis?.state === 'empty' && <p className={quiet}>{availability === 'ready' ? '本轮无已核验新增。' : '此日无已保存的分析。'}</p>}
+          {analysis?.lastGood && <>
+            <p className={quiet}>生成于 {topicTime(analysis.lastGood.generatedAt)}（北京时间）{analysis.lastGood.truncated && ' · 仅基于近期可用样本'}</p>
+            <ol className="divide-y divide-slate-200 dark:divide-slate-800">{analysis.lastGood.highlights.map((item, index) => <li key={index} className="space-y-2 py-3">
+              <p className="text-sm font-semibold">{item.aspect} · {topicHighlightLabel[item.kind]}</p><blockquote className="text-sm whitespace-pre-wrap [overflow-wrap:anywhere]">{item.text}</blockquote>
+              <div className="flex flex-wrap gap-2">{item.evidenceIds.map((entryId, i) => <button key={entryId} className={button} onClick={() => topicId && setRef({ topicId, entryId })}>查看证据 {i + 1}</button>)}</div>
+            </li>)}</ol>
+          </>}
+        </section> : <TopicPerspectives read={perspectives} range={perspectiveRange} onRange={setPerspectiveRange}
+          onEvidence={entryId => topicId && setRef({ topicId, entryId })} />}
+        <ErrorLine>{daily?.error}</ErrorLine>
+        {sync && <TopicSync sync={sync} available={availability === 'ready'} />}
+      </>}
+    </>}
+    {form && <WorkspaceDialog label={form.kind === 'delete' ? '删除话题' : form.kind === 'edit' ? '编辑话题' : '新增话题'} className="items-center justify-center p-4" onClose={() => !busy && openForm(null)}>
+      <div className={dialogPanel}>
+        {form.kind === 'delete' ? <div className="space-y-3"><h2 className="font-semibold">删除这个话题？</h2><p className={quiet}>「{form.topic.query}」及其关注池、已读和分析将被删除，此操作不能撤销。</p>
+          <ErrorLine>{actionError}</ErrorLine><div className="flex flex-wrap gap-2"><button className={button} disabled={busy} onClick={() => openForm(null)}>取消</button>
+            <button className={primary} disabled={busy} onClick={() => void perform(signal => apiDelete(`/api/topics/${form.topic.id}`, { signal }), () => { openForm(null); setSelected(''); setSection('pool'); setPage(1); })}>确认删除</button></div></div>
+          : <form onSubmit={submit} className="space-y-3"><h2 className="font-semibold">{form.kind === 'edit' ? '编辑话题' : '新增话题'}</h2>
+            <p className={quiet}>{privacy}</p>
+            <label className={`block ${quiet}`}>我想追踪<input className={field} name="query" required maxLength={240} autoFocus defaultValue={formTopic?.query} placeholder="例如：比特币的价格 / 发展预测" /></label>
+            <label className={`block ${quiet}`}>同义词（可选）<input className={field} name="aliases" defaultValue={formTopic?.aliases.join('，')} placeholder="最多 8 项，用逗号分隔，例如 BTC，Bitcoin" /></label>
+            <label className={`block ${quiet}`}>排除词（可选）<input className={field} name="excludes" defaultValue={formTopic?.excludes.join('，')} placeholder="最多 8 项，用逗号分隔" /></label>
+            {formTopic && <p className={quiet}>修改规则后，历史条目保留，后续按新规则收录。</p>}
+            <ErrorLine>{actionError}</ErrorLine><div className="flex flex-wrap gap-2"><button type="submit" disabled={busy} className={primary}>保存话题</button><button type="button" disabled={busy} className={button} onClick={() => openForm(null)}>取消</button></div>
+          </form>}
+      </div>
+    </WorkspaceDialog>}
+    {ref && <WorkspaceDialog label="观点证据" className="items-center justify-center p-4" onClose={() => setRef(null)}>
+      <div className={`${dialogPanel} space-y-3`}><div className="flex items-center justify-between"><h2 className="font-semibold">观点证据</h2><button className={button} onClick={() => setRef(null)}>关闭</button></div>
+        <ErrorLine>{evidence?.error}</ErrorLine>{!evidence && <p className={quiet} role="status">正在读取原文证据…</p>}{evidence?.data && <EvidenceContent item={evidence.data.item} />}
+      </div>
+    </WorkspaceDialog>}
+  </div>;
+}
+
+export function TopicWatchView() {
+  const { user, loading, openAuthModal } = useAuth();
+  return <div className="mx-auto max-w-4xl space-y-4 py-2">
+    <header className="space-y-1"><p className={`inline-flex items-center gap-2 ${quiet}`}><BellPlus size={16} aria-hidden="true" /> 个人投研</p>
+      <h1 className="text-2xl font-bold">话题追踪</h1><p className={quiet}>追踪一个问题，不局限于站内人物。公开来源核验后自动进入个人关注池；这不是全网覆盖，也不保证每天有新增。</p></header>
+    {user ? <TopicFollow key={`${user.authProvider}:${user.uid}`} /> : loading ? <p className={quiet} role="status">正在检查登录…</p> :
+      <section className={`${surface} space-y-3 p-5`}><h2 className="font-semibold">让关注的问题每天更新</h2><p className={quiet}>保存话题后回看最近 7 个北京时间自然日，常规日更每天 09:00 后排队，优先发现官网、机构和媒体的新观点。</p>
+        <button className={primary} onClick={openAuthModal}>登录后开始追踪</button></section>}
+  </div>;
+}

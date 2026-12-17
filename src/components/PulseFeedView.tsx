@@ -1,11 +1,12 @@
 import { forecastTarget } from '../lib/forecastTimeline.ts';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   BookmarkPlus,
   Check,
   ChevronDown,
   Copy,
   FileSearch,
+  Newspaper,
   Scale,
   Search,
   SlidersHorizontal,
@@ -30,11 +31,19 @@ import { ViewpointEvidenceStatus } from './ViewpointEvidenceStatus.tsx';
 import { publicationDate } from '../lib/publicationWindow.ts';
 import { ViewpointDates } from './ViewpointDates.tsx';
 import { DailyBriefingPanel } from './DailyBriefingPanel.tsx';
+import { WorkspaceDialog } from './WorkspaceDialog.tsx';
+
+type FeedPage = { viewpoints: ViewpointRecord[]; total: number };
+type FeedResult = { url: string } & ({ data: FeedPage; error?: never } | { data?: never; error: string });
 
 interface PulseFeedViewProps {
   active: boolean;
   refreshVersion: number;
   leaders: LeaderRecord[];
+  briefingOpen: boolean;
+  briefingNotices: React.ReactNode;
+  onOpenBriefing: () => void;
+  onCloseBriefing: () => void;
   onOpenEvidenceById: (id: string, trigger: HTMLElement) => Promise<void>;
   onSelectEvidence: (vp: ViewpointRecord) => void;
   onOpenLeader: (leaderId: string) => void;
@@ -58,6 +67,10 @@ export function PulseFeedView({
   active,
   refreshVersion,
   leaders,
+  briefingOpen,
+  briefingNotices,
+  onOpenBriefing,
+  onCloseBriefing,
   onOpenEvidenceById,
   onSelectEvidence,
   onOpenLeader,
@@ -127,22 +140,34 @@ export function PulseFeedView({
     followedDomains,
   ]);
 
-  const initialCachedFeed = getCachedApiGet<{ viewpoints: ViewpointRecord[]; total: number }>(feedUrl);
-  const [viewpoints, setViewpoints] = useState<ViewpointRecord[]>(() => initialCachedFeed?.viewpoints ?? []);
-  const [total, setTotal] = useState<number>(() => initialCachedFeed?.total ?? 0);
-  const [loading, setLoading] = useState<boolean>(() => !initialCachedFeed);
-  const [error, setError] = useState<string | null>(null);
+  const [feedResult, setFeedResult] = useState<FeedResult | null>(() => {
+    const data = getCachedApiGet<FeedPage>(feedUrl);
+    return data ? { url: feedUrl, data } : null;
+  });
+  // A response belongs to its filters, never to the next query while it is loading.
+  const result = feedResult?.url === feedUrl ? feedResult : null;
+  const viewpoints = result?.data?.viewpoints;
+  const total = result?.data?.total ?? 0;
+  const error = result?.error;
+  const loading = !result;
   const [retryVersion, setRetryVersion] = useState(0);
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const loadedFeedUrl = useRef(initialCachedFeed ? feedUrl : null);
   const previousWatchFilter = useRef(watchFilterKey);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
-  const resultStartRef = useRef<HTMLDivElement | null>(null);
+  const resultStartRef = useRef<HTMLElement | null>(null);
+  const shouldFocusResults = useRef(false);
 
   const todayIso = publicationDate(new Date());
 
+  useLayoutEffect(() => {
+    if (!active || briefingOpen || !shouldFocusResults.current) return;
+    shouldFocusResults.current = false;
+    resultStartRef.current?.focus({ preventScroll: true });
+    resultStartRef.current?.scrollIntoView({ block: 'start' });
+  }, [active, briefingOpen]);
+
   useEffect(() => {
-    if (!active) return;
+    if (!active || briefingOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== '/' || e.metaKey || e.ctrlKey || e.altKey) return;
       const target = e.target as HTMLElement | null;
@@ -161,7 +186,7 @@ export function PulseFeedView({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [active]);
+  }, [active, briefingOpen]);
 
   useEffect(() => {
     if (previousWatchFilter.current !== watchFilterKey) {
@@ -174,38 +199,29 @@ export function PulseFeedView({
   useEffect(() => {
     if (!active) return;
     let cancelled = false;
-    const accept = (res: { viewpoints: ViewpointRecord[]; total: number }) => {
+    const accept = (data: FeedPage) => {
       if (cancelled) return;
-      const lastPage = Math.max(1, Math.ceil(res.total / pageSize));
+      const lastPage = Math.max(1, Math.ceil(data.total / pageSize));
       if (page > lastPage) {
         invalidateApiCache('/api/viewpoints?');
         setPage(lastPage);
         return;
       }
-      loadedFeedUrl.current = feedUrl;
-      setViewpoints(res.viewpoints);
-      setTotal(res.total);
-      setLoading(false);
-      setError(null);
+      setFeedResult({ url: feedUrl, data });
     };
-    const cached = getCachedApiGet<{ viewpoints: ViewpointRecord[]; total: number }>(feedUrl);
+    const cached = getCachedApiGet<FeedPage>(feedUrl);
     if (cached) {
       accept(cached);
       return;
     }
 
-    // Returning to the same list can revalidate without collapsing it and losing scroll.
-    setLoading(loadedFeedUrl.current !== feedUrl);
-    setError(null);
-
     const timer = window.setTimeout(
       () => {
-        apiGet<{ viewpoints: ViewpointRecord[]; total: number }>(feedUrl)
+        apiGet<FeedPage>(feedUrl)
           .then(accept)
           .catch((err) => {
             if (!cancelled) {
-              setError(err instanceof Error ? err.message : '加载观点流失败');
-              setLoading(false);
+              setFeedResult({ url: feedUrl, error: err instanceof Error ? err.message : '加载观点流失败' });
             }
           });
       },
@@ -249,23 +265,22 @@ export function PulseFeedView({
 
   const advancedFilterCount = useMemo(() => {
     let count = 0;
-    if (dateBasis === 'recorded') count += 1;
     if (day) count += 1;
-    if (platformFilter !== 'all') count += 1;
     if (viewpointType !== 'all') count += 1;
     if (verification !== 'all') count += 1;
     if (selectedLeaderIds.length > 0) count += 1;
     return count;
-  }, [dateBasis, day, platformFilter, viewpointType, verification, selectedLeaderIds]);
+  }, [day, viewpointType, verification, selectedLeaderIds]);
 
   const hasAnyActiveFilter =
-    domain !== 'all' || watchlistOnly || search.trim().length > 0 || advancedFilterCount > 0;
+    dateBasis === 'recorded' || platformFilter !== 'all' || domain !== 'all' || watchlistOnly ||
+    search.trim().length > 0 || advancedFilterCount > 0;
 
   // Group viewpoints chronologically by display date for a calmer, scannable stream rhythm
   const groupedByDate = useMemo(() => {
     const groups: Array<{ dateKey: string; items: ViewpointRecord[] }> = [];
     const map = new Map<string, ViewpointRecord[]>();
-    for (const vp of viewpoints) {
+    for (const vp of viewpoints ?? []) {
       const dateKey =
         dateBasis === 'recorded'
           ? publicationDate(new Date(vp.createdAt))
@@ -286,13 +301,24 @@ export function PulseFeedView({
       {/* Clean Single-Row Header */}
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-5 border-b border-slate-200 dark:border-slate-800">
         <div className="space-y-1 max-w-2xl">
-          <h1 className="text-xl font-semibold tracking-tight text-slate-900 dark:text-slate-50 [text-wrap:balance]">
-            {dateBasis === 'recorded'
-              ? t('最近补录', 'Recently Added')
-              : !day && days === null
-                ? t('观点历史库', 'Viewpoint Archive')
-                : t('近期异动流', 'Pulse Feed')}
-          </h1>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <h1 className="text-xl font-semibold tracking-tight text-slate-900 dark:text-slate-50 [text-wrap:balance]">
+              {dateBasis === 'recorded'
+                ? t('最近入库', 'Recently Added')
+                : !day && days === null
+                  ? t('观点历史库', 'Viewpoint Archive')
+                  : t('近期异动流', 'Pulse Feed')}
+            </h1>
+            <button
+              type="button"
+              aria-haspopup="dialog"
+              onClick={onOpenBriefing}
+              className="inline-flex min-h-9 items-center gap-1.5 rounded-md px-2 text-xs font-medium whitespace-nowrap text-blue-700 hover:bg-blue-50 dark:text-blue-400 dark:hover:bg-blue-950/40"
+            >
+              <Newspaper className="h-3.5 w-3.5" aria-hidden="true" />
+              {t('今日 3 分钟早报', 'Daily 3-Minute Briefing')}
+            </button>
+          </div>
           <p className="text-sm text-slate-500 dark:text-slate-400">
             {dateBasis === 'recorded'
               ? t(
@@ -353,7 +379,7 @@ export function PulseFeedView({
           aria-label={t('日期口径', 'Date basis')}
         >
           {([
-            { basis: 'source', label: t('按来源日期', 'Source date') },
+            { basis: 'source', label: t('按原文日期', 'Original publication date') },
             { basis: 'recorded', label: t('按入库日期', 'Recorded date') },
           ] as const).map(option => (
             <button
@@ -423,6 +449,27 @@ export function PulseFeedView({
             ))}
           </select>
 
+          <select
+            value={platformFilter}
+            onChange={(e) => {
+              setPage(1);
+              setPlatformFilter(e.target.value);
+            }}
+            className="h-9 max-w-full px-3 text-xs font-medium rounded-md bg-white dark:bg-[#11141B] border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-600/25"
+            aria-label={t('按信源类型筛选', 'Filter by source platform')}
+          >
+            <option value="all">{t('全部信源', 'All Sources')}</option>
+            <option value="paper">{t('学术论文 / arXiv', 'Academic Papers')}</option>
+            <option value="youtube">{t('YouTube 访谈', 'YouTube')}</option>
+            <option value="x">{t('X 帖子', 'X Posts')}</option>
+            <option value="social">{t('公开社交媒体', 'Social Platforms')}</option>
+            <option value="podcast">{t('播客逐字稿', 'Podcasts')}</option>
+            <option value="interview">{t('媒体访谈与报道', 'Interviews')}</option>
+            <option value="filing">{t('财报与监管披露', 'Earnings & Filings')}</option>
+            <option value="news">{t('报道、公告与公开文章', 'Reports, Releases & Essays')}</option>
+            <option value="manual">{t('手动录入', 'Manual')}</option>
+          </select>
+
           {/* Watchlist Toggle */}
           <button
             type="button"
@@ -478,16 +525,11 @@ export function PulseFeedView({
               className={`w-3.5 h-3.5 transition-transform ${advancedOpen ? 'rotate-180' : ''}`}
             />
           </button>
-
-          {/* Compact Result Counter */}
-          <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400 ml-auto whitespace-nowrap">
-            {loading ? t('加载中…', 'Loading…') : t(`共 ${total} 条`, `${total} entries`)}
-          </span>
         </div>
 
         {showWatchlistHelp && !hasWatchlist && (
           <p id="watchlist-help" role="status" className="text-xs text-slate-600 dark:text-slate-400">
-            请先在上方「订阅配置」或人物档案页添加关注人物/赛道。
+            {t('请先在「今日 3 分钟早报 → 订阅配置」或人物档案页添加关注。', 'Add a watch in Daily Briefing → Watchlist, or on a leader profile.')}
           </p>
         )}
 
@@ -510,30 +552,6 @@ export function PulseFeedView({
                 />
               </label>
 
-              {/* Platform */}
-              <select
-                value={platformFilter}
-                onChange={(e) => {
-                  const next = e.target.value;
-                  if (next !== 'all' && dateBasis === 'source' && !day && (days === 2 || days === 7)) setDays(null);
-                  setPage(1);
-                  setPlatformFilter(next);
-                }}
-                className="h-8 px-2.5 text-xs font-medium rounded-md bg-white dark:bg-[#11141B] border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 shrink-0"
-                aria-label={t('按信源类型筛选', 'Filter by source platform')}
-              >
-                <option value="all">{t('全部信源', 'All Sources')}</option>
-                <option value="paper">{t('学术论文 / arXiv', 'Academic Papers')}</option>
-                <option value="youtube">{t('YouTube 访谈', 'YouTube')}</option>
-                <option value="x">{t('X 帖子', 'X Posts')}</option>
-                <option value="social">{t('公开社交媒体', 'Social Platforms')}</option>
-                <option value="podcast">{t('播客逐字稿', 'Podcasts')}</option>
-                <option value="interview">{t('媒体访谈与报道', 'Interviews')}</option>
-                <option value="filing">{t('财报与监管披露', 'Earnings & Filings')}</option>
-                <option value="news">{t('报道、公告与公开文章', 'Reports, Releases & Essays')}</option>
-                <option value="manual">{t('手动录入', 'Manual')}</option>
-              </select>
-
               {/* Viewpoint Type */}
               <select
                 value={viewpointType}
@@ -555,10 +573,8 @@ export function PulseFeedView({
                 aria-label="预测复盘状态"
                 value={verification}
                 onChange={(event) => {
-                  const next = event.target.value;
-                  if (next !== 'all' && dateBasis === 'source' && !day && (days === 2 || days === 7)) setDays(null);
                   setPage(1);
-                  setVerification(next);
+                  setVerification(event.target.value);
                 }}
                 className="h-8 px-2.5 text-xs font-medium rounded-md bg-white dark:bg-[#11141B] border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 shrink-0"
               >
@@ -674,11 +690,7 @@ export function PulseFeedView({
         {!advancedOpen && advancedFilterCount > 0 && (
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
             <span>{t('已生效筛选：', 'Active filters:')}</span>
-            {dateBasis === 'recorded' && <span>{t('按最近补录排序', 'Sorted by added date')}</span>}
             {day && <span className="font-mono">{t(`日期 ${day}`, `Date ${day}`)}</span>}
-            {platformFilter !== 'all' && (
-              <span>{PLATFORM_LABELS[platformFilter as keyof typeof PLATFORM_LABELS] ?? platformFilter}</span>
-            )}
             {viewpointType !== 'all' && (
               <span>
                 {VIEWPOINT_TYPE_LABELS[viewpointType as keyof typeof VIEWPOINT_TYPE_LABELS] ??
@@ -702,30 +714,29 @@ export function PulseFeedView({
         )}
       </div>
 
-      <DailyBriefingPanel
-        active={active}
-        refreshVersion={refreshVersion}
-        leaders={leaders}
-        onOpenEvidenceById={onOpenEvidenceById}
-        onSelectEvidence={onSelectEvidence}
-        onOpenLeader={onOpenLeader}
-        onStartPkPair={onStartPkPair}
-        onShowRecordedDay={(date) => {
-          resetAllFilters();
-          setDateBasis('recorded');
-          setDay(date);
-          setAdvancedOpen(false);
-          resultStartRef.current?.focus({ preventScroll: true });
-          resultStartRef.current?.scrollIntoView({ block: 'start' });
-        }}
-      />
-
-      <div ref={resultStartRef} tabIndex={-1} className="scroll-mt-16" aria-label={t('观点列表', 'Viewpoint results')} />
+      <section
+        ref={resultStartRef}
+        tabIndex={-1}
+        className="scroll-mt-16 space-y-3"
+        aria-label={t('观点列表', 'Viewpoint results')}
+      >
+      <div className="flex items-baseline justify-between gap-3">
+        <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+          {t('筛选结果', 'Results')}
+        </h2>
+        <span role="status" className="text-xs font-mono tabular-nums text-slate-600 dark:text-slate-400">
+          {loading ? t('加载中…', 'Loading…') : error
+            ? t('结果暂不可用', 'Results unavailable') : t(`共 ${total} 条`, `${total} entries`)}
+        </span>
+      </div>
       {/* Error State */}
       {error && (
         <div className="p-4 rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/40 text-xs text-red-700 dark:text-red-300">
           <p role="alert">{error}</p>
-          <button type="button" onClick={() => setRetryVersion((version) => version + 1)} className="mt-2 font-semibold underline">
+          <button type="button" onClick={() => {
+            setFeedResult(null);
+            setRetryVersion((version) => version + 1);
+          }} className="mt-2 font-semibold underline">
             {t('重试', 'Retry')}
           </button>
         </div>
@@ -742,7 +753,7 @@ export function PulseFeedView({
             </div>
           ))}
         </div>
-      ) : viewpoints.length === 0 ? (
+      ) : !viewpoints?.length ? (
         <div className="py-16 px-6 text-center rounded-lg bg-white dark:bg-[#11141B] border border-slate-200 dark:border-slate-800 space-y-3">
           <p className="text-sm font-medium text-slate-700 dark:text-slate-300">
             {t('当前筛选条件下暂无符合条件的观点记录', 'No matching viewpoints under current filters')}
@@ -988,7 +999,7 @@ export function PulseFeedView({
           <button
             type="button"
             disabled={page === 1 || loading}
-            onClick={() => { setLoading(true); setPage((value) => value - 1); }}
+            onClick={() => setPage((value) => value - 1)}
             className="rounded-md border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#11141B] px-3.5 py-2 font-medium hover:bg-slate-50 dark:hover:bg-slate-900 disabled:opacity-40"
           >
             {t('上一页', 'Previous')}
@@ -999,13 +1010,55 @@ export function PulseFeedView({
           <button
             type="button"
             disabled={page * pageSize >= total || loading}
-            onClick={() => { setLoading(true); setPage((value) => value + 1); }}
+            onClick={() => setPage((value) => value + 1)}
             className="rounded-md border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#11141B] px-3.5 py-2 font-medium hover:bg-slate-50 dark:hover:bg-slate-900 disabled:opacity-40"
           >
             {t('下一页', 'Next')}
           </button>
         </nav>
       )}
+      </section>
+
+      <WorkspaceDialog
+        open={active && briefingOpen}
+        label={t('今日 3 分钟早报', 'Daily 3-Minute Briefing')}
+        className="justify-end overscroll-none overflow-hidden"
+        onClose={onCloseBriefing}
+      >
+        <div className="flex h-full w-full max-w-4xl flex-col bg-white shadow-xl dark:bg-[#11141B]">
+          <header className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-200 px-4 py-2 dark:border-slate-800 sm:px-5">
+            <h2 className="text-base font-semibold">{t('今日 3 分钟早报', 'Daily 3-Minute Briefing')}</h2>
+            <button
+              type="button"
+              onClick={onCloseBriefing}
+              className="inline-flex min-h-10 items-center gap-1.5 rounded-md px-2 text-xs font-medium text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+              {t('关闭早报', 'Close briefing')}
+            </button>
+          </header>
+          {briefingNotices && <div className="shrink-0 space-y-2 p-4">{briefingNotices}</div>}
+          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+            <DailyBriefingPanel
+              active={active && briefingOpen}
+              refreshVersion={refreshVersion}
+              leaders={leaders}
+              onOpenEvidenceById={onOpenEvidenceById}
+              onSelectEvidence={onSelectEvidence}
+              onOpenLeader={onOpenLeader}
+              onStartPkPair={onStartPkPair}
+              onShowRecordedDay={(date) => {
+                shouldFocusResults.current = true;
+                resetAllFilters();
+                setDateBasis('recorded');
+                setDay(date);
+                setAdvancedOpen(false);
+                onCloseBriefing();
+              }}
+            />
+          </div>
+        </div>
+      </WorkspaceDialog>
     </div>
   );
 }

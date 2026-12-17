@@ -19,6 +19,107 @@ const readableSource = {
   sourceTitle: 'Interview with the researcher',
 };
 
+test('platform labels in storage, the pending queue and run totals follow actual X permalinks', async () => {
+  const media = 'https://fox.com/story/fixture';
+  const profile = 'https://x.com/fixture';
+  const post = 'https://twitter.com/fixture/status/12345';
+  const prior = { ...item({ sourceUrl: media, platform: 'x', evidenceQuote: 'The industry needs more storage for renewable energy.' }), id: 'old-x', leaderId: 'leader-1', runId: 'old-run', status: 'pending', sourceDateVerified: true };
+  const h = createHarness({
+    now: '2026-12-07T00:15:00Z',
+    existingCandidates: [prior],
+    search: () => ({ items: [item({ platform: 'x', sourceUrl: media }), item({ platform: 'x', sourceUrl: profile }), item({ platform: 'news', sourceUrl: post })], groundingSources: [] }),
+    sources: { [post]: readableSource },
+  });
+  assert.equal((await h.readStatus()).pendingCandidates[0].platform, 'news');
+  assert.equal(h.state.candidates[0].platform, 'x', 'reading the queue does not rewrite legacy rows');
+  await h.tick();
+  assert.deepEqual(h.state.candidates.slice(1).map(row => [row.platform, row.status]), [
+    ['news', 'pending'], ['social', 'pending'], ['x', 'auto_published'],
+  ]);
+  assert.equal(h.state.raws[0].platform, 'x');
+  assert.deepEqual(Array.from(h.run().details[0].sourceChecks, (check: { xPost: boolean }) => check.xPost), [false, false, true]);
+  assert.equal((await h.readLogs('2026-12-07')).runs[0].itemsPublishedOnX, 1);
+  await h.approve(prior.id);
+  assert.equal(h.state.raws.find(raw => raw.sourceUrl === media)?.platform, 'news');
+});
+
+test('historical X counts use the candidate URL, exclude approvals and admit missing audit rows', async () => {
+  const row = { id: 'old-run', trigger: 'scheduled', startedAt: new Date('2026-12-07T00:00:05Z'), itemsPublished: 2, details: [] };
+  const h = createHarness({ existingRuns: [row, { ...row, id: 'incomplete-audit' }], existingCandidates: [
+    { runId: row.id, status: 'auto_published', platform: 'x', sourceUrl: 'https://example.com/article-about-x' },
+    { runId: row.id, status: 'auto_published', platform: 'news', sourceUrl: 'https://x.com/fixture/status/6789' },
+    { runId: row.id, status: 'approved', platform: 'x', sourceUrl: 'https://x.com/fixture/status/321' },
+  ] });
+  const { runs } = await h.readLogs('2026-12-07');
+  assert.equal(runs.find((run: { id: string }) => run.id === row.id)?.itemsPublishedOnX, 1);
+  assert.equal(runs.find((run: { id: string }) => run.id === 'incomplete-audit')?.itemsPublishedOnX, null);
+});
+
+test('schedule status distinguishes before due, grace, and overdue when only manual or prior-day runs exist', async () => {
+  const h = createHarness({ now: '2026-12-06T23:59:00Z', existingRuns: [
+    { id: 'old', trigger: 'scheduled', status: 'completed', startedAt: new Date('2026-12-06T00:00:00Z') },
+    { id: 'manual', trigger: 'manual', status: 'running', startedAt: new Date('2026-12-06T23:50:00Z') },
+  ] });
+  assert.equal((await h.readStatus()).scheduleToday.status, 'not_due');
+  h.setTime('2026-12-07T00:14:59Z');
+  assert.equal((await h.readStatus()).scheduleToday.status, 'waiting');
+  h.setTime('2026-12-07T00:15:00Z');
+  const { scheduleToday } = await h.readStatus();
+  assert.equal(scheduleToday.status, 'overdue');
+  assert.equal(scheduleToday.blocker, 'another_run');
+  assert.equal(scheduleToday.firstStartedAt, null);
+  assert.equal(scheduleToday.alertAt, '2026-12-07T00:15:00.000Z');
+  const yesterdayRunning = createHarness({ now: '2026-12-07T00:15:00Z', existingRuns: [
+    { id: 'stale', trigger: 'scheduled', status: 'running', startedAt: new Date('2026-12-06T15:50:00Z') },
+  ] });
+  const overnight = (await yesterdayRunning.readStatus()).scheduleToday;
+  assert.equal(overnight.status, 'overdue');
+  assert.equal(overnight.blocker, 'another_run');
+});
+
+test('schedule reports late starts, incomplete and exhausted attempts, and completed zero separately', async () => {
+  const cases = [
+    { status: 'running', finishedAt: null, leadersFailed: 0, retryOfRunId: null, expect: 'running', retry: null },
+    { status: 'completed', finishedAt: new Date('2026-12-07T00:16:00Z'), leadersFailed: 0, retryOfRunId: null, itemsPublished: 2, expect: 'completed', retry: null },
+    { status: 'completed', finishedAt: new Date('2026-12-07T00:16:00Z'), leadersFailed: 0, retryOfRunId: null, expect: 'completed_zero', retry: null },
+    { status: 'completed', finishedAt: new Date('2026-12-07T00:16:00Z'), leadersFailed: 1, retryOfRunId: null, expect: 'partial', retry: 'eligible' },
+    { status: 'failed', finishedAt: new Date('2026-12-07T00:16:00Z'), leadersFailed: 1, retryOfRunId: 'old-run', expect: 'failed', retry: 'exhausted' },
+  ];
+  for (const trial of cases) {
+    const h = createHarness({ now: '2026-12-07T00:18:00Z', existingRuns: [{ id: 'new-run', trigger: 'scheduled',
+      startedAt: new Date('2026-12-07T00:15:00Z'), errorMessage: null, itemsPublished: 0, ...trial }] });
+    const { scheduleToday } = await h.readStatus();
+    assert.equal(scheduleToday.status, trial.expect);
+    assert.equal(scheduleToday.retry, trial.retry);
+    assert.equal(scheduleToday.startedLate, true);
+  }
+});
+
+test('an on-time scheduled start is not reclassified as late by a later retry or manual run', async () => {
+  const h = createHarness({ now: '2026-12-07T01:00:00Z', existingRuns: [
+    { id: 'first', trigger: 'scheduled', status: 'completed', leadersFailed: 1, itemsPublished: 1, startedAt: new Date('2026-12-07T00:00:05Z') },
+    { id: 'retry', trigger: 'scheduled', retryOfRunId: 'first', status: 'completed', leadersFailed: 0, errorMessage: null,
+      itemsPublished: 0, startedAt: new Date('2026-12-07T00:20:00Z'), finishedAt: new Date('2026-12-07T00:30:00Z') },
+    { id: 'manual', trigger: 'manual', status: 'completed', startedAt: new Date('2026-12-07T00:50:00Z') },
+  ] });
+  const { scheduleToday } = await h.readStatus();
+  assert.equal(scheduleToday.status, 'completed_zero');
+  assert.equal(scheduleToday.runId, 'retry');
+  assert.equal(scheduleToday.latestRunItemsPublished, 0, 'counts refer to the latest scheduled attempt, not the whole day');
+  assert.equal(scheduleToday.startedLate, false);
+  assert.equal(scheduleToday.firstStartedAt, '2026-12-07T00:00:05.000Z');
+});
+
+test('schedule checks the saved hour and separates disabled schedules from unavailable search', async () => {
+  const opts = { now: '2026-12-07T02:15:00Z', hasApiKey: false, config: { scheduleHourUtc8: 10 } };
+  const { scheduleToday } = await createHarness(opts).readStatus();
+  assert.equal(scheduleToday.status, 'overdue');
+  assert.equal(scheduleToday.blocker, 'search_unavailable');
+  assert.equal(scheduleToday.alertAt, '2026-12-07T02:15:00.000Z');
+  const paused = await createHarness({ ...opts, config: { ...opts.config, enabled: false } }).readStatus();
+  assert.equal(paused.scheduleToday.status, 'disabled');
+});
+
 test('a run that could not be created is retried later the same day', async () => {
   const harness = createHarness({ failRunInsert: true });
   await harness.tick();
@@ -423,6 +524,41 @@ test('only explicit original publication dates found in source HTML permit auto-
       assert.equal(harness.state.viewpoints.length, hold ? 0 : 1);
       assert.equal(harness.state.candidates[0].holdReason, hold ? 'date_unverified' : null);
       assert.equal(harness.run().details[0].sourceChecks[0].outcome, hold ? 'date_unverified' : 'verified');
+    });
+  }
+});
+
+test('article JSON-LD supplies a date only when it identifies the exact original page', async t => {
+  const url = 'https://example.com/interview';
+  const article = { '@type': 'NewsArticle', mainEntityOfPage: { '@id': url }, datePublished: '2026-12-07T09:00:00+08:00' };
+  const cases = [
+    { name: 'matching original article in a graph', json: { '@graph': [article] }, publish: true },
+    { name: 'unrelated recommended article', json: { ...article, mainEntityOfPage: 'https://example.com/recommended' }, publish: false },
+    { name: 'publication date missing', json: { ...article, datePublished: undefined, dateModified: '2026-12-07' }, publish: false },
+    { name: 'conflicting first publication dates', json: article, meta: '<meta name="datePublished" content="2026-12-06">', publish: false },
+    { name: 'repeated meta field with another date', json: article,
+      meta: '<meta name="datePublished" content="2026-12-07"><meta itemprop="datePublished" content="2026-12-06">', publish: false },
+    { name: 'repeated structured time with another date', json: article,
+      prefix: '<time itemprop="datePublished" datetime="2026-12-07"></time><time itemprop="datePublished" datetime="2026-12-06"></time>', publish: false },
+    { name: 'article explicitly republished', json: article, prefix: '<p>This article was originally published on June 14, 2024.</p>', publish: false },
+    { name: 'reprint attribution appears in the source footer', json: article, prefix: '<footer><p>Editorial credit</p><p>Originally published by another publisher.</p></footer>', publish: false },
+    { name: 'article without its own page identity', json: { ...article, mainEntityOfPage: undefined }, publish: false },
+    { name: 'inconsistent article identities', json: { ...article, url: 'https://example.com/other' }, publish: false },
+  ];
+  for (const { name, json, meta = '', prefix = '', publish } of cases) {
+    await t.test(name, async t => {
+      const body = `<html><head>${meta}<script type="application/ld+json">${JSON.stringify(json)}</script></head><body><article>${prefix}<p>${readableSource.rawText}</p></article></body></html>`;
+      t.mock.method(Resolver.prototype, 'resolve4', async () => ['93.184.215.14']);
+      t.mock.method(https, 'get', (_url: URL, _options: object, receive: (response: EventEmitter) => void) => {
+        const response = Object.assign(new EventEmitter(), { statusCode: 200, headers: { 'content-type': 'text/html' } });
+        receive(response);
+        queueMicrotask(() => { response.emit('data', Buffer.from(body)); response.emit('end'); });
+        return new EventEmitter();
+      });
+      const harness = createHarness({ search: () => ({ items: [item()], groundingSources: [] }), readSource: readPublicSource });
+      await harness.tick();
+      assert.equal(harness.run().itemsPublished, publish ? 1 : 0);
+      assert.equal(harness.state.candidates[0]?.holdReason, publish ? null : 'date_unverified');
     });
   }
 });

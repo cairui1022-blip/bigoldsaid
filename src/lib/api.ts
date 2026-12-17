@@ -127,9 +127,19 @@ async function buildHeaders(includeJson = true): Promise<Record<string, string>>
 export interface ApiGetOptions {
   fresh?: boolean;
   ttlMs?: number;
+  noStore?: boolean;
+  signal?: AbortSignal;
 }
 
 export async function apiGet<T>(url: string, options?: ApiGetOptions): Promise<T> {
+  const fetchData = async () => {
+    const headers = await buildHeaders(false);
+    const res = await fetch(url, { headers, signal: options?.signal, ...(options?.noStore ? { cache: 'no-store' } : {}) });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error((data as { error?: string }).error || `Request failed (${res.status})`);
+    return data as T;
+  };
+  if (options?.noStore || options?.signal) return fetchData();
   const ttlMs = options?.ttlMs ?? DEFAULT_GET_TTL_MS;
   const cacheKey = makeCacheKey(url);
   const now = Date.now();
@@ -145,15 +155,7 @@ export async function apiGet<T>(url: string, options?: ApiGetOptions): Promise<T
     }
   }
 
-  const requestPromise = (async () => {
-    const headers = await buildHeaders(false);
-    const res = await fetch(url, { headers });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      throw new Error((data as { error?: string }).error || `Request failed (${res.status})`);
-    }
-    return data as T;
-  })().then((data) => {
+  const requestPromise = fetchData().then((data) => {
     // An invalidated or superseded request must not repopulate the cache.
     if (inflightGets.get(cacheKey) === requestPromise) {
       const doneAt = Date.now();
@@ -187,11 +189,12 @@ function isReadOnlyPost(url: string): boolean {
   );
 }
 
-export async function apiPost<T>(url: string, body: unknown): Promise<T> {
+export async function apiPost<T>(url: string, body: unknown, options?: { signal?: AbortSignal }): Promise<T> {
   const headers = await buildHeaders(true);
   const res = await fetch(url, {
     method: 'POST',
     headers,
+    signal: options?.signal,
     body: JSON.stringify(body),
   });
   const data = await res.json().catch(() => ({}));
@@ -219,11 +222,12 @@ export async function apiPut<T>(url: string, body: unknown): Promise<T> {
   return data as T;
 }
 
-export async function apiPatch<T>(url: string, body: unknown): Promise<T> {
+export async function apiPatch<T>(url: string, body: unknown, options?: { signal?: AbortSignal }): Promise<T> {
   const headers = await buildHeaders(true);
   const res = await fetch(url, {
     method: 'PATCH',
     headers,
+    signal: options?.signal,
     body: JSON.stringify(body),
   });
   const data = await res.json().catch(() => ({}));
@@ -234,11 +238,12 @@ export async function apiPatch<T>(url: string, body: unknown): Promise<T> {
   return data as T;
 }
 
-export async function apiDelete<T>(url: string): Promise<T> {
+export async function apiDelete<T>(url: string, options?: { signal?: AbortSignal }): Promise<T> {
   const headers = await buildHeaders(false);
   const res = await fetch(url, {
     method: 'DELETE',
     headers,
+    signal: options?.signal,
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {

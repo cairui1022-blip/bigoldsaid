@@ -1,0 +1,292 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { test } from 'node:test';
+import { Pool } from 'pg';
+import { TopicWatchRepository } from '../src/db/topicWatchRepository.ts';
+import { shiftTopicDay } from '../src/lib/topicWatchPolicy.ts';
+import { publicationDate } from '../src/lib/publicationWindow.ts';
+import type { TopicEvidence, TopicSourceResult } from '../src/types/topicWatch.ts';
+
+const dbUrl = process.env.TOPIC_WATCH_TEST_DATABASE_URL;
+const privateTopic = (query: string) => ({ query, aliases: [], excludes: [] });
+
+// Never fall back to the application's environment or database URL.
+async function withIsolatedSchema(run: (pool: Pool, repo: TopicWatchRepository) => Promise<void>) {
+  const schema = `topic_watch_test_${randomUUID().replaceAll('-', '')}`;
+  const root = new Pool({ connectionString: dbUrl });
+  let pool: Pool | undefined;
+  try {
+    await root.query(`CREATE SCHEMA "${schema}"`);
+    pool = new Pool({ connectionString: dbUrl, options: `-c search_path=${schema}` });
+    await run(pool, new TopicWatchRepository(pool));
+  } finally {
+    await pool?.end();
+    await root.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+    await root.end();
+  }
+}
+
+test('incremental migration preserves existing data and enforces the account cap across connections', { skip: !dbUrl }, async () => {
+  await withIsolatedSchema(async (pool, repo) => {
+    await pool.query('CREATE TABLE old_seed (value text); INSERT INTO old_seed VALUES (\'baseline\')');
+    const otherProcess = new TopicWatchRepository(pool);
+    await Promise.all([repo.ensureReady(), otherProcess.ensureReady()]);
+    assert.equal((await pool.query('SELECT value FROM old_seed')).rows[0].value, 'baseline');
+    for (const name of ['能源追踪', '金融科技', '比特币监管', '宏观利率']) await repo.addTopic('owner-a', privateTopic(name));
+    const [{ id }] = await repo.listTopics('owner-a');
+    await repo.updateTopic('owner-a', id, { enabled: false });
+    const paused = await pool.query('SELECT version FROM topic_subscriptions WHERE id = $1', [id]);
+    assert.equal(paused.rows[0].version, 2);
+    const created = await Promise.allSettled([
+      repo.addTopic('owner-a', privateTopic('黄金价格')),
+      otherProcess.addTopic('owner-a', privateTopic('美国国债')),
+    ]);
+    assert.equal(created.filter(result => result.status === 'fulfilled').length, 1);
+    assert.equal(created.find(result => result.status === 'rejected')?.reason.code, 'topic_limit');
+    assert.equal((await repo.listTopics('owner-a')).length, 5);
+    assert.equal((await repo.listTopics('owner-b')).length, 0);
+    await assert.rejects(repo.addTopic('owner-a', { query: '　比特币监管　', aliases: [], excludes: [] }), { code: 'duplicate_rule' });
+    assert.equal(await repo.deleteTopic('owner-b', id), false);
+  });
+});
+
+const atNine = (day: string) => new Date(`${day}T09:00:00+08:00`);
+const source = (kind: 'official' | 'media', searched: boolean, evidence: TopicEvidence[] = []): TopicSourceResult => ({
+  kind, searched, status: searched ? 'searched' : 'search_failed', needsRetry: !searched,
+  discovered: evidence.length, blocked: 0, reasons: searched ? {} : { search_failed: 1 }, evidence,
+});
+const original = (key: string, publishedDay: string): TopicEvidence => ({
+  evidenceKey: key, canonicalUrl: 'https://example.com/original', sourceTitle: 'Fixture source', speaker: 'Fixture Author',
+  quote: 'Bitcoin adoption depends on institutional custody.', summary: '采用取决于机构托管。',
+  kind: 'official', publishedDay, verifiedAt: new Date().toISOString(),
+});
+
+test('当每日十次额度用完时，下一轮优先服务漏掉的话题', { skip: !dbUrl }, async () => {
+  await withIsolatedSchema(async (pool, repo) => {
+    const today = publicationDate(new Date());
+    const yesterday = shiftTopicDay(today, -1);
+    const topics = [];
+    for (let i = 0; i < 11; i++) {
+      const topic = await repo.addTopic(`owner-${i % 3}`, privateTopic(`容量回归话题 ${i}`));
+      topics.push(topic);
+      await pool.query(`UPDATE topic_subscriptions SET created_at=to_timestamp($2), updated_at=to_timestamp($2) WHERE id=$1`, [topic.id, 1000 + i]);
+    }
+    const firstTen: string[] = [];
+    for (let i = 0; i < 10; i++) {
+      const work = (await repo.claimTopicWork(atNine(yesterday)))!;
+      assert.ok(work);
+      firstTen.push(work.id);
+      await repo.recordTopicSource(work, source('official', true));
+      await repo.recordTopicSource(work, source('media', true));
+      assert.equal(await repo.finishTopicWork(work, new Date()), true);
+    }
+    assert.equal(await repo.claimTopicWork(atNine(yesterday)), null);
+    assert.deepEqual(firstTen, topics.slice(0, 10).map(topic => topic.id));
+    // Physical attempt budgets come from PostgreSQL wall time. Move only the
+    // fixture's previous day bucket rather than injecting a production clock.
+    await pool.query('UPDATE topic_watch_daily_usage SET day=$1 WHERE day=$2', [yesterday, today]);
+    const next = await repo.claimTopicWork(atNine(today));
+    assert.equal(next?.id, topics[10].id);
+    assert.equal(next?.trigger, 'first');
+  });
+});
+
+test('a shared slot, replay, checkpoint-only retry and logical-day versus actual admission', { skip: !dbUrl }, async () => {
+  await withIsolatedSchema(async (pool, repo) => {
+    const day = publicationDate(new Date());
+    const yesterday = shiftTopicDay(day, -1);
+    const topic = await repo.addTopic('A', privateTopic('比特币发展'));
+    const other = new TopicWatchRepository(pool);
+    const contenders = await Promise.all([repo.claimTopicWork(atNine(yesterday)), other.claimTopicWork(atNine(yesterday))]);
+    assert.equal(contenders.filter(Boolean).length, 1);
+    const first = contenders.find(work => work)!;
+    assert.equal(first.id, topic.id);
+    const result = source('official', true, [original('one', yesterday)]);
+    assert.deepEqual(await repo.recordTopicSource(first, result), { accepted: true, inserted: 1 });
+    assert.deepEqual(await repo.recordTopicSource(first, result), { accepted: true, inserted: 0 });
+    assert.equal((await pool.query('SELECT first_added_day, is_backfill FROM topic_watch_entries')).rows[0].first_added_day, day);
+    assert.equal((await pool.query('SELECT is_backfill FROM topic_watch_entries')).rows[0].is_backfill, true);
+    await repo.recordTopicSource(first, source('media', false));
+    assert.equal(await repo.finishTopicWork(first, new Date()), true);
+    await pool.query('UPDATE topic_watch_runs SET finished_at = clock_timestamp() - interval \'6 minutes\'');
+    const retry = (await other.claimTopicWork(atNine(yesterday)))!;
+    assert.ok(retry);
+    assert.deepEqual(retry.remaining.map(entry => entry.kind), ['media']);
+    assert.equal(await repo.canWriteTopicWork(first), false);
+    assert.equal((await repo.recordTopicSource(first, result)).accepted, false);
+    await other.recordTopicSource(retry, source('media', true));
+    await other.finishTopicWork(retry, new Date());
+    assert.equal(await repo.claimTopicWork(new Date(`${day}T08:59:59+08:00`)), null);
+    const daily = (await repo.claimTopicWork(atNine(day)))!;
+    assert.equal(daily.trigger, 'daily');
+    const newer = original('two', day);
+    assert.deepEqual(await repo.recordTopicSource(daily, source('official', true, [original('one', yesterday), newer])), { accepted: true, inserted: 1 });
+    await repo.recordTopicSource(daily, source('media', true));
+    await repo.finishTopicWork(daily, new Date());
+    assert.equal((await pool.query('SELECT * FROM topic_watch_entries')).rowCount, 2);
+    assert.equal((await pool.query('SELECT * FROM topic_watch_attempts')).rowCount, 3);
+  });
+});
+
+test('a restart rechecks the last searched day for later publications without re-adding known ones', { skip: !dbUrl }, async () => {
+  await withIsolatedSchema(async (_pool, repo) => {
+    const today = publicationDate(new Date());
+    const before = shiftTopicDay(today, -4);
+    await repo.addTopic('A', privateTopic('比特币发展'));
+    const first = (await repo.claimTopicWork(atNine(before)))!;
+    const known = { ...original('already-seen', before), sourcePublishedAt: `${before}T08:00:00+08:00` };
+    const late = { ...original('later-same-day', before), sourcePublishedAt: `${before}T18:00:00+08:00` };
+    await repo.recordTopicSource(first, source('official', true, [known]));
+    await repo.recordTopicSource(first, source('media', true));
+    await repo.finishTopicWork(first, atNine(before));
+
+    const resumed = (await repo.claimTopicWork(atNine(today)))!;
+    for (const window of resumed.remaining) assert.equal(window.from, before, window.kind);
+    const official = resumed.remaining.find(window => window.kind === 'official')!;
+    const visible = [known, late].filter(item => item.publishedDay >= official.from && item.publishedDay <= official.to);
+    assert.deepEqual(await repo.recordTopicSource(resumed, source('official', true, visible)), { accepted: true, inserted: 1 });
+    await repo.recordTopicSource(resumed, source('media', true));
+    await repo.finishTopicWork(resumed, atNine(today));
+    const history = await repo.listTopicEntries('A', { scope: 'history', page: 1 });
+    assert.deepEqual(history?.items.map(item => item.evidenceKey).sort(), ['already-seen', 'later-same-day']);
+  });
+});
+
+test('pause, edit and delete revoke writes while a late worker cannot clear a new lease', { skip: !dbUrl }, async () => {
+  await withIsolatedSchema(async (pool, repo) => {
+    const now = new Date();
+    const a = await repo.addTopic('A', privateTopic('比特币发展'));
+    for (const change of ['pause', 'edit', 'delete']) {
+      if (change === 'edit') await repo.updateTopic('A', a.id, { enabled: true });
+      const running = (await repo.claimTopicWork(now))!;
+      assert.ok(running);
+      if (change === 'pause') await repo.updateTopic('A', a.id, { enabled: false });
+      if (change === 'edit') await repo.updateTopic('A', a.id, { query: '比特币监管' });
+      if (change === 'delete') await repo.deleteTopic('A', a.id);
+      assert.equal((await repo.recordTopicSource(running, source('official', true, [original(change, running.day)]))).accepted, false);
+      assert.equal(await repo.finishTopicWork(running, now), false);
+    }
+    assert.equal((await pool.query('SELECT * FROM topic_watch_attempts')).rowCount, 0);
+    assert.equal((await pool.query('SELECT * FROM topic_watch_entries')).rowCount, 0);
+    assert.equal((await pool.query('SELECT sum(attempts)::int AS count FROM topic_watch_daily_usage')).rows[0].count, 3);
+  });
+});
+
+test('expired attempts stop running and a never-completed category keeps the missed window visible', { skip: !dbUrl }, async () => {
+  await withIsolatedSchema(async (pool, repo) => {
+    const now = new Date();
+    const day = publicationDate(now);
+    const oldDay = shiftTopicDay(day, -8);
+    await repo.addTopic('A', privateTopic('比特币发展'));
+    const old = (await repo.claimTopicWork(atNine(oldDay)))!;
+    await repo.recordTopicSource(old, source('media', false));
+    await pool.query('UPDATE topic_watch_runs SET lease_until=clock_timestamp()-interval \'1 second\'');
+    await pool.query('UPDATE topic_watch_worker_slot SET lease_until=clock_timestamp()-interval \'1 second\'');
+    const next = (await repo.claimTopicWork(atNine(day)))!;
+    assert.equal((await pool.query('SELECT status FROM topic_watch_attempts WHERE id=$1', [old.attemptId])).rows[0].status, 'cancelled');
+    assert.deepEqual(next.remaining.find(item => item.kind === 'media'), {
+      kind: 'media', from: shiftTopicDay(day, -6), to: day, gap: { from: shiftTopicDay(oldDay, -6), to: shiftTopicDay(day, -7) },
+    });
+    assert.equal(await repo.finishTopicWork(old, now), false);
+    assert.equal(await repo.canWriteTopicWork(next), true);
+  });
+});
+
+test('feed groups evidence only within the same user and marks only the requested association', { skip: !dbUrl }, async () => {
+  await withIsolatedSchema(async (_pool, repo) => {
+    const day = publicationDate(new Date());
+    const one = await repo.addTopic('A', privateTopic('比特币发展'));
+    const two = await repo.addTopic('A', privateTopic('比特币监管'));
+    await repo.addTopic('B', privateTopic('比特币发展'));
+    for (let i = 0; i < 3; i++) {
+      const work = (await repo.claimTopicWork(atNine(day)))!;
+      assert.ok(work);
+      await repo.recordTopicSource(work, source('official', true, [original('shared', day)]));
+      await repo.recordTopicSource(work, source('media', true));
+      await repo.finishTopicWork(work, new Date());
+    }
+    const all = (await repo.listTopicEntries('A', { scope: 'today', page: 1 }))!;
+    assert.equal(all.total, 1);
+    assert.equal(all.items.length, 1);
+    assert.equal(all.items[0].topics.length, 2);
+    const { topicId, entryId } = all.items[0].topics.find(item => item.topicId === one.id)!;
+    assert.equal(await repo.getTopicEntry('B', topicId, entryId), null);
+    assert.equal(await repo.getTopicEntry('A', two.id, entryId), null);
+    assert.equal(await repo.markTopicRead('B', [{ topicId, entryId }]), 0);
+    assert.equal((await repo.getTopicEntry('A', topicId, entryId))?.isRead, false);
+    assert.equal(await repo.markTopicRead('A', [{ topicId, entryId }]), 1);
+    const unread = (await repo.listTopicEntries('A', { scope: 'unread', page: 1 }))!;
+    assert.deepEqual(unread.items[0].topics.map(item => item.topicId), [two.id]);
+    assert.equal(await repo.listTopicEntries('B', { scope: 'today', topicId, page: 1 }), null);
+    assert.equal(await repo.getTopicDay('B', topicId, day), null);
+  });
+});
+
+test('perspective source reads are owner-scoped, range-scoped, and cache plans stay private', { skip: !dbUrl }, async () => {
+  await withIsolatedSchema(async (pool, repo) => {
+    const today = publicationDate(new Date());
+    const oldDay = shiftTopicDay(today, -40);
+    const first = await repo.addTopic('A', privateTopic('比特币观点'));
+    const second = await repo.addTopic('B', privateTopic('比特币观点'));
+    for (const [owner, topic] of [['A', first], ['B', second]] as const) {
+      await pool.query(`INSERT INTO topic_watch_entries
+        (id, topic_id, evidence_key, rule_key, evidence, first_added_at, first_added_day, is_backfill)
+        VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7,false)`, [
+        randomUUID(), topic.id, `entry-${owner}`, 'rule', JSON.stringify({ ...original(`entry-${owner}`, today),
+          canonicalUrl: `https://example.com/${owner}`, speaker: `Speaker ${owner}` }),
+        new Date(), today,
+      ]);
+    }
+    await pool.query(`INSERT INTO topic_watch_entries
+      (id, topic_id, evidence_key, rule_key, evidence, first_added_at, first_added_day, is_backfill)
+      VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7,true)`, [
+      randomUUID(), first.id, 'old', 'rule', JSON.stringify({ ...original('old', oldDay), canonicalUrl: 'https://example.com/old' }),
+      new Date(), oldDay,
+    ]);
+    const recent = await repo.readTopicPerspectiveSource('A', first.id, shiftTopicDay(today, -6));
+    assert.equal(recent?.entries.length, 1);
+    assert.equal(recent?.totalEntries, 1);
+    assert.equal(recent?.entries[0].speaker, 'Speaker A');
+    assert.equal(await repo.readTopicPerspectiveSource('B', first.id, null), null);
+    assert.equal((await repo.readTopicPerspectiveSource('A', first.id, null))?.totalEntries, 2);
+    const plan = { generatedAt: new Date().toISOString(), groups: [] };
+    assert.equal(await repo.saveTopicPerspectivePlan('A', first.id, '7d', 'hash-a', plan), true);
+    assert.deepEqual(await repo.getTopicPerspectivePlan('A', first.id, '7d', 'hash-a'), plan);
+    assert.equal(await repo.getTopicPerspectivePlan('A', first.id, '7d', 'stale'), null);
+    assert.equal(await repo.getTopicPerspectivePlan('B', first.id, '7d', 'hash-a'), null);
+    assert.equal(await repo.saveTopicPerspectivePlan('B', first.id, '7d', 'hash-a', plan), false);
+  });
+});
+
+test('failed analysis preserves a prior snapshot, evidence access and a distinct search status', { skip: !dbUrl }, async () => {
+  await withIsolatedSchema(async (pool, repo) => {
+    const day = publicationDate(new Date());
+    const previous = shiftTopicDay(day, -1);
+    const topic = await repo.addTopic('A', privateTopic('比特币发展'));
+    assert.equal((await repo.getTopicDay('A', topic.id, day))?.analysis.state, 'waiting');
+    const work = (await repo.claimTopicWork(atNine(previous)))!;
+    const sourceTime = `${previous}T07:30:00+08:00`;
+    await repo.recordTopicSource(work, source('official', true, [{ ...original('one', previous), sourcePublishedAt: sourceTime }]));
+    await repo.recordTopicSource(work, source('media', false));
+    const sample = (await repo.readPendingTopicAnalysis(work))!;
+    assert.equal(sample.day, day);
+    assert.equal(sample.current[0].sourcePublishedAt, sourceTime);
+    const lastGood = { generatedAt: new Date().toISOString(), truncated: false,
+      highlights: [{ aspect: '长期发展', kind: 'judgment' as const, text: sample.current[0].quote, evidenceIds: [sample.current[0].entryId] }] };
+    assert.equal(await repo.saveTopicAnalysis(work, { day, state: 'ready', lastGood: { ...lastGood,
+      highlights: [{ ...lastGood.highlights[0], evidenceIds: ['00000000-0000-4000-8000-000000000099'] }] } }), false);
+    assert.equal(await repo.saveTopicAnalysis(work, { day, state: 'ready', lastGood }), true);
+    await repo.finishTopicWork(work, new Date());
+    const next = (await repo.claimTopicWork(atNine(day)))!;
+    await repo.recordTopicSource(next, source('media', true, [original('two', day)]));
+    assert.equal(await repo.saveTopicAnalysis(work, { day, state: 'failed', lastGood: null }), false);
+    assert.equal(await repo.saveTopicAnalysis(next, { day, state: 'failed', lastGood: null }), true);
+    const result = (await repo.getTopicDay('A', topic.id, day))!;
+    assert.equal(result.analysis.state, 'failed');
+    assert.deepEqual(result.analysis.lastGood, lastGood);
+    assert.equal((await repo.listTopicEntries('A', { scope: 'history', page: 1 }))?.total, 2);
+    assert.equal((await repo.getTopicEntry('A', topic.id, sample.current[0].entryId))?.quote, sample.current[0].quote);
+    await pool.query(`UPDATE topic_watch_runs SET lease_until=clock_timestamp()-interval '1 second' WHERE id=$1`, [next.runId]);
+    assert.equal(await repo.saveTopicAnalysis(next, { day, state: 'failed', lastGood: null }), false);
+  });
+});

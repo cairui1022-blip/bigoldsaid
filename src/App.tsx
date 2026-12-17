@@ -1,6 +1,7 @@
 import React, { lazy, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Activity,
+  BellPlus,
   ArrowUp,
   Award,
   BookMarked,
@@ -33,6 +34,7 @@ const loadLeaderProfile = () => import('./components/LeaderProfileView.tsx');
 const loadLeaderChat = () => import('./components/LeaderChatView.tsx');
 const loadThesisNotebook = () => import('./components/ThesisNotebookView.tsx');
 const loadRagSearch = () => import('./components/RagSearchView.tsx');
+const loadTopicWatch = () => import('./components/TopicWatchView.tsx');
 
 const HorizonMatrixView = lazy(() => loadHorizonMatrix().then(m => ({ default: m.HorizonMatrixView })));
 const CredibilityLeaderboardView = lazy(() => loadCredibilityLeaderboard().then(m => ({ default: m.CredibilityLeaderboardView })));
@@ -41,15 +43,17 @@ const LeaderProfileView = lazy(() => loadLeaderProfile().then(m => ({ default: m
 const LeaderChatView = lazy(() => loadLeaderChat().then(m => ({ default: m.LeaderChatView })));
 const ThesisNotebookView = lazy(() => loadThesisNotebook().then(m => ({ default: m.ThesisNotebookView })));
 const RagSearchView = lazy(() => loadRagSearch().then(m => ({ default: m.RagSearchView })));
+const TopicWatchView = lazy(() => loadTopicWatch().then(m => ({ default: m.TopicWatchView })));
 const AdminPortalShell = lazy(() => import('./components/AdminPortalShell.tsx').then(m => ({ default: m.AdminPortalShell })));
 const AuthModal = lazy(() => import('./components/AuthModal.tsx').then(m => ({ default: m.AuthModal })));
 const EvidenceDrawer = lazy(() => import('./components/EvidenceDrawer.tsx').then(m => ({ default: m.EvidenceDrawer })));
 const PkModal = lazy(() => import('./components/PkModal.tsx').then(m => ({ default: m.PkModal })));
 const SaveToNotebookModal = lazy(() => import('./components/SaveToNotebookModal.tsx').then(m => ({ default: m.SaveToNotebookModal })));
 
-type NavTab = 'pulse' | 'matrix' | 'credibility' | 'bridge' | 'leaders' | 'chat' | 'notebooks' | 'rag';
+type NavTab = 'pulse' | 'matrix' | 'credibility' | 'bridge' | 'leaders' | 'chat' | 'notebooks' | 'rag' | 'topics';
 
 const tabPrefetch: Partial<Record<NavTab, { chunk: () => Promise<unknown>; url?: string }>> = {
+  topics: { chunk: loadTopicWatch },
   matrix: { chunk: loadHorizonMatrix, url: '/api/horizon-matrix?horizon=3y' },
   credibility: { chunk: loadCredibilityLeaderboard, url: '/api/leaderboard/credibility' },
   bridge: { chunk: loadPaperProductBridge, url: '/api/paper-product-bridges' },
@@ -74,6 +78,7 @@ const NAV_GROUPS: Array<{
     groupEn: 'Research',
     items: [
       { id: 'pulse', labelZh: '近期异动流', labelEn: 'Pulse Feed', icon: Activity },
+      { id: 'topics', labelZh: '话题追踪', labelEn: 'Topic Watch', icon: BellPlus },
       { id: 'matrix', labelZh: '预测时间线', labelEn: 'Forecast Timeline', icon: Grid2x2 },
       { id: 'credibility', labelZh: '预测信用榜', labelEn: 'Track Record', icon: Award },
       { id: 'bridge', labelZh: '科研→产业追踪', labelEn: 'Lab to Market', icon: FlaskConical },
@@ -176,6 +181,7 @@ function WorkspaceShell({
   const [activeTab, setActiveTab] = useState<NavTab>(tabFromLocation);
   const tabRef = useRef(activeTab);
   const [visitedPulse, setVisitedPulse] = useState(activeTab === 'pulse');
+  const [briefingOpen, setBriefingOpen] = useState(false);
   const pulseScroll = useRef(0);
   const [selectedLeaderId, setSelectedLeaderId] = useState<string | null>(null);
   const [chatLeaderId, setChatLeaderId] = useState<string | null>(null);
@@ -214,9 +220,17 @@ function WorkspaceShell({
     });
   };
 
+  const closeBriefing = () => {
+    setBriefingOpen(false);
+    selectEvidence(null);
+  };
+
   const applyTab = useCallback((tab: NavTab) => {
     if (tab === tabRef.current) return;
-    if (tabRef.current === 'pulse') pulseScroll.current = window.scrollY;
+    if (tabRef.current === 'pulse') {
+      pulseScroll.current = window.scrollY;
+      setBriefingOpen(false);
+    }
     tabRef.current = tab;
     selectEvidence(null);
     if (tab === 'pulse') setVisitedPulse(true);
@@ -384,6 +398,27 @@ function WorkspaceShell({
       : activeTab === 'chat' && chatLeaderId
         ? leaders.find((l) => l.id === chatLeaderId)?.name
         : null;
+
+  // Alerts must remain actionable in the top layer when the briefing is modal.
+  const workspaceNotices = (watchlistError || evidenceErrorId) ? (
+    <>
+      {watchlistError && (
+        <div role="alert" className="p-3 rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-slate-900 shadow-md text-xs text-red-800 dark:text-red-200">
+          <p>{watchlistError}</p>
+          {!watchlistLoaded
+            ? <button type="button" className="mt-2 font-semibold underline" onClick={() => void refreshWorkspace().catch(() => {})}>{t('重试加载', 'Retry loading')}</button>
+            : <button type="button" className="mt-2 underline" onClick={dismissWatchlistError}>{t('关闭提示', 'Dismiss')}</button>}
+        </div>
+      )}
+      {evidenceErrorId && (
+        <div role="alert" className="p-3 rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-slate-900 shadow-md text-xs text-red-800 dark:text-red-200">
+          <p>{t('无法打开原声溯源。请检查网络后重试。', 'Could not open the source evidence. Check your connection and try again.')}</p>
+          <button type="button" className="mt-2 mr-3 font-semibold underline" onClick={() => void openEvidenceById(evidenceErrorId)}>{t('重试', 'Retry')}</button>
+          <button type="button" className="mt-2 underline" onClick={() => setEvidenceErrorId(null)}>{t('关闭提示', 'Dismiss')}</button>
+        </div>
+      )}
+    </>
+  ) : null;
 
   const sidebarContent = (
     <div className="h-full flex flex-col justify-between bg-[#F7F8FA] dark:bg-[#0D1016] border-r border-slate-200 dark:border-slate-800/90">
@@ -598,6 +633,10 @@ function WorkspaceShell({
                 active={activeTab === 'pulse'}
                 refreshVersion={refreshTick}
                 leaders={leaders}
+                briefingOpen={briefingOpen}
+                briefingNotices={briefingOpen ? workspaceNotices : null}
+                onOpenBriefing={() => setBriefingOpen(true)}
+                onCloseBriefing={closeBriefing}
                 onOpenEvidenceById={openEvidenceById}
                 onSelectEvidence={selectEvidence}
                 onOpenLeader={handleOpenLeader}
@@ -609,6 +648,7 @@ function WorkspaceShell({
           )}
 
           <LazyContent key={activeTab}>
+            {activeTab === 'topics' && <TopicWatchView />}
             {activeTab === 'matrix' && (
               <HorizonMatrixView
                 key={`matrix-${refreshTick}`}
@@ -675,23 +715,9 @@ function WorkspaceShell({
         </main>
       </div>
 
-      {(watchlistError || evidenceErrorId) && (
+      {!briefingOpen && workspaceNotices && (
         <div className="fixed top-16 right-4 left-4 sm:left-auto sm:max-w-sm z-30 space-y-2">
-          {watchlistError && (
-            <div role="alert" className="p-3 rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-slate-900 shadow-md text-xs text-red-800 dark:text-red-200">
-              <p>{watchlistError}</p>
-              {!watchlistLoaded
-                ? <button type="button" className="mt-2 font-semibold underline" onClick={() => void refreshWorkspace().catch(() => {})}>{t('重试加载', 'Retry loading')}</button>
-                : <button type="button" className="mt-2 underline" onClick={dismissWatchlistError}>{t('关闭提示', 'Dismiss')}</button>}
-            </div>
-          )}
-          {evidenceErrorId && (
-            <div role="alert" className="p-3 rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-slate-900 shadow-md text-xs text-red-800 dark:text-red-200">
-              <p>{t('无法打开原声溯源。请检查网络后重试。', 'Could not open the source evidence. Check your connection and try again.')}</p>
-              <button type="button" className="mt-2 mr-3 font-semibold underline" onClick={() => void openEvidenceById(evidenceErrorId)}>{t('重试', 'Retry')}</button>
-              <button type="button" className="mt-2 underline" onClick={() => setEvidenceErrorId(null)}>{t('关闭提示', 'Dismiss')}</button>
-            </div>
-          )}
+          {workspaceNotices}
         </div>
       )}
 

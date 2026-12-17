@@ -247,6 +247,30 @@ function parseModelJson<T>(rawText: string | undefined, contextLabel: string): T
 
 type ValidateTextResponse = (response: TextGenerationResponse) => void;
 
+export async function hasTopicTextConfiguration(provider: 'deepseek' | 'gemini'): Promise<boolean> {
+  if (provider === 'gemini') {
+    return Boolean(process.env.GEMINI_API_KEY?.trim() || process.env.GOOGLE_API_KEY?.trim() || (
+      process.env.GOOGLE_GENAI_USE_VERTEXAI?.toLowerCase() === 'true' &&
+      process.env.GOOGLE_CLOUD_PROJECT?.trim() && process.env.GOOGLE_CLOUD_LOCATION?.trim()
+    ));
+  }
+  const credential = await withTimeout(getDeepSeekCredential(), DEEPSEEK_LOOKUP_TIMEOUT_MS);
+  return Boolean(credential.key?.trim() && credential.isCurrent());
+}
+
+// Personal tracking uses exactly the configured provider. Do not silently
+// forward a user's query or evidence to another service on failure.
+export async function generateTopicText(
+  provider: 'deepseek' | 'gemini', request: TextGenerationRequest, validate: ValidateTextResponse,
+): Promise<TextGenerationResponse> {
+  if (provider === 'gemini') return generateGeminiContent(request, false, () => 14_000, validate, 1);
+  const credential = await withTimeout(getDeepSeekCredential(), DEEPSEEK_LOOKUP_TIMEOUT_MS);
+  if (!credential.key || !credential.isCurrent()) throw new AiServiceError('话题服务尚未配置。', 503, 'NO_API_KEY');
+  const response = await generateDeepSeekContent(credential.key, request, 14_000);
+  validate(response);
+  return response;
+}
+
 /** One deadline covers settings lookup, provider attempts, and backoff. */
 async function generateContentResilient(
   params: TextGenerationRequest,
@@ -301,7 +325,7 @@ async function generateContentResilient(
 }
 
 async function generateGeminiContent(
-  params: TextGenerationRequest, allowFallback: boolean, remainingMs: () => number, validateResponse?: ValidateTextResponse,
+  params: TextGenerationRequest, allowFallback: boolean, remainingMs: () => number, validateResponse?: ValidateTextResponse, maxAttempts = 2,
 ): Promise<TextGenerationResponse> {
   const ai = getGeminiClient();
   const modelsToTry =
@@ -310,7 +334,7 @@ async function generateGeminiContent(
       : [PRIMARY_TEXT_MODEL, PRIMARY_TEXT_MODEL];
 
   let lastError: unknown;
-  for (let attempt = 0; attempt < modelsToTry.length; attempt++) {
+  for (let attempt = 0; attempt < Math.min(modelsToTry.length, maxAttempts); attempt++) {
     const model = modelsToTry[attempt];
     try {
       if (attempt > 0) {
@@ -1402,8 +1426,16 @@ export async function discoverLeaderPublicVoicesWithSearch(params: {
     ? `${params.leaderNameCn}（${params.leaderName}）`
     : params.leaderName;
 
+  const xHandle = params.xHandle?.trim().match(/^@?([a-z0-9_]{1,15})$/i)?.[1];
+  const xSearch = xHandle
+    ? `针对公开 X 帖子，检索 site:x.com/${xHandle}/status 与 site:twitter.com/${xHandle}/status，只在能核对作者且有具体 /status/<帖子ID> 永久链接时返回。配置的账号仅供定位，不把机构账号的全部发文当作本人发言。`
+    : '没有有效的已配置 X 账号时，不猜测账号；仍可按姓名检索可确认作者的公开帖子。';
+
   const prompt = `你是一名机构投研情报采集员。今天日期是 ${params.today}。
-请联网检索 ${leaderLabel}（${params.company} · ${params.title}${params.xHandle ? ` · X账号 ${params.xHandle}` : ''}）在 ${sinceDate} 至 ${params.today} 期间发布的最新公开言论、社媒发声（X/Twitter、微博、Truth Social、官方博客、致股东信）、权威新闻专访、公开演讲、财报电话会或最新科研论文。
+请联网检索 ${leaderLabel}（${params.company} · ${params.title}）在 ${sinceDate} 至 ${params.today} 期间发表的最新公开言论。
+- 优先分开查找人物或机构官网、官方博客、原始采访和演讲逐字稿、财报电话会原文、致股东信、论文原文。用人物姓名与机构名配合 transcript、interview、official statement、演讲实录等关键词定位原始发布页；权威媒体的首发直引可作为补充。不要用转载、聚合、搜索结果页或站点首页替代原文。
+- 微博、Truth Social 等其他公开社媒仍可作为独立信源，优先其具体帖文链接，不用媒体转述替代原帖。
+- ${xSearch} 主页、分享页、截图和转述文章不当作 X 原帖。只有 X/Twitter 原帖链接可标为 x；来自媒体的直引按实际信源归类。
 
 严格要求：
 1. 只提取 ${leaderLabel} 本人在 ${sinceDate} 至 ${params.today} 期间原始公开发表、且原文能直接确认发言人的引语。已知早于或晚于该区间的一律排除；不把转刊时间当首发时间，不把记者转述、他人引语或机构集体表述当作本人原话。来源页面明确给出日期时填 YYYY-MM-DD；确有明确原始出处和直接引语、但暂未解析出日期时填 null，不要猜日期。

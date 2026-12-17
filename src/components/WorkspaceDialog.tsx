@@ -1,18 +1,20 @@
 import { useLayoutEffect, useRef, type ReactNode } from 'react';
 
-export function WorkspaceDialog({ label, className, onClose, children }: {
+export function WorkspaceDialog({ label, className, onClose, children, open = true }: {
   label: string;
   className: string;
   onClose: () => void;
   children: ReactNode;
+  open?: boolean;
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
 
   useLayoutEffect(() => {
+    if (!open) return;
     const dialog = dialogRef.current;
     dialog?.showModal();
     return () => dialog?.close();
-  }, []);
+  }, [open]);
 
   return (
     <dialog

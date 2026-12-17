@@ -57,6 +57,7 @@ type SignedArticle = { name: string; paragraphs: readonly string[] };
 const directQuotePattern = /“([^”\n]+)”|"([^"\n]+)"|「([^」\n]+)」|『([^』\n]+)』/gu;
 const quoteMarkers = /[“”"「」『』]|‘[^’]+’|(?:^|\s)'[^']+'(?=\s|[,.!?]|$)/u;
 const reportingLanguage = /\b(?:said|says|stated|wrote|told|asked|according to|in the words of|quot(?:e[ds]?|ing))\b/u;
+const borrowedQuote = /\b(?:quot(?:e[ds]?|ing)|cit(?:e[ds]?|ing)|recit(?:e[ds]?|ing)|read(?:s|ing)?\s+(?:aloud|out|from)|according to|in the words of)\b|朗读|转述|引述|引用|援引|照念/u;
 const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const normalizeName = (name: string) => name.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ');
 
@@ -88,12 +89,16 @@ function surnameContexts(lines: string[], names: readonly (string | null | undef
 // Accept a transcript label, explicit direct attribution, or clearly signed first-person prose.
 export function quoteAttributedToSpeaker(
   quote: string, sourceText: string, names: readonly (string | null | undefined)[], signedArticle?: SignedArticle | null,
+  anchor?: { lineNumber: number; quoteStart: number | null },
 ): boolean {
-  const needle = normalizeForMatch(quote);
+  // Private topic evidence requires the exact located passage, including decimals
+  // and signs. The legacy people crawler keeps its existing match contract.
+  const normalize = anchor ? normalizeName : normalizeForMatch;
+  const needle = normalize(quote);
   const nameSet = new Set(names.flatMap(name => name?.trim() ? [normalizeName(name)] : []));
   if (needle.length < 10 || !nameSet.size) return false;
-  const contains = (text: string) => normalizeForMatch(text).includes(needle);
-  if (signedArticle && nameSet.has(normalizeName(signedArticle.name)) && signedArticle.paragraphs.some(paragraph =>
+  const contains = (text: string) => normalize(text).includes(needle);
+  if (!anchor && signedArticle && nameSet.has(normalizeName(signedArticle.name)) && signedArticle.paragraphs.some(paragraph =>
     /\b(?:I|we|my|our)\b/i.test(paragraph.slice(0, 180)) && !quoteMarkers.test(paragraph) &&
     !reportingLanguage.test(paragraph.toLowerCase()) && contains(paragraph),
   )) return true;
@@ -104,25 +109,35 @@ export function quoteAttributedToSpeaker(
   const prefix = new RegExp(`(?:^|[.!?。！？；;])\\s*${exactName}(?:\\s+${englishAttribution}|\\s*(?:说|表示|指出|写道))\\s*[,，:：]?\\s*$`, 'iu');
   const suffixFor = (speaker: string) => new RegExp(`^\\s*[,，]?\\s*(?:${englishAttribution}\\s+${speaker}|${speaker}(?:\\s+${englishAttribution}|\\s*(?:说|表示|指出|写道)))(?=\\s*(?:[,，.。;；!?！？]|$))`, 'iu');
   const suffix = suffixFor(exactName);
-  const lines = sourceText.normalize('NFKC').split(/\r?\n/);
+  const lines = (anchor ? sourceText : sourceText.normalize('NFKC')).split(/\r?\n/);
   const surnameSuffixes = surnameContexts(lines, names).map(({ surname, introducedAt }) => ({ test: suffixFor(surname), introducedAt }));
 
   for (const [lineNumber, line] of lines.entries()) {
-    if (!contains(line)) continue;
+    if ((anchor && lineNumber !== anchor.lineNumber) || !contains(line)) continue;
     const label = line.match(/^\s*([^:：]{1,100})[:：]\s*/u);
     const body = label ? line.slice(label[0].length) : line;
     const speakerLabel = !!label && nameSet.has(normalizeName(label[1]));
-    if (speakerLabel && !quoteMarkers.test(body) && contains(body)) return true;
+    // Only a direct opinion counts for private topics, not a quote the named
+    // speaker reads or attributes to someone else. Leave legacy matching intact.
+    const borrowed = (value: string) => !!anchor && borrowedQuote.test(value.normalize('NFKC').toLowerCase());
+    if ((!anchor || anchor.quoteStart === null) && speakerLabel && !quoteMarkers.test(body) && contains(body) && !borrowed(body)) return true;
     for (const match of line.matchAll(directQuotePattern)) {
+      if (anchor && match.index !== anchor.quoteStart) continue;
       const excerpt = match[1] ?? match[2] ?? match[3] ?? match[4];
       // Nested quotations may belong to a third person, not the outer speaker.
-      if (quoteMarkers.test(excerpt) || !contains(excerpt)) continue;
+      if (quoteMarkers.test(excerpt) || !contains(excerpt) || borrowed(excerpt)) continue;
       const before = line.slice(0, match.index);
-      const after = line.slice(match.index + match[0].length).replace(/\s+/g, ' ');
+      const after = line.slice(match.index + match[0].length).normalize('NFKC').replace(/\s+/g, ' ');
+      if (borrowed(after.split(/[.!?。！？;；]/u, 1)[0])) continue;
+      const matchesSuffix = (pattern: RegExp) => {
+        const attribution = after.match(pattern);
+        // A verb introducing the next quoted passage does not attribute this one.
+        return !!attribution && (!anchor || !/^\s*[,，:：]?\s*[“"「『]/u.test(after.slice(attribution[0].length)));
+      };
       if (speakerLabel && before.length === label![0].length && !after.trim()) return true;
-      if (prefix.test(before.replace(/\s+/g, ' ')) || suffix.test(after)) return true;
+      if (prefix.test(before.normalize('NFKC').replace(/\s+/g, ' ')) || matchesSuffix(suffix)) return true;
       if (!label && !/\b(?:quoting|citing|reciting|reading)\b/i.test(after) &&
-          surnameSuffixes.some(({ test, introducedAt }) => lineNumber > introducedAt && test.test(after))) return true;
+          surnameSuffixes.some(({ test, introducedAt }) => lineNumber > introducedAt && matchesSuffix(test))) return true;
     }
   }
   return false;

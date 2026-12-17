@@ -17,6 +17,7 @@ export interface AutoCrawlRunRecord {
   lookbackDays: number;
   itemsDiscovered: number;
   itemsPublished: number;
+  itemsPublishedOnX?: number | null;
   itemsQueued: number;
   itemsDeduplicated: number;
   itemsRejected: number;
@@ -95,6 +96,7 @@ function RunDetails({ run, onSelectDate }: { run: AutoCrawlRunRecord; onSelectDa
           {run.leadersFailed > 0 && <span className="text-rose-700 dark:text-rose-400">失败 {run.leadersFailed}</span>}
           <span>发现 {run.itemsDiscovered}</span>
           <span className="text-emerald-700 dark:text-emerald-400">发布 {run.itemsPublished}</span>
+          {typeof run.itemsPublishedOnX === 'number' && <span>X 原帖来源 {run.itemsPublishedOnX}</span>}
           <span>待核验 {run.itemsQueued}</span>
           <span>去重 {run.itemsDeduplicated}</span>
           <span>过滤 {run.itemsRejected}</span>
@@ -111,6 +113,7 @@ function RunDetails({ run, onSelectDate }: { run: AutoCrawlRunRecord; onSelectDa
           {run.lookbackDays > 0 && <div><dt className="inline">回溯：</dt><dd className="inline">{run.lookbackDays} 天</dd></div>}
         </dl>
         <p className="break-all">任务编号：<code>{run.id}</code></p>
+        {run.itemsPublishedOnX === null && <p>发布明细不完整，无法确认本轮有多少条来自 X 原帖。</p>}
         {run.retryOfRunId && (
           <p className="flex flex-wrap items-center gap-2 break-all">
             <span>原轮次：<code>{run.retryOfRunId}</code></span>
@@ -148,6 +151,7 @@ function RunDetails({ run, onSelectDate }: { run: AutoCrawlRunRecord; onSelectDa
                             {detail.sourceChecks.map((check, i) => (
                               <li key={`${check.host}-${i}`} className="flex flex-wrap gap-x-2 gap-y-0.5">
                                 <span className="font-mono break-all">{check.host}</span>
+                                {check.xPost && <span>X 原帖链接</span>}
                                 <span>{check.outcome === 'verified' ? '原文核验通过' : HOLD_REASON_LABELS[check.outcome]}</span>
                                 {check.checkedAt && <time className="tabular-nums" dateTime={check.checkedAt}>{timeLabel(check.checkedAt)}</time>}
                               </li>

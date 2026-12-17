@@ -11,6 +11,7 @@ import {
   timestamp,
   uuid,
 } from 'drizzle-orm/pg-core';
+export { topicSubscriptions, topicWatchRuns, topicWatchAttempts, topicWatchEntries, topicWatchDailyUsage, topicWatchWorkerSlot, topicWatchAnalyses } from './topicWatchSchema.ts';
 
 export interface CoreValueItem {
   title: string;
@@ -53,6 +54,7 @@ export interface AutoCrawlSourceCheck {
   host: string;
   outcome: 'verified' | AutoCrawlHoldReason;
   checkedAt?: string;
+  xPost?: boolean; // Unknown on legacy checks that only recorded the source hostname.
 }
 
 export interface AutoCrawlLeaderLog extends AutoCrawlTarget {

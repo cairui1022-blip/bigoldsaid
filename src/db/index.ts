@@ -69,6 +69,15 @@ export const db = drizzle(pool, { schema });
 export const sourceIngestionLock = sql`select pg_advisory_xact_lock(682147, 1)`;
 export const autoCrawlConfigLock = sql`select pg_advisory_xact_lock(682147, 3)`;
 
+// Topic tracking yields without acquiring or changing the people worker's lock.
+export async function isAutoCrawlWorkerActive(): Promise<boolean> {
+  const result = await pool.query<{ active: boolean }>(`
+    SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory' AND granted AND classid=682147 AND objid=2
+      AND objsubid=2 AND database=(SELECT oid FROM pg_database WHERE datname=current_database())) AS active
+  `);
+  return result.rows[0].active;
+}
+
 // Keep the worker lock and all crawl writes on the same PostgreSQL session. A process exit
 // releases ownership; a disconnected worker cannot continue writing via a different client.
 export async function tryAcquireAutoCrawlWorker() {

@@ -3,8 +3,6 @@ import {
   ArrowRight,
   CalendarClock,
   CheckCheck,
-  ChevronDown,
-  ChevronUp,
   ExternalLink,
   Flame,
   Loader2,
@@ -45,7 +43,6 @@ interface DailyBriefingPanelProps {
 type BriefingTab = 'overview' | 'calendar' | 'conflicts' | 'heat';
 
 const READ_IDS_PREFIX = 'bigold_briefing_read_items_v2:';
-const PANEL_EXPANDED_KEY = 'bigold_briefing_expanded_v1';
 const UNREAD_PREVIEW_SIZE = 6;
 
 const BRIDGE_STAGE_LABELS: Record<BridgeStage, string> = {
@@ -128,14 +125,6 @@ export function DailyBriefingPanel({
     toggleDomainFollow,
   } = useResearchWorkspace();
 
-  const [expanded, setExpanded] = useState<boolean>(() => {
-    try {
-      const saved = localStorage.getItem(PANEL_EXPANDED_KEY);
-      return saved === null ? !window.matchMedia('(max-width: 639px)').matches : saved === '1';
-    } catch {
-      return true;
-    }
-  });
   const [activeTab, setActiveTab] = useState<BriefingTab>('overview');
   const [selectedDate, setSelectedDate] = useState<string>('');
   const [expandedUnreadKey, setExpandedUnreadKey] = useState<string | null>(null);
@@ -177,7 +166,7 @@ export function DailyBriefingPanel({
   const hasUnread = !selectedDate && unreadItems.length > 0;
   const unreadExpanded = expandedUnreadKey === requestKey;
   const unreadNeedsExpansion = hasUnread && unreadItems.length > UNREAD_PREVIEW_SIZE;
-  const canMarkRead = hasUnread && watchlistLoaded && activeTab === 'overview' && expanded && (!unreadNeedsExpansion || unreadExpanded);
+  const canMarkRead = hasUnread && watchlistLoaded && activeTab === 'overview' && (!unreadNeedsExpansion || unreadExpanded);
   const aiGenerating = Boolean(aiRequest?.pending);
   const aiError = currentAi?.error;
 
@@ -199,18 +188,6 @@ export function DailyBriefingPanel({
     }
     return () => { activeRequest = false; };
   }, [active, briefingUrl, requestKey, retryVersion, refreshVersion]);
-
-  const toggleExpanded = () => {
-    setExpanded((prev) => {
-      const next = !prev;
-      try {
-        localStorage.setItem(PANEL_EXPANDED_KEY, next ? '1' : '0');
-      } catch {
-        // Ignore storage errors
-      }
-      return next;
-    });
-  };
 
   const handleMarkAllRead = () => {
     if (!data || !canMarkRead) return;
@@ -283,22 +260,12 @@ export function DailyBriefingPanel({
     ? [...availableDates, selectedDate].sort((a, b) => b.localeCompare(a)) : availableDates;
 
   return (
-    <section
-      aria-label={t('今日 3 分钟投研早报', 'Daily 3-Minute Research Briefing')}
-      className="rounded-lg bg-white dark:bg-[#11141B] border border-slate-200 dark:border-slate-800 overflow-hidden"
-    >
-      {/* Top Bar: Title + Date Replay + Unread Action + Watchlist + Collapse */}
-      <div className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 bg-slate-50/70 dark:bg-slate-900/40 border-b border-slate-200 dark:border-slate-800">
+    <div>
+      {/* Date replay, recorded-day shortcut, and watchlist */}
+      <div className="px-4 sm:px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 bg-slate-50/70 dark:bg-slate-900/40 border-b border-slate-200 dark:border-slate-800">
         <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 min-w-0">
-          <h2 className="text-sm font-semibold tracking-tight text-slate-900 dark:text-slate-50 whitespace-nowrap">
-            {t('今日 3 分钟早报', 'Daily Briefing')}
-          </h2>
-
           {availableDates.length > 0 && (
             <>
-              <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">
-                ·
-              </span>
               <select
                 aria-label={t('选择早报日期', 'Select briefing date')}
                 value={selectedDate || availableDates[0]}
@@ -347,25 +314,6 @@ export function DailyBriefingPanel({
               <span className="font-mono tabular-nums">
                 ({followedLeaderIds.length + followedDomains.length})
               </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={toggleExpanded}
-            aria-expanded={expanded}
-            className="h-7 px-2 inline-flex items-center gap-1 text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 whitespace-nowrap"
-          >
-            {expanded ? (
-              <>
-                {t('收起', 'Hide')}
-                <ChevronUp className="w-3.5 h-3.5" />
-              </>
-            ) : (
-              <>
-                {t('展开早报', 'Expand')}
-                <ChevronDown className="w-3.5 h-3.5" />
-              </>
             )}
           </button>
         </div>
@@ -449,35 +397,8 @@ export function DailyBriefingPanel({
         </div>
       )}
 
-      {/* Collapsed Quiet Preview Bar */}
-      {!expanded && data && (
-        <div className="px-5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-600 dark:text-slate-400">
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0">
-            <span className="truncate font-medium text-slate-800 dark:text-slate-200">
-              {data.aiSnapshot?.headline ||
-                data.recentHighlights[0]?.summary ||
-                t('点击展开查看今日重点、到期预测与分歧雷达', 'Expand for daily highlights, deadlines, and conflicts')}
-            </span>
-          </div>
-          <div className="flex items-center gap-3 font-mono tabular-nums shrink-0 text-[11px] text-slate-500 dark:text-slate-400">
-            <span>
-              {t('30天到期', '30d due')} {data.forecastCalendar.upcoming30dTotal}
-            </span>
-            {data.forecastCalendar.overdueUnverifiedTotal > 0 && (
-              <span className="text-amber-700 dark:text-amber-400">
-                {t('待核验', 'Overdue')} {data.forecastCalendar.overdueUnverifiedTotal}
-              </span>
-            )}
-            <span>
-              {t('分歧', 'Conflicts')} {data.conflictRadar.length}
-            </span>
-          </div>
-        </div>
-      )}
-
-      {/* Expanded 3-Minute Briefing Body */}
-      {expanded && (
-        <div>
+      {/* 3-minute briefing body */}
+      <div>
           {error && (
             <div role="alert" className="px-5 py-3 flex flex-wrap items-center gap-3 text-xs text-red-700 dark:text-red-400 bg-red-50/70 dark:bg-red-950/30 border-b border-slate-200 dark:border-slate-800">
               <span>{error}</span>
@@ -594,7 +515,7 @@ export function DailyBriefingPanel({
               {/* Segmented Sub-Tab Navigation */}
               <div className="px-5 py-2.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
                 <div
-                  className="inline-flex items-center rounded-md border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 p-0.5"
+                  className="inline-flex flex-wrap items-center rounded-md border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 p-0.5"
                   role="tablist"
                 >
                   {(
@@ -721,8 +642,8 @@ export function DailyBriefingPanel({
                         return (
                           <div className="rounded-md border border-dashed border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/30 px-4 py-4 text-xs text-slate-500 dark:text-slate-400">
                             {t(
-                              `按北京时间，${data.date} 及前一日内，当前关注范围暂无新发布的公开观点。较早的补录内容可在下方「观点历史库」查看。`,
-                              `No public statements were published on ${data.date} or the preceding date (Beijing time) in this scope. Earlier additions remain in the Viewpoint Archive below.`
+                              `按北京时间，${data.date} 及前一日内，当前关注范围暂无新发布的公开观点。返回观点列表后，可按入库日期查看补录内容。`,
+                              `No public statements were published on ${data.date} or the preceding date (Beijing time) in this scope. Return to the feed and switch to Recorded date to see additions.`
                             )}
                           </div>
                         );
@@ -1251,8 +1172,7 @@ export function DailyBriefingPanel({
               )}
             </>
           ) : null}
-        </div>
-      )}
-    </section>
+      </div>
+    </div>
   );
 }

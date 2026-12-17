@@ -10,6 +10,10 @@ import { rankRagViewpoints } from './src/lib/ragRanking.ts';
 import { assertDeploymentConfig, allowAdminBootstrap } from './src/lib/deploymentPolicy.ts';
 import { createAiBudget, readAiBudgetConfig } from './src/lib/aiBudget.ts';
 import { mountProductionFrontend } from './src/lib/staticDelivery.ts';
+import { createPool, isAutoCrawlWorkerActive } from './src/db/index.ts';
+import { TopicWatchRepository } from './src/db/topicWatchRepository.ts';
+import { createTopicWatchAdminRouter, createTopicWatchRouter } from './src/routes/topicWatch.ts';
+import { startTopicWatchScheduler, topicWatchAvailability, topicWorkerDependencies } from './src/lib/topicWatchScheduler.ts';
 import { getDeepSeekApiKey, saveDeepSeekApiKey } from './src/lib/deepseek.ts';
 import { publicationWindow } from './src/lib/publicationWindow.ts';
 import { createHash } from 'node:crypto';
@@ -2262,6 +2266,10 @@ async function startServer() {
     res.json({ ok: true });
   });
 
+  const topicWatch = new TopicWatchRepository(createPool(), isAutoCrawlWorkerActive);
+  app.use('/api/topics', createTopicWatchRouter(topicWatch, topicWatchAvailability));
+  app.use('/api/admin/topic-watch', createTopicWatchAdminRouter(topicWatch));
+
   // Return clean 404 JSON for unknown /api/* routes instead of falling through to SPA HTML
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API 接口不存在' });
@@ -2286,6 +2294,7 @@ async function startServer() {
   app.listen(PORT, host, () => {
     console.log(`Server listening on http://${host}:${PORT}`);
     startAutoCrawlScheduler();
+    startTopicWatchScheduler(topicWorkerDependencies(topicWatch, isAutoCrawlWorkerActive));
     // Delay public cache warm-up and stagger its reads instead of flooding the pool at boot.
     setTimeout(() => {
       void (async () => {

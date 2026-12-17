@@ -12,14 +12,14 @@ import {
   type AutoCrawlTarget,
 } from '../db/schema.ts';
 import { ensureDatabaseSeeded } from '../db/seed.ts';
-import { DOMAIN_TAGS, TIME_HORIZONS, type PlatformType } from './constants.ts';
+import { DOMAIN_TAGS, TIME_HORIZONS } from './constants.ts';
 import {
   discoverLeaderPublicVoicesWithSearch,
   generateEmbedding,
   hasTextAi,
 } from './gemini.ts';
 import { AiServiceError } from './aiServiceError.ts';
-import { manualPublicSourceUrl, publicCrawlCitationUrl } from './sourceEvidence.ts';
+import { effectiveSourcePlatform, isXPostUrl, manualPublicSourceUrl, publicCrawlCitationUrl } from './sourceEvidence.ts';
 import { readPublicSource } from './readPublicSource.ts';
 import {
   AUTO_CRAWL_DEFAULTS_VERSION,
@@ -27,6 +27,7 @@ import {
   SCHEDULE_RETRY_COOLDOWN_MS,
   completedScheduleDate,
   decideScheduledRun,
+  describeScheduleToday,
   planRotationCoverage,
   resolveStoredPublishMode,
   retryExhausted,
@@ -106,15 +107,6 @@ let schedulerTimer: ReturnType<typeof setInterval> | null = null;
 let scheduleCheckInFlight = false;
 let lastScheduleAttemptAt: number | null = null;
 
-function nowUtc8Parts(now = new Date()): { date: string; hour: number; minute: number } {
-  const utc8 = new Date(now.getTime() + 8 * 60 * 60 * 1000);
-  return {
-    date: utc8.toISOString().slice(0, 10),
-    hour: utc8.getUTCHours(),
-    minute: utc8.getUTCMinutes(),
-  };
-}
-
 function shiftDateDays(isoDate: string, deltaDays: number): string {
   const dt = new Date(`${isoDate}T00:00:00Z`);
   dt.setUTCDate(dt.getUTCDate() + deltaDays);
@@ -145,7 +137,9 @@ function isSafePublicHttpUrl(rawUrl: string): URL | null {
  * so the candidate can be stored against the publisher's own address. Reachability alone is never
  * treated as proof: the statement is checked against the source text afterwards.
  */
-async function resolveGroundingRedirect(candidateUrl: string): Promise<string | null> {
+export type GroundingRedirectFailure = 'timeout' | 'network' | 'rate_limited' | 'access_denied' | 'not_found' | 'redirect';
+
+export async function resolveGroundingRedirect(candidateUrl: string, onFailure?: (reason: GroundingRedirectFailure) => void): Promise<string | null> {
   const isGroundingRedirect = (url: URL) => url.hostname === 'vertexaisearch.cloud.google.com' &&
     url.pathname.includes('grounding-api-redirect');
   let current = isSafePublicHttpUrl(candidateUrl.trim());
@@ -158,19 +152,20 @@ async function resolveGroundingRedirect(candidateUrl: string): Promise<string | 
     // Only contact the provider to unwrap its link. The publisher itself is only read through
     // the DNS-pinned public reader using the same sanitized URL that can be cited.
     if (!isGroundingRedirect(current)) return publicCrawlCitationUrl(current.href)?.href ?? null;
-    if (hop === 5) return null;
+    if (hop === 5) { onFailure?.('redirect'); return null; }
+    const signal = AbortSignal.timeout(6000);
     try {
-      const res = await fetch(current.href, {
-        method: 'HEAD',
-        redirect: 'manual',
-        headers: requestHeaders,
-        signal: AbortSignal.timeout(6000),
-      });
+      const res = await fetch(current.href, { method: 'HEAD', redirect: 'manual', headers: requestHeaders, signal });
       res.body?.cancel().catch(() => {});
       const location = res.headers.get('location');
-      if (res.status < 300 || res.status >= 400 || !location) return null;
+      if (res.status < 300 || res.status >= 400 || !location) {
+        onFailure?.(res.status === 429 ? 'rate_limited' : [401, 403].includes(res.status) ? 'access_denied' :
+          [404, 410].includes(res.status) ? 'not_found' : 'redirect');
+        return null;
+      }
       current = isSafePublicHttpUrl(new URL(location, current).href);
     } catch {
+      onFailure?.(signal.aborted ? 'timeout' : 'network');
       return null;
     }
   }
@@ -232,29 +227,15 @@ async function verifyCandidateSource(params: {
   return { url: params.url, readable: true, quoteVerified: true, publishedAt: date.date, holdReason: null };
 }
 
-function inferPlatformFromUrl(url: string, fallback: PlatformType): PlatformType {
-  try {
-    const host = new URL(url).hostname.toLowerCase();
-    if (host.includes('x.com') || host.includes('twitter.com')) return 'x';
-    if (
-      host.includes('weibo.com') ||
-      host.includes('truthsocial.com') ||
-      host.includes('threads.net') ||
-      host.includes('substack.com') ||
-      host.includes('linkedin.com') ||
-      host.startsWith('blog.') ||
-      host.startsWith('blogs.')
-    ) {
-      return 'social';
-    }
-    if (host.includes('arxiv.org') || host.includes('nature.com') || host.includes('science.org')) {
-      return 'paper';
-    }
-    if (host.includes('youtube.com') || host.includes('youtu.be')) return 'youtube';
-  } catch {
-    // ignore
-  }
-  return fallback;
+function inferPlatformFromUrl(url: string, fallback: string): string {
+  const normalized = effectiveSourcePlatform(fallback, url);
+  if (normalized === 'x') return normalized;
+  const host = manualPublicSourceUrl(url)?.hostname.toLowerCase().replace(/\.$/, '') ?? '';
+  const onDomain = (...domains: string[]) => domains.some(domain => host === domain || host.endsWith(`.${domain}`));
+  if (onDomain('weibo.com', 'truthsocial.com', 'threads.net', 'substack.com', 'linkedin.com') || /^(blog|blogs)\./.test(host)) return 'social';
+  if (onDomain('arxiv.org', 'nature.com', 'science.org')) return 'paper';
+  if (onDomain('youtube.com', 'youtu.be')) return 'youtube';
+  return normalized;
 }
 
 export async function getAutoCrawlConfig(): Promise<AutoCrawlConfig> {
@@ -348,16 +329,12 @@ async function writeAutoCrawlConfig(tx: CrawlDatabase, patch: Partial<AutoCrawlC
   return next;
 }
 
-export function computeNextScheduledRunLabel(config: AutoCrawlConfig): string {
+export function computeNextScheduledRunLabel(config: AutoCrawlConfig, now = new Date()): string {
   if (!config.enabled) return '已暂停定时采集';
-  const { date, hour } = nowUtc8Parts();
+  const date = publicationDate(now);
   const hh = String(config.scheduleHourUtc8).padStart(2, '0');
   if (config.lastScheduledDate === date) {
-    const tomorrow = new Date(Date.now() + 8 * 60 * 60 * 1000 + 24 * 60 * 60 * 1000);
-    return `明日 ${tomorrow.toISOString().slice(0, 10)} ${hh}:00 (北京时间)`;
-  }
-  if (hour >= config.scheduleHourUtc8) {
-    return `今日 ${date} ${hh}:00 (北京时间) · 尚未成功，稍后自动重试`;
+    return `明日 ${shiftDateDays(date, 1)} ${hh}:00 (北京时间)`;
   }
   return `今日 ${date} ${hh}:00 (北京时间)`;
 }
@@ -545,7 +522,7 @@ export interface StartAutoCrawlOptions {
   adminUid?: string;
 }
 
-type LatestScheduledRun = Pick<CrawlRun, 'id' | 'startedAt' | 'finishedAt' | 'status' | 'leadersFailed' | 'errorMessage' | 'lookbackDays' | 'targets' | 'details' | 'rotationNextOffset' | 'retryOfRunId'>;
+type LatestScheduledRun = Pick<CrawlRun, 'id' | 'startedAt' | 'finishedAt' | 'status' | 'leadersFailed' | 'itemsPublished' | 'errorMessage' | 'lookbackDays' | 'targets' | 'details' | 'rotationNextOffset' | 'retryOfRunId'>;
 
 async function latestScheduledRun(database: CrawlDatabase): Promise<LatestScheduledRun | null> {
   const [run] = await database.select().from(autoCrawlRuns)
@@ -826,6 +803,7 @@ async function executeAutoCrawlRun(params: {
           });
           log.sourceChecks!.push({
             host: new URL(verified.url).hostname, outcome: verified.holdReason ?? 'verified', checkedAt: new Date().toISOString(),
+            xPost: isXPostUrl(verified.url),
           });
           const publishedAt = verified.publishedAt ?? '';
           const horizon = publishedAt
@@ -1023,13 +1001,15 @@ async function publishPendingCandidate(
     const publishedAt = dateForManualApproval(candidate, confirmedSourceDate);
     const timeHorizon = TIME_HORIZONS.find(horizon => horizon === candidate.timeHorizon) ?? 'none';
     const horizon = normalizeHorizonAndYear(timeHorizon, candidate.targetYear, new Date(`${publishedAt}T00:00:00Z`));
+    const platform = inferPlatformFromUrl(sourceUrl, candidate.platform);
     const result = await publishCandidateViewpoint(tx, {
-      ...candidate, ...horizon, sourceUrl, publishedAt, createdByUid: adminUid,
+      ...candidate, ...horizon, sourceUrl, platform, publishedAt, createdByUid: adminUid,
     }, embedding);
     await tx.update(autoCrawlCandidates).set({
       status: 'approved',
       holdReason: null,
       sourceUrl,
+      platform,
       publishedAt,
       sourceDateVerified: true,
       ...horizon,
@@ -1092,6 +1072,24 @@ function visibleCrawlRun(row: CrawlRun) {
   };
 }
 
+async function crawlPublicationAudit(runs: readonly CrawlRun[]) {
+  const ids = runs.filter(run => run.itemsPublished > 0).map(run => run.id);
+  const audit = new Map<string, { total: number; x: number }>();
+  if (!ids.length) return audit;
+  const rows = await db.select({ runId: autoCrawlCandidates.runId, sourceUrl: autoCrawlCandidates.sourceUrl })
+    .from(autoCrawlCandidates).where(and(
+      inArray(autoCrawlCandidates.runId, ids), eq(autoCrawlCandidates.status, 'auto_published'),
+    ));
+  for (const candidate of rows) {
+    if (!candidate.runId) continue;
+    const entry = audit.get(candidate.runId) ?? { total: 0, x: 0 };
+    entry.total++;
+    if (isXPostUrl(candidate.sourceUrl)) entry.x++;
+    audit.set(candidate.runId, entry);
+  }
+  return audit;
+}
+
 export async function getAutoCrawlRunLogs(date = publicationDate(new Date()), page = 1) {
   await ensureDatabaseSeeded();
   const { start, end } = beijingDayBounds(date);
@@ -1102,15 +1100,21 @@ export async function getAutoCrawlRunLogs(date = publicationDate(new Date()), pa
     .limit(pageSize + 1).offset((page - 1) * pageSize);
   const displayed = rows.slice(0, pageSize);
   const previousIds = [...new Set(displayed.flatMap(run => run.retryOfRunId ? [run.retryOfRunId] : []))];
-  const previousRuns = previousIds.length ? await db
-    .select({ id: autoCrawlRuns.id, startedAt: autoCrawlRuns.startedAt })
-    .from(autoCrawlRuns).where(inArray(autoCrawlRuns.id, previousIds)) : [];
+  const [previousRuns, publicationAudit] = await Promise.all([
+    previousIds.length ? db.select({ id: autoCrawlRuns.id, startedAt: autoCrawlRuns.startedAt })
+      .from(autoCrawlRuns).where(inArray(autoCrawlRuns.id, previousIds)) : [],
+    crawlPublicationAudit(displayed),
+  ]);
   const previousDates = new Map(previousRuns.map(run => [run.id, publicationDate(run.startedAt)]));
   return {
     date, page, hasNext: rows.length > pageSize,
-    runs: displayed.map(row => ({
-      ...visibleCrawlRun(row), retryOfDate: previousDates.get(row.retryOfRunId ?? '') ?? null,
-    })),
+    runs: displayed.map(row => {
+      const audit = publicationAudit.get(row.id);
+      return {
+        ...visibleCrawlRun(row), retryOfDate: previousDates.get(row.retryOfRunId ?? '') ?? null,
+        itemsPublishedOnX: (audit?.total ?? 0) === row.itemsPublished ? audit?.x ?? 0 : null,
+      };
+    }),
   };
 }
 
@@ -1160,9 +1164,22 @@ export async function getAutoCrawlDashboardState() {
   ]);
   const config = { ...storedConfig, lastScheduledDate: completedScheduleDate(scheduledRun) };
   const currentRunId = runs[0]?.status === 'running' ? runs[0].id : null;
+  const now = new Date();
+  const today = publicationDate(now);
+  const { start } = beijingDayBounds(today);
+  const [earlierStart] = scheduledRun && publicationDate(scheduledRun.startedAt) === today
+    ? await db.select({ startedAt: autoCrawlRuns.startedAt }).from(autoCrawlRuns).where(and(
+      eq(autoCrawlRuns.trigger, 'scheduled'), gte(autoCrawlRuns.startedAt, start), lt(autoCrawlRuns.startedAt, scheduledRun.startedAt),
+    )).orderBy(asc(autoCrawlRuns.startedAt)).limit(1) : [];
+  const scheduleToday = describeScheduleToday({
+    now, enabled: config.enabled, scheduleHourUtc8: config.scheduleHourUtc8, hasApiKey,
+    anotherRunActive: currentRunId !== null,
+    latestScheduled: scheduledRun, firstStartedAt: earlierStart?.startedAt ?? null,
+  });
 
   return {
     config,
+    scheduleToday,
     isRunning: currentRunId !== null,
     activeRunId: currentRunId,
     hasApiKey,
@@ -1170,12 +1187,13 @@ export async function getAutoCrawlDashboardState() {
       ...config,
       lastScheduledDate: retryExhausted(scheduledRun) && scheduledRun
         ? publicationDate(scheduledRun.startedAt) : config.lastScheduledDate,
-    }),
+    }, now),
     runs: runs.map(visibleCrawlRun),
     hasMorePending: candidates.length > 100,
-    pendingCandidates: candidates.slice(0, 100).map(candidate => ({
-      ...candidate, sourceUrl: publicCrawlCitationUrl(candidate.sourceUrl)?.href ?? '',
-    })),
+    pendingCandidates: candidates.slice(0, 100).map(candidate => {
+      const sourceUrl = publicCrawlCitationUrl(candidate.sourceUrl)?.href ?? '';
+      return { ...candidate, sourceUrl, platform: inferPlatformFromUrl(sourceUrl, candidate.platform) };
+    }),
   };
 }
 
