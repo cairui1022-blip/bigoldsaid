@@ -69,11 +69,20 @@ export const db = drizzle(pool, { schema });
 export const sourceIngestionLock = sql`select pg_advisory_xact_lock(682147, 1)`;
 export const autoCrawlConfigLock = sql`select pg_advisory_xact_lock(682147, 3)`;
 
-// Topic tracking yields without acquiring or changing the people worker's lock.
-export async function isAutoCrawlWorkerActive(): Promise<boolean> {
-  const result = await pool.query<{ active: boolean }>(`
-    SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory' AND granted AND classid=682147 AND objid=2
-      AND objsubid=2 AND database=(SELECT oid FROM pg_database WHERE datname=current_database())) AS active
+// A scheduler briefly takes the worker lock even when it decides not to run.
+// Yield only when that lock belongs to an actual running people crawl.
+export async function isAutoCrawlWorkerActive(
+  queryable: Pick<Pool, 'query'> = pool,
+): Promise<boolean> {
+  const result = await queryable.query<{ active: boolean }>(`
+    SELECT EXISTS(
+      SELECT 1 FROM auto_crawl_runs r
+      WHERE r.status='running'
+        AND EXISTS (
+          SELECT 1 FROM pg_locks WHERE locktype='advisory' AND granted AND classid=682147 AND objid=2
+            AND objsubid=2 AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+        )
+    ) AS active
   `);
   return result.rows[0].active;
 }

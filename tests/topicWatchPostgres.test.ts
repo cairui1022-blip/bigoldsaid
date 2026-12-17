@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { Pool } from 'pg';
+import { isAutoCrawlWorkerActive } from '../src/db/index.ts';
 import { TopicWatchRepository } from '../src/db/topicWatchRepository.ts';
 import { shiftTopicDay } from '../src/lib/topicWatchPolicy.ts';
 import { publicationDate } from '../src/lib/publicationWindow.ts';
@@ -25,6 +26,27 @@ async function withIsolatedSchema(run: (pool: Pool, repo: TopicWatchRepository) 
     await root.end();
   }
 }
+
+test('topic work yields only to a running people crawl, not an idle scheduler lock', { skip: !dbUrl }, async () => {
+  await withIsolatedSchema(async pool => {
+    await pool.query('CREATE TABLE auto_crawl_runs (status text NOT NULL)');
+    const worker = await pool.connect();
+    try {
+      await worker.query("INSERT INTO auto_crawl_runs(status) VALUES ('completed')");
+      const locked = await worker.query<{ acquired: boolean }>('SELECT pg_try_advisory_lock(682147,2) AS acquired');
+      assert.equal(locked.rows[0].acquired, true);
+      assert.equal(await isAutoCrawlWorkerActive(pool), false, 'the schedule check lock alone is not a running crawl');
+
+      await worker.query("UPDATE auto_crawl_runs SET status='running'");
+      assert.equal(await isAutoCrawlWorkerActive(pool), true);
+      await worker.query('SELECT pg_advisory_unlock(682147,2)');
+      assert.equal(await isAutoCrawlWorkerActive(pool), false, 'a stale row from a dead worker does not pause topic work');
+    } finally {
+      await worker.query('SELECT pg_advisory_unlock(682147,2)').catch(() => undefined);
+      worker.release();
+    }
+  });
+});
 
 test('incremental migration preserves existing data and enforces the account cap across connections', { skip: !dbUrl }, async () => {
   await withIsolatedSchema(async (pool, repo) => {
