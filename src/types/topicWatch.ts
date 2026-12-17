@@ -81,7 +81,8 @@ export interface TopicAnalysisSnapshot {
   highlights: { aspect: string; kind: TopicHighlightKind; text: string; evidenceIds: string[] }[];
 }
 export interface TopicDailyAnalysis { day: string; state: 'waiting' | 'ready' | 'empty' | 'failed'; lastGood: TopicAnalysisSnapshot | null }
-export interface TopicDayResponse { analysis: TopicDailyAnalysis; sync: TopicSyncSummary }
+export interface TopicDailyAnalysisStatus extends TopicDailyAnalysis { retryPending: boolean }
+export interface TopicDayResponse { analysis: TopicDailyAnalysisStatus; sync: TopicSyncSummary }
 
 export interface TopicOpsAttempt {
   startedAt: string;

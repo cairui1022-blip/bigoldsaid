@@ -55,8 +55,9 @@ export async function ensureTopicWatchSchema(pool: Pool): Promise<void> {
       CREATE TABLE IF NOT EXISTS topic_watch_analyses (
         topic_id uuid NOT NULL REFERENCES topic_subscriptions(id) ON DELETE CASCADE,
         rule_key text NOT NULL, day text NOT NULL, state text NOT NULL,
-        last_good jsonb, PRIMARY KEY(topic_id, rule_key, day)
+        last_good jsonb, attempts integer NOT NULL DEFAULT 0, PRIMARY KEY(topic_id, rule_key, day)
       );
+      ALTER TABLE topic_watch_analyses ADD COLUMN IF NOT EXISTS attempts integer NOT NULL DEFAULT 0;
       CREATE TABLE IF NOT EXISTS topic_watch_perspective_cache (
         topic_id uuid NOT NULL REFERENCES topic_subscriptions(id) ON DELETE CASCADE,
         range text NOT NULL, input_hash text NOT NULL, plan jsonb NOT NULL,

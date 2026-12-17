@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import type { TopicAnalysisEvidence, TopicAnalysisInput, TopicConfig, TopicCoverageStatus, TopicDailyAnalysis, TopicDayResponse, TopicEntryCard, TopicEntryRef, TopicEvidence, TopicFailureReason, TopicFeedPage, TopicFeedQuery, TopicInput, TopicOpsAttempt, TopicOpsPage, TopicPatch, TopicPerspectivePlan, TopicPerspectiveRange, TopicSourceCheckpoint, TopicSourceKind, TopicSourceResult, TopicSubscription, TopicSyncRun, TopicSyncSummary, TopicTrigger, TopicWork } from '../types/topicWatch.ts';
 import { beijingDayBounds, publicationDate } from '../lib/publicationWindow.ts';
-import { optionalTopicKinds, planTopicWindow, REQUIRED_TOPIC_KINDS, scheduledTopicDayReady, shiftTopicDay, summarizeTopicCoverage, TOPIC_DAILY_BUDGET, TOPIC_LEASE_MS, TOPIC_OPS_PAGE_SIZE, TOPIC_RETRY_MS, TOPIC_SOURCE_KINDS } from '../lib/topicWatchPolicy.ts';
+import { optionalTopicKinds, planTopicWindow, REQUIRED_TOPIC_KINDS, scheduledTopicDayReady, shiftTopicDay, summarizeTopicCoverage, TOPIC_ANALYSIS_ATTEMPTS, TOPIC_DAILY_BUDGET, TOPIC_LEASE_MS, TOPIC_OPS_PAGE_SIZE, TOPIC_RETRY_MS, TOPIC_SOURCE_KINDS } from '../lib/topicWatchPolicy.ts';
 import { ensureTopicWatchSchema, topicTransaction } from './topicWatchMigrations.ts';
 
 const opsStatuses = new Set<TopicOpsAttempt['status']>(['running', 'completed', 'partial', 'failed', 'cancelled']);
@@ -290,8 +290,9 @@ export class TopicWatchRepository {
       run_day: string | null; first_started_at: Date | null; finished_at: Date | null; lease_until: Date | null;
       status: TopicSyncRun['status'] | null; coverage: TopicSourceCheckpoint[] | null;
       state: TopicDailyAnalysis['state'] | null; last_good: TopicDailyAnalysis['lastGood'];
+      analysis_attempts: number | null;
     }>(`SELECT s.enabled, s.version, r.version AS run_version, r.day AS run_day, r.first_started_at, r.finished_at, r.lease_until,
-        r.status, r.coverage, a.state, a.last_good, coalesce(u.attempts,0) AS attempts_used,
+        r.status, r.coverage, a.state, a.last_good, a.attempts AS analysis_attempts, coalesce(u.attempts,0) AS attempts_used,
         EXISTS(SELECT 1 FROM topic_watch_runs v WHERE v.topic_id=s.id AND v.version=s.version AND v.day<=$3) AS has_run,
         (SELECT max(finished_at) FROM topic_watch_runs c WHERE c.topic_id=s.id AND c.rule_key=s.rule_key AND c.day<=$3 AND c.status='completed') AS last_completed
       FROM topic_subscriptions s LEFT JOIN LATERAL (SELECT * FROM topic_watch_runs
@@ -320,9 +321,14 @@ export class TopicWatchRepository {
       if (row.attempts_used >= TOPIC_DAILY_BUDGET) waitReason = 'budget';
       else if (await this.peopleActive?.().catch(() => false)) waitReason = 'people_active';
     }
+    const analysisState = row.state ?? (state === 'completed' ? 'empty' : 'waiting');
+    const retryPending = row.state !== null && row.enabled &&
+      (row.state === 'waiting' || row.state === 'failed') &&
+      (row.analysis_attempts ?? 0) < TOPIC_ANALYSIS_ATTEMPTS &&
+      row.attempts_used < TOPIC_DAILY_BUDGET;
     return {
       sync: { state, lastCompletedAt: row.last_completed?.toISOString() ?? null, latest, waitReason },
-      analysis: { day, state: row.state ?? (state === 'completed' ? 'empty' : 'waiting'), lastGood: row.last_good },
+      analysis: { day, state: analysisState, lastGood: row.last_good, retryPending },
     };
   }
 
@@ -353,18 +359,17 @@ export class TopicWatchRepository {
         ) served ON true
         WHERE s.enabled AND (
           (r.id IS NULL AND ($2::boolean OR NOT EXISTS (SELECT 1 FROM topic_watch_runs old WHERE old.topic_id=s.id AND old.version=s.version)))
+          OR (r.attempts<2 AND r.status IN ('partial','failed') AND r.finished_at <= $3)
           OR (
-            r.attempts<2 AND (
-              (r.status IN ('partial','failed') AND r.finished_at <= $3)
-              OR (r.status='completed' AND EXISTS (
-                SELECT 1 FROM topic_watch_analyses a
-                WHERE a.topic_id=s.id AND a.rule_key=s.rule_key AND a.day BETWEEN $4 AND $1
-                  AND a.state IN ('waiting','failed')
-              ))
+            (r.status='completed' OR (r.attempts>=2 AND r.status IN ('partial','failed')))
+            AND EXISTS (
+              SELECT 1 FROM topic_watch_analyses a
+              WHERE a.topic_id=s.id AND a.rule_key=s.rule_key AND a.day BETWEEN $4 AND $1
+                AND a.state IN ('waiting','failed') AND a.attempts < $5
             )
           )
         ) ORDER BY COALESCE(served.started_at, s.created_at), s.id LIMIT 1 FOR UPDATE OF s SKIP LOCKED
-      `, [day, scheduledTopicDayReady(now), new Date(wall.getTime() - TOPIC_RETRY_MS), shiftTopicDay(day, -6)])).rows[0];
+      `, [day, scheduledTopicDayReady(now), new Date(wall.getTime() - TOPIC_RETRY_MS), shiftTopicDay(day, -6), TOPIC_ANALYSIS_ATTEMPTS])).rows[0];
       if (!row) return null;
       const config = readTopicConfig(row);
       let run = (await client.query<WorkRunRow>('SELECT * FROM topic_watch_runs WHERE topic_id=$1 AND version=$2 AND day=$3 FOR UPDATE', [config.id, config.version, day])).rows[0];
@@ -444,8 +449,8 @@ export class TopicWatchRepository {
         ]);
         if (added.rowCount) inserted++; else duplicates++;
       }
-      if (inserted) await client.query(`INSERT INTO topic_watch_analyses (topic_id, rule_key, day, state) VALUES ($1,$2,$3,'waiting')
-        ON CONFLICT (topic_id,rule_key,day) DO UPDATE SET state='waiting'`, [work.id, work.ruleKey, actualDay]);
+      if (inserted) await client.query(`INSERT INTO topic_watch_analyses (topic_id, rule_key, day, state, attempts) VALUES ($1,$2,$3,'waiting',0)
+        ON CONFLICT (topic_id,rule_key,day) DO UPDATE SET state='waiting', attempts=0`, [work.id, work.ruleKey, actualDay]);
       const { evidence: _evidence, ...checkpoint } = result;
       const latest = { ...old, ...checkpoint, inserted, duplicates };
       const reasons = { ...old.reasons };
@@ -464,8 +469,8 @@ export class TopicWatchRepository {
       if (!await this.lockWork(client, work)) return null;
       const today = publicationDate((await client.query<{ written_at: Date }>('SELECT clock_timestamp() AS written_at')).rows[0].written_at);
       const pending = (await client.query<{ day: string }>(`SELECT day FROM topic_watch_analyses WHERE topic_id=$1 AND rule_key=$2
-        AND state IN ('waiting','failed')
-        AND day BETWEEN $3 AND $4 ORDER BY day LIMIT 1`, [work.id, work.ruleKey, shiftTopicDay(today, -6), today])).rows[0];
+        AND state IN ('waiting','failed') AND attempts < $5
+        AND day BETWEEN $3 AND $4 ORDER BY day LIMIT 1`, [work.id, work.ruleKey, shiftTopicDay(today, -6), today, TOPIC_ANALYSIS_ATTEMPTS])).rows[0];
       if (!pending) return null;
       const { day } = pending;
       const sample = (from: string, to: string) => client.query<TopicAnalysisEvidence>(`SELECT id AS "entryId", evidence->>'speaker' AS speaker,
@@ -488,9 +493,9 @@ export class TopicWatchRepository {
           AND id=ANY($3::uuid[]) AND first_added_day BETWEEN $4 AND $5`, [work.id, work.ruleKey, ids, shiftTopicDay(analysis.day, -7), analysis.day]);
         if (!ids.length || valid.rowCount !== ids.length) return false;
       } else if (analysis.state !== 'failed' || analysis.lastGood) return false;
-      const saved = await client.query(`UPDATE topic_watch_analyses SET state=$4, last_good=coalesce($5::jsonb,last_good)
-        WHERE topic_id=$1 AND rule_key=$2 AND day=$3 AND state IN ('waiting','failed')`, [work.id, work.ruleKey, analysis.day, analysis.state,
-        analysis.lastGood ? JSON.stringify(analysis.lastGood) : null]);
+      const saved = await client.query(`UPDATE topic_watch_analyses SET state=$4, last_good=coalesce($5::jsonb,last_good), attempts=attempts+1
+        WHERE topic_id=$1 AND rule_key=$2 AND day=$3 AND state IN ('waiting','failed') AND attempts < $6`, [work.id, work.ruleKey, analysis.day, analysis.state,
+        analysis.lastGood ? JSON.stringify(analysis.lastGood) : null, TOPIC_ANALYSIS_ATTEMPTS]);
       return saved.rowCount === 1;
     });
   }

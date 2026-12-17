@@ -4,6 +4,7 @@ import { useAuth } from '../context/AuthContext.tsx';
 import { apiDelete, apiGet, apiPatch, apiPost } from '../lib/api.ts';
 import { beijingDayBounds, publicationDate } from '../lib/publicationWindow.ts';
 import { publicCrawlCitationUrl } from '../lib/sourceEvidence.ts';
+import { shouldPollTopicStatus } from '../lib/topicWatchPolling.ts';
 import { topicCoverageLabel, topicFailureLabel, topicHighlightLabel, topicSourceLabel, topicSyncLabel, topicTime } from '../lib/topicWatchLabels.ts';
 import type { TopicAvailability, TopicDayResponse, TopicEntryCard, TopicEntryRef, TopicFeedPage, TopicFeedScope, TopicInput, TopicPerspectiveRange, TopicPerspectiveStatement, TopicPerspectivesResponse, TopicSubscription, TopicSyncSummary } from '../types/topicWatch.ts';
 import { WorkspaceDialog } from './WorkspaceDialog.tsx';
@@ -188,9 +189,9 @@ function TopicFollow() {
   const evidence = usePrivateRead<{ item: TopicEntryCard }>(ref ? `/api/topics/${ref.topicId}/entries/${ref.entryId}` : null);
   const sync = daily?.data?.sync;
   const analysis = daily?.data?.analysis;
-  const summaryPending = analysis?.state === 'waiting' || (analysis?.state === 'failed' && !analysis.lastGood);
-  const shouldPoll = availability === 'ready' && topics.some(item => item.enabled) && dayQuery === today && section !== 'manage' && section !== 'perspectives' &&
-    (!sync || ['waiting_first', 'waiting_daily', 'running', 'partial', 'failed'].includes(sync.state) || summaryPending);
+  const shouldPoll = shouldPollTopicStatus({
+    availability, topicEnabled: currentTopic?.enabled === true, currentDay: dayQuery === today, section, sync, analysis,
+  });
   useEffect(() => {
     const checkDay = () => {
       const current = publicationDate(new Date());
@@ -241,15 +242,15 @@ function TopicFollow() {
   const analysisWaitingText = availability !== 'ready'
     ? '自动搜源与总结当前不可用，已核验观点仍可阅读。'
     : analysis?.lastGood
-      ? '正在更新总结结论，以下为上一次成功结果。'
+      ? analysis.retryPending ? '正在更新总结结论，以下为上一次成功结果。' : '总结结论暂未更新，以下为上一次成功结果。'
       : sync?.state === 'paused'
         ? '话题已暂停；恢复后会继续公开搜源并生成总结结论。'
         : sync?.state === 'running'
         ? '正在公开搜源、核验原话并整理总结；完成后会自动更新此页。'
         : sync?.state === 'completed'
-          ? '搜源已完成，正在整理总结结论。'
+          ? analysis?.retryPending ? '搜源已完成，正在整理总结结论。' : '搜源已完成；本轮总结暂未生成。'
           : sync && ['partial', 'failed'].includes(sync.state)
-            ? '本轮搜源尚未完成，系统会自动补采并继续生成总结。'
+            ? analysis?.retryPending ? '本轮搜源尚未完成，系统会自动补采并继续生成总结。' : '本轮搜源尚未完成，已核验观点仍可在关注池阅读。'
             : sync?.state === 'waiting_daily'
               ? '下一次公开搜源已进入队列，完成后会自动输出新的总结结论。'
               : '首轮公开搜源已进入队列，开始后会自动完成核验并在此输出总结结论。';
@@ -301,7 +302,10 @@ function TopicFollow() {
         </section> : section === 'analysis' ? <section aria-label="话题总结结论" className={`${surface} space-y-3 p-4`}>
           <h2 className="font-semibold">话题总结结论</h2><p className={quiet}>AI 基于本轮已核验材料归纳；未找到证据的结论不会补写，内容不是平台预测或投资建议。</p>
           {!daily && <p role="status" className={quiet}>正在读取抓取进度与总结结论…</p>}
-          {analysis?.state === 'failed' && <p role="status" className={quiet}>{analysis.lastGood ? '本轮总结暂未生成，以下为上一次成功结果；系统会自动重试。' : availability === 'ready' ? '总结暂未生成，系统会自动重试；已核验观点仍可在关注池阅读。' : '自动总结当前不可用，已核验观点仍可在关注池阅读。'}</p>}
+          {analysis?.state === 'failed' && <p role="status" className={quiet}>{analysis.lastGood
+            ? analysis.retryPending ? '本轮总结暂未生成，以下为上一次成功结果；系统会自动重试。' : '本轮总结暂未更新，以下为上一次成功结果。'
+            : availability !== 'ready' ? '自动总结当前不可用，已核验观点仍可在关注池阅读。'
+              : analysis.retryPending ? '总结暂未生成，系统会自动重试；已核验观点仍可在关注池阅读。' : '本轮总结暂未生成，已核验观点仍可在关注池阅读。'}</p>}
           {analysis?.state === 'waiting' && <p role="status" className={quiet}>{analysisWaitingText}</p>}
           {analysis?.state === 'empty' && <p role="status" className={quiet}>{availability === 'ready' ? '本轮已完成抓取，但没有新增可核验观点，因此不生成无证据结论。' : '此日无已保存的总结。'}</p>}
           {analysis?.lastGood && <>

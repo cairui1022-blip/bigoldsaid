@@ -2,6 +2,7 @@ import type { TopicRunResult, TopicSourceKind, TopicSourceResult, TopicTrigger }
 import { beijingDayBounds, publicationDate } from './publicationWindow.ts';
 
 export const TOPIC_DAILY_BUDGET = 10;
+export const TOPIC_ANALYSIS_ATTEMPTS = 2;
 export const TOPIC_LEASE_MS = 300_000;
 export const TOPIC_RETRY_MS = 300_000;
 export const TOPIC_SOURCE_KINDS = ['official', 'media', 'transcript', 'x', 'social'] as const;

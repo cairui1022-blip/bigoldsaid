@@ -97,7 +97,7 @@ function journey(name, steps, options = {}) {
           state.perspectiveRange = url.searchParams.get('range') || '';
           return api(route, perspectivesResponse(state.perspectiveRange));
         }
-        if (path.endsWith('/day')) return api(route, { analysis: { day, state: state.content ? 'failed' : 'waiting', lastGood: state.content ? snapshot : null }, sync: state.topics[0]?.enabled === false ? { ...sync, state: 'paused' } : state.content ? sync : { state: 'waiting_first', lastCompletedAt: null, latest: null, waitReason: null } });
+        if (path.endsWith('/day')) return api(route, { analysis: { day, state: state.content ? 'failed' : 'waiting', lastGood: state.content ? snapshot : null, retryPending: state.topics[0]?.enabled !== false }, sync: state.topics[0]?.enabled === false ? { ...sync, state: 'paused' } : state.content ? sync : { state: 'waiting_first', lastCompletedAt: null, latest: null, waitReason: null } });
         if (path.endsWith(earlier.topics[0].entryId)) return api(route, { item: earlier });
       }
       return route.fulfill({ status: 404, json: { error: 'No fixture for this request' } });
@@ -274,9 +274,31 @@ journey('compared excerpts appear as separate lines with links to both evidence 
   assert.equal(await analysis.locator('blockquote').innerText(), comparedQuotes);
 }, { override: async (route, url) => {
   if (!url.pathname.endsWith('/day')) return false;
-  await api(route, { sync, analysis: { day, state: 'ready', lastGood: { ...snapshot,
+  await api(route, { sync, analysis: { day, state: 'ready', retryPending: false, lastGood: { ...snapshot,
     highlights: [{ ...snapshot.highlights[0], text: comparedQuotes, evidenceIds: [entry.topics[0].entryId, earlier.topics[0].entryId] }],
   } } });
+  return true;
+} });
+
+let summaryRetryReads = 0;
+journey('a failed summary with a backup refreshes when its queued retry finishes', async (page, state) => {
+  state.topics = [topic]; state.content = true; summaryRetryReads = 0;
+  await page.clock.install({ time: new Date(now) });
+  await signIn(page);
+  await button(page, '总结结论').click();
+  const analysis = page.getByRole('region', { name: '话题总结结论' });
+  await text(analysis, '本轮总结暂未生成，以下为上一次成功结果；系统会自动重试。').waitFor();
+  await page.clock.fastForward(30_001);
+  await text(analysis, '自动重试后的总结结论。').waitFor();
+  assert.ok(summaryRetryReads >= 2);
+}, { override: async (route, url) => {
+  if (!url.pathname.endsWith('/day')) return false;
+  summaryRetryReads++;
+  const ready = summaryRetryReads >= 2;
+  await api(route, { sync, analysis: ready
+    ? { day, state: 'ready', retryPending: false, lastGood: { ...snapshot,
+      highlights: [{ ...snapshot.highlights[0], text: '自动重试后的总结结论。' }] } }
+    : { day, state: 'failed', retryPending: true, lastGood: snapshot } });
   return true;
 } });
 
