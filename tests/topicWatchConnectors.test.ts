@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { gzipSync } from 'node:zlib';
 import {
   discoverConnectedTopicCandidates, extractOpinionQuote, parseLabeledTranscript, parseXConnectorPayload,
 } from '../src/lib/topicWatchConnectors.ts';
@@ -57,6 +58,18 @@ test('vxtwitter top-level tweet payload is read without trusting a different sta
     tweetID: '21', tweetURL: 'https://twitter.com/jack/status/21', text: 'Wrong post',
     date_epoch: 1_142_974_214, user_name: 'Jack Dorsey', user_screen_name: 'jack',
   }, '20'), null);
+});
+
+test('compressed public source bodies stay within the same decompressed size limit', async () => {
+  const reader = await import('../src/lib/readPublicSource.ts') as unknown as {
+    decodePublicResponse?: (body: Buffer, encoding: string, limit: number) => Buffer;
+  };
+  assert.equal(typeof reader.decodePublicResponse, 'function');
+  const body = Buffer.from('WEBVTT\n\nAlice: Bitcoin demand is broadening.\n');
+  const compressed = gzipSync(body);
+  assert.equal(reader.decodePublicResponse!(compressed, 'gzip', body.length).toString('utf8'), body.toString('utf8'));
+  assert.throws(() => reader.decodePublicResponse!(compressed, 'gzip', body.length - 1), /too large/iu);
+  assert.throws(() => reader.decodePublicResponse!(body, 'zstd', body.length * 10), /encoding/iu);
 });
 
 test('Apple Podcasts episode identifiers survive citation URL sanitization', () => {

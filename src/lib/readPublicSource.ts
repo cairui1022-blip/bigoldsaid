@@ -2,6 +2,7 @@ import { Resolver } from 'node:dns/promises';
 import http from 'node:http';
 import https from 'node:https';
 import { BlockList, isIP } from 'node:net';
+import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib';
 import { load } from 'cheerio';
 import { z } from 'zod';
 import { MAX_SOURCE_TEXT } from './manualSourceTypes.ts';
@@ -37,12 +38,36 @@ async function resolvePublicAddresses(host: string, signal: AbortSignal) {
   return addresses;
 }
 
+export function decodePublicResponse(body: Buffer, contentEncoding: string, limit = maxBytes): Buffer {
+  const encodings = contentEncoding.split(',').map(value => value.trim().toLowerCase()).filter(value => value && value !== 'identity');
+  let decoded = body;
+  for (const encoding of encodings.reverse()) {
+    const current = decoded;
+    try {
+      if (encoding === 'gzip' || encoding === 'x-gzip') decoded = gunzipSync(current, { maxOutputLength: limit });
+      else if (encoding === 'deflate') decoded = inflateSync(current, { maxOutputLength: limit });
+      else if (encoding === 'br') decoded = brotliDecompressSync(current, { maxOutputLength: limit });
+      else throw new Error('Unsupported source encoding');
+    } catch (error) {
+      if (error instanceof Error && /(?:greater than|larger than|maxOutputLength|buffer too large)/iu.test(error.message)) {
+        throw new Error('Source text too large');
+      }
+      if (error instanceof Error && /Unsupported source encoding/u.test(error.message)) throw error;
+      throw new Error(`Unsupported source encoding (${encoding})`);
+    }
+    if (decoded.byteLength > limit) throw new Error('Source text too large');
+  }
+  if (decoded.byteLength > limit) throw new Error('Source text too large');
+  return decoded;
+}
+
 function readAt(url: URL, address: string, signal: AbortSignal): Promise<ReadResult> {
   const transport = url.protocol === 'https:' ? https : http;
   return new Promise((resolve, reject) => {
     const request = transport.get(url, {
       family: 4, signal, agent: false, lookup: (_host, _options, callback) => callback(null, address, 4),
-      headers: { 'User-Agent': 'BigOld/1.0 (manual source preview)', Accept: 'text/html,text/plain,text/vtt,application/json' },
+      headers: { 'User-Agent': 'BigOld/1.0 (manual source preview)', Accept: 'text/html,text/plain,text/vtt,application/json',
+        'Accept-Encoding': 'gzip, deflate, br' },
     }, response => {
       response.once('error', reject);
       const status = response.statusCode ?? 0;
@@ -70,11 +95,18 @@ function readAt(url: URL, address: string, signal: AbortSignal): Promise<ReadRes
         chunks.push(chunk);
       });
       response.once('end', () => {
-        const encoding = mime.match(/charset\s*=\s*["']?([\w-]+)/)?.[1] ?? 'utf-8';
-        const data = Buffer.concat(chunks);
+        const contentEncoding = String(response.headers['content-encoding'] ?? '');
+        let data: Buffer;
+        try {
+          data = decodePublicResponse(Buffer.concat(chunks), contentEncoding);
+        } catch (error) {
+          reject(error);
+          return;
+        }
+        const charset = mime.match(/charset\s*=\s*["']?([\w-]+)/)?.[1] ?? 'utf-8';
         let body: string;
         try {
-          body = new TextDecoder(encoding).decode(data);
+          body = new TextDecoder(charset).decode(data);
         } catch {
           body = data.toString('utf8');
         }
