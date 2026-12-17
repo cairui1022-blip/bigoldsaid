@@ -19,7 +19,12 @@ let settingRead: SettingRead = {};
 export type TextGenerationRequest = Omit<GenerateContentParameters, 'model' | 'contents'> & {
   contents: string | Content[];
 };
-export type TextGenerationResponse = Pick<GenerateContentResponse, 'text' | 'candidates'> & { webSearchCompleted?: boolean };
+export type TextGenerationResponse = Pick<GenerateContentResponse, 'text' | 'candidates'> & {
+  webSearchCompleted?: boolean;
+  webSearchSources?: Array<{
+    url: string; title?: string; siteName?: string; snippet?: string; publishedAt?: string;
+  }>;
+};
 
 function encryptionKey(): Buffer {
   const secret = process.env.AUTH_SESSION_SECRET?.trim();
@@ -139,7 +144,9 @@ async function requestDeepSeek<T>(
   }
 }
 
-type WebSource = { url: string; title?: string };
+type WebSource = {
+  url: string; title?: string; site_name?: string; snippet?: string; published_at?: string;
+};
 
 type DeepSeekCompletion = {
   error?: unknown;
@@ -198,11 +205,21 @@ export async function generateDeepSeekContent(
     .filter((call) => call.status === 'completed') ?? [];
   const sourcePages = calls.flatMap((call) => [...(call.sources ?? []), ...(call.page ? [call.page] : [])]);
   const citations = choice.message?.annotations?.flatMap(({ url_citation }) => url_citation ? [url_citation] : []) ?? [];
-  const groundingChunks = Array.from(new Map(
-    [...sourcePages, ...citations]
-      .filter((source) => /^https?:\/\//i.test(source.url))
-      .map((source) => [source.url, { web: { uri: source.url, title: source.title } }]),
-  ).values());
+  const sourceMap = new Map<string, NonNullable<TextGenerationResponse['webSearchSources']>[number]>();
+  for (const source of [...sourcePages, ...citations]) {
+    const url = source.url?.trim();
+    if (!url || !/^https?:\/\//i.test(url)) continue;
+    const previous = sourceMap.get(url);
+    sourceMap.set(url, {
+      url,
+      title: source.title?.trim() || previous?.title,
+      siteName: source.site_name?.trim() || previous?.siteName,
+      snippet: source.snippet?.trim() || previous?.snippet,
+      publishedAt: source.published_at?.trim() || previous?.publishedAt,
+    });
+  }
+  const webSearchSources = [...sourceMap.values()];
+  const groundingChunks = webSearchSources.map((source) => ({ web: { uri: source.url, title: source.title } }));
   const verifiedReads = calls.flatMap((call) => call.type === 'deepseek_read_url' && call.page?.url
     ? [{ retrievedUrl: call.page.url, urlRetrievalStatus: UrlRetrievalStatus.URL_RETRIEVAL_STATUS_SUCCESS }]
     : []);
@@ -210,7 +227,7 @@ export async function generateDeepSeekContent(
     call.type === 'deepseek_web_search' && call.action?.type === 'search');
   return {
     text: readUrl && verifiedReads.length === 0 ? '' : text,
-    ...(webSearch && { webSearchCompleted }),
+    ...(webSearch && { webSearchCompleted, webSearchSources }),
     candidates: [{
       finishReason: choice.finish_reason === 'content_filter' ? FinishReason.SAFETY : undefined,
       groundingMetadata: { groundingChunks },

@@ -3,7 +3,7 @@ import { Resolver } from 'node:dns/promises';
 import { EventEmitter } from 'node:events';
 import https from 'node:https';
 import { test, type TestContext } from 'node:test';
-import { parseTopicDiscovery, topicAiProvider } from '../src/lib/topicWatchDiscovery.ts';
+import { deepSeekTopicCandidates, parseTopicDiscovery, topicAiProvider } from '../src/lib/topicWatchDiscovery.ts';
 import { selectTopicOpinions, supportedForecast, verifyTopicCandidate } from '../src/lib/topicWatchEvidence.ts';
 import { runTopicWatchTick, topicWorkerDependencies } from '../src/lib/topicWatchScheduler.ts';
 import { summarizeTopicCoverage } from '../src/lib/topicWatchPolicy.ts';
@@ -26,6 +26,28 @@ test('an empty search is successful only with server-side search evidence', () =
   assert.deepEqual(parseTopicDiscovery({ text: '[]', webSearchCompleted: true }).candidates, []);
   assert.equal(topicAiProvider('unapproved'), null);
   assert.equal(topicAiProvider(' deepseek '), 'deepseek');
+});
+
+test('DeepSeek extracts only quotes bound verbatim to a returned search snippet and its exact URL', () => {
+  const searchUrl = 'https://publisher.org/markets/report?id=12&utm_source=search#top';
+  const sources = [{
+    url: searchUrl, title: 'Market outlook', siteName: 'Publisher',
+    snippet: `${linked} Analysts said other factors could change the outlook.`,
+    publishedAt: '2026-12-17T08:30:00+08:00',
+  }];
+  const rows = [
+    { sourceIndex: 0, quote, speaker },
+    { sourceIndex: 0, quote: 'This sentence was invented and is absent from the snippet.', speaker },
+    { sourceIndex: 0, quote, speaker: 'Different Speaker' },
+    { sourceIndex: 1, quote, speaker },
+    { sourceIndex: 0, quote, speaker },
+  ];
+  assert.deepEqual(deepSeekTopicCandidates(JSON.stringify(rows), sources), [{
+    url: 'https://publisher.org/markets/report?id=12', quote, speaker, dateHint: '2026-12-17',
+  }]);
+  assert.deepEqual(deepSeekTopicCandidates(rows.slice(0, 1).map(row => JSON.stringify(row)).join('\n'), sources), [{
+    url: 'https://publisher.org/markets/report?id=12', quote, speaker, dateHint: '2026-12-17',
+  }]);
 });
 
 test('verified opinions use the matching source statement rather than the search excerpt or URL variant', async () => {

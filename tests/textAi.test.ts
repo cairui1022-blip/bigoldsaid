@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import type { GenerateContentParameters } from '@google/genai';
 import { createPool } from '../src/db/index.ts';
-import { getDeepSeekApiKey, saveDeepSeekApiKey } from '../src/lib/deepseek.ts';
+import { generateDeepSeekContent, getDeepSeekApiKey, saveDeepSeekApiKey } from '../src/lib/deepseek.ts';
 import { discoverLeaderPublicVoicesWithSearch, fetchContentFromUrlWithAi, getGeminiClient, hasTextAi } from '../src/lib/gemini.ts';
 import { createHarness } from './autoCrawlHarness.ts';
 
@@ -98,6 +98,27 @@ function geminiTranscript(t: TestContext, retrievedUrl: string | null = page) {
     };
   });
 }
+
+test('DeepSeek web search preserves authoritative source snippets for exact candidate binding', async t => {
+  const f = await fixture(t);
+  await saveDeepSeekApiKey('fake-provider-key');
+  f.chat(() => Response.json({ choices: [{ finish_reason: 'stop', message: { content: 'Sources found.', server_tool_calls: [{
+    calls: [{
+      status: 'completed', type: 'deepseek_web_search', action: { type: 'search' },
+      sources: [{ url: 'https://example.com/report', title: 'Market report', site_name: 'Example', snippet: 'Avery said the outlook improved.', published_at: '2026-12-17T08:00:00+08:00' }],
+    }],
+  }] } }] }), 'deepseek_web_search');
+  const key = await getDeepSeekApiKey();
+  assert.ok(key);
+  const response = await generateDeepSeekContent(key, {
+    contents: 'Search public reporting.', config: { tools: [{ googleSearch: {} }] },
+  }, 5_000);
+  assert.equal(response.webSearchCompleted, true);
+  assert.deepEqual(response.webSearchSources, [{
+    url: 'https://example.com/report', title: 'Market report', siteName: 'Example',
+    snippet: 'Avery said the outlook improved.', publishedAt: '2026-12-17T08:00:00+08:00',
+  }]);
+});
 
 test('retries a rate-limited DeepSeek read instead of dropping the request', async t => {
   const f = await fixture(t);
