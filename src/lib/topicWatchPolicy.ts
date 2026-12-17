@@ -1,4 +1,4 @@
-import type { TopicRunResult, TopicSourceKind, TopicSourceResult, TopicTrigger } from '../types/topicWatch.ts';
+import type { TopicRunResult, TopicSourceCheckpoint, TopicSourceKind, TopicSourceResult, TopicTrigger } from '../types/topicWatch.ts';
 import { beijingDayBounds, publicationDate } from './publicationWindow.ts';
 
 export const TOPIC_DAILY_BUDGET = 10;
@@ -41,4 +41,14 @@ export function summarizeTopicCoverage(rows: Pick<TopicSourceResult, 'kind' | 's
 export function optionalTopicKinds(value: string | undefined): TopicSourceKind[] {
   const chosen = new Set(value?.split(',').map(item => item.trim()));
   return TOPIC_SOURCE_KINDS.filter(kind => kind !== 'official' && kind !== 'media' && chosen.has(kind));
+}
+
+export function activateUnavailableTopicSources(
+  rows: readonly TopicSourceCheckpoint[],
+  enabled: readonly TopicSourceKind[],
+): TopicSourceCheckpoint[] {
+  const active = new Set(enabled);
+  return rows.map(row => row.status === 'unavailable' && active.has(row.kind)
+    ? { ...row, status: 'pending' as const, searched: false, needsRetry: true, discovered: 0, blocked: 0, reasons: {} }
+    : row);
 }

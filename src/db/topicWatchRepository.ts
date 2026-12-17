@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import type { TopicAnalysisEvidence, TopicAnalysisInput, TopicCandidate, TopicCandidateCompletion, TopicCandidateState, TopicCandidateWork, TopicConfig, TopicCoverageStatus, TopicDailyAnalysis, TopicDayResponse, TopicEntryCard, TopicEntryRef, TopicEvidence, TopicFailureReason, TopicFeedPage, TopicFeedQuery, TopicInput, TopicOpsAttempt, TopicOpsPage, TopicOpsStats, TopicPatch, TopicPerspectivePlan, TopicPerspectiveRange, TopicQueuedCandidate, TopicSourceCheckpoint, TopicSourceKind, TopicSourceResult, TopicSubscription, TopicSyncRun, TopicSyncSummary, TopicTrigger, TopicWork } from '../types/topicWatch.ts';
 import { beijingDayBounds, publicationDate } from '../lib/publicationWindow.ts';
-import { optionalTopicKinds, planTopicWindow, REQUIRED_TOPIC_KINDS, scheduledTopicDayReady, shiftTopicDay, summarizeTopicCoverage, TOPIC_ANALYSIS_ATTEMPTS, TOPIC_CANDIDATE_ATTEMPTS, TOPIC_CANDIDATE_RETRY_MS, TOPIC_DAILY_BUDGET, TOPIC_LEASE_MS, TOPIC_OPS_PAGE_SIZE, TOPIC_RETRY_MS, TOPIC_SOURCE_KINDS } from '../lib/topicWatchPolicy.ts';
+import { activateUnavailableTopicSources, optionalTopicKinds, planTopicWindow, REQUIRED_TOPIC_KINDS, scheduledTopicDayReady, shiftTopicDay, summarizeTopicCoverage, TOPIC_ANALYSIS_ATTEMPTS, TOPIC_CANDIDATE_ATTEMPTS, TOPIC_CANDIDATE_RETRY_MS, TOPIC_DAILY_BUDGET, TOPIC_LEASE_MS, TOPIC_OPS_PAGE_SIZE, TOPIC_RETRY_MS, TOPIC_SOURCE_KINDS } from '../lib/topicWatchPolicy.ts';
 import { foldTopicText } from '../lib/topicWatchText.ts';
 import { publicCrawlCitationUrl } from '../lib/sourceEvidence.ts';
 import { ensureTopicWatchSchema, topicTransaction } from './topicWatchMigrations.ts';
@@ -432,6 +432,8 @@ export class TopicWatchRepository {
       const usageDay = publicationDate(wall);
       const usage = await client.query<{ attempts: number }>('SELECT attempts FROM topic_watch_daily_usage WHERE day=$1', [usageDay]);
       if ((usage.rows[0]?.attempts ?? 0) >= TOPIC_DAILY_BUDGET) return null;
+      const enabledOptional = optionalTopicKinds(process.env.TOPIC_WATCH_OPTIONAL_SOURCES);
+      const enabledSources = [...REQUIRED_TOPIC_KINDS, ...enabledOptional];
       const row = (await client.query<TopicRow>(`
         SELECT s.* FROM topic_subscriptions s LEFT JOIN topic_watch_runs r ON r.topic_id=s.id AND r.version=s.version AND r.day=$1
         LEFT JOIN LATERAL (
@@ -442,6 +444,13 @@ export class TopicWatchRepository {
           (r.id IS NULL AND ($2::boolean OR NOT EXISTS (SELECT 1 FROM topic_watch_runs old WHERE old.topic_id=s.id AND old.version=s.version)))
           OR (r.attempts<2 AND r.status IN ('partial','failed') AND r.finished_at <= $3)
           OR (
+            r.status IN ('completed','partial','failed')
+            AND EXISTS (
+              SELECT 1 FROM jsonb_array_elements(r.coverage) c
+              WHERE c->>'status'='unavailable' AND c->>'kind'=ANY($6::text[])
+            )
+          )
+          OR (
             (r.status='completed' OR (r.attempts>=2 AND r.status IN ('partial','failed')))
             AND EXISTS (
               SELECT 1 FROM topic_watch_analyses a
@@ -450,7 +459,7 @@ export class TopicWatchRepository {
             )
           )
         ) ORDER BY COALESCE(served.started_at, s.created_at), s.id LIMIT 1 FOR UPDATE OF s SKIP LOCKED
-      `, [day, scheduledTopicDayReady(now), new Date(wall.getTime() - TOPIC_RETRY_MS), shiftTopicDay(day, -6), TOPIC_ANALYSIS_ATTEMPTS])).rows[0];
+      `, [day, scheduledTopicDayReady(now), new Date(wall.getTime() - TOPIC_RETRY_MS), shiftTopicDay(day, -6), TOPIC_ANALYSIS_ATTEMPTS, enabledOptional])).rows[0];
       if (!row) return null;
       const config = readTopicConfig(row);
       let run = (await client.query<WorkRunRow>('SELECT * FROM topic_watch_runs WHERE topic_id=$1 AND version=$2 AND day=$3 FOR UPDATE', [config.id, config.version, day])).rows[0];
@@ -468,7 +477,7 @@ export class TopicWatchRepository {
           WHERE r.topic_id=$1 AND r.rule_key=$2 AND r.day<=$3 AND c->>'status'<>'unavailable'
           GROUP BY c->>'kind'
         `, [config.id, config.ruleKey, day])).rows;
-        const enabled = new Set<TopicSourceKind>([...REQUIRED_TOPIC_KINDS, ...optionalTopicKinds(process.env.TOPIC_WATCH_OPTIONAL_SOURCES)]);
+        const enabled = new Set<TopicSourceKind>(enabledSources);
         const coverage: TopicSourceCheckpoint[] = TOPIC_SOURCE_KINDS.map(kind => {
           const previous = plans.find(item => item.kind === kind);
           // A search that completed during this day did not cover later publications
@@ -481,6 +490,14 @@ export class TopicWatchRepository {
           INSERT INTO topic_watch_runs (id, topic_id, version, rule_key, day, trigger, status, first_started_at, coverage)
           VALUES ($1,$2,$3,$4,$5,$6,'running',$7,$8::jsonb) RETURNING *
         `, [randomUUID(), config.id, config.version, config.ruleKey, day, trigger, wall, JSON.stringify(coverage)])).rows[0];
+      }
+      if (run) {
+        const coverage = run.coverage;
+        const activated = activateUnavailableTopicSources(coverage, enabledOptional);
+        if (activated.some((source, index) => source !== coverage[index])) {
+          await client.query('UPDATE topic_watch_runs SET coverage=$2::jsonb WHERE id=$1', [run.id, JSON.stringify(activated)]);
+          run = { ...run, coverage: activated };
+        }
       }
       const leaseToken = randomUUID(), attemptId = randomUUID();
       const leaseUntil = new Date(wall.getTime() + TOPIC_LEASE_MS);

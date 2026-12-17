@@ -78,6 +78,24 @@ function logs(query: string, caller: 'guest' | 'member' | 'admin' = 'admin') {
   return fetch(`${origin}/api/admin/topic-watch/logs?${query}`, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
 }
 
+test('newly enabled optional sources reopen only their unavailable current-day coverage', async () => {
+  const policy = await import('../src/lib/topicWatchPolicy.ts') as unknown as {
+    activateUnavailableTopicSources?: (rows: Array<Record<string, unknown>>, enabled: string[]) => Array<Record<string, unknown>>;
+  };
+  assert.equal(typeof policy.activateUnavailableTopicSources, 'function');
+  const base = { from: '2026-12-15', to: '2026-12-17', gap: null, inserted: 0, duplicates: 0, blocked: 2, reasons: { unavailable: 1 } };
+  const rows = [
+    { ...base, kind: 'x', status: 'unavailable', searched: false, needsRetry: false, discovered: 0 },
+    { ...base, kind: 'official', status: 'unavailable', searched: false, needsRetry: false, discovered: 0 },
+    { ...base, kind: 'social', status: 'searched', searched: true, needsRetry: false, discovered: 3 },
+  ];
+  assert.deepEqual(policy.activateUnavailableTopicSources!(rows, ['x']), [
+    { ...rows[0], status: 'pending', needsRetry: true, blocked: 0, reasons: {} },
+    rows[1],
+    rows[2],
+  ]);
+});
+
 test('topic sync logs reject guests and invalid query parameters before reading storage', async () => {
   const before = repoReads;
   const guest = await logs(`date=${firstDay}&page=1`, 'guest');
