@@ -115,6 +115,15 @@ test('the exact decimal and attribution must be in the same direct quote', async
   }
 });
 
+test('a readable page with an empty body is retried instead of permanently rejected', async () => {
+  const empty = { ...source, rawText: '   ' };
+  assert.deepEqual(await verifyTopicCandidate({ url, quote, speaker }, media, { ...deps, read: async () => empty }),
+    { reason: 'source_unreadable', limited: true, readFailure: 'empty_content' });
+  const gated = { ...empty, topicAccessRestricted: true as const };
+  assert.deepEqual(await verifyTopicCandidate({ url, quote, speaker }, media, { ...deps, read: async () => gated }),
+    { reason: 'source_unreadable', limited: true, readFailure: 'access_denied' });
+});
+
 test('a media quote or a generic page author cannot pass as an official source', async () => {
   const official = { ...media, kind: 'official' as const };
   assert.deepEqual(await verifyTopicCandidate({ url, speaker, quote }, official, deps), { reason: 'wrong_source_kind', limited: false });

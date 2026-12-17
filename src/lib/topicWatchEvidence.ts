@@ -65,6 +65,14 @@ export async function verifyTopicCandidate(
   if ((scope.kind === 'x') !== isX || (scope.kind === 'official' ? publishers.length === 0 : !isX && scope.kind !== page.topicSourceKind)) {
     return hold('wrong_source_kind');
   }
+  // A 200 response with no extractable body is usually a script-rendered shell or
+  // anti-bot challenge. It must be retried (or treated as restricted when the page
+  // declares its content inaccessible), not permanently rejected as a bad quote.
+  if (!page.rawText.trim()) {
+    return page.topicAccessRestricted
+      ? { reason: 'source_unreadable', limited: true, readFailure: 'access_denied' }
+      : { reason: 'source_unreadable', limited: true, readFailure: 'empty_content' };
+  }
   if (!page.verifiedPublishedAt) return hold('date_unverified');
   const publishedAt = page.sourcePublishedAt ? new Date(page.sourcePublishedAt) : null;
   const dated = publishedAt !== null && Number.isFinite(publishedAt.getTime());
