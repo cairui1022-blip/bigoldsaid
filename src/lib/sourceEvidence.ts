@@ -50,9 +50,34 @@ export function isXPostUrl(url: string | null | undefined): boolean {
   return xPostUrlPattern.test(platformUrl(url));
 }
 
+export function xPostId(url: URL): string | null {
+  return isXPostUrl(url.href) ? url.pathname.match(/\/status\/(\d{1,20})(?:\/|$)/iu)?.[1] ?? null : null;
+}
+
+export function isXSiteUrl(url: string | null | undefined): boolean {
+  return xSiteUrlPattern.test(platformUrl(url));
+}
+
+export function isSearchOrMarketPage(url: URL): boolean {
+  return ['google.com', 'www.google.com'].includes(url.hostname.replace(/\.$/u, '')) && /^\/(?:search|finance)(?:\/|$)/iu.test(url.pathname);
+}
+
+export function crawlPublisherKey(url: URL): string {
+  const host = url.hostname.replace(/^www\.|\.$/gu, '');
+  return ['youtu.be', 'm.youtube.com'].includes(host) ? 'youtube.com' : host;
+}
+
+// Verify only a publicly citable target from the same publisher; if stripping
+// parameters changes the resource, the target hasn't been safely identified.
+export function canReadCrawlRedirect(from: URL, target: URL): boolean {
+  const citation = publicCrawlCitationUrl(target.href);
+  return !!citation && !isSearchOrMarketPage(citation) && crawlPublisherKey(from) === crawlPublisherKey(citation) &&
+    sourceKey(target.href) === sourceKey(citation.href);
+}
+
 export function effectiveSourcePlatform<T extends string | null>(platform: T, url: string | null | undefined) {
   if (isXPostUrl(url)) return 'x';
-  if (xSiteUrlPattern.test(platformUrl(url))) return 'social';
+  if (isXSiteUrl(url)) return 'social';
   return platform === 'x' ? 'news' : platform;
 }
 

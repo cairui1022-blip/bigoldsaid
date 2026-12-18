@@ -4,7 +4,7 @@ import type { TopicCandidate, TopicInput, TopicSourceKind } from '../types/topic
 import { agentReachConfigured, invokeAgentReach, type AgentReachInvoke, type AgentReachItem, type AgentReachResponse } from './agentReachBridge.ts';
 import { beijingDayBounds, publicationDate } from './publicationWindow.ts';
 import { readPublicSource, readPublicText } from './readPublicSource.ts';
-import { isXPostUrl, publicCrawlCitationUrl, sourceKey } from './sourceEvidence.ts';
+import { isXPostUrl, publicCrawlCitationUrl, sourceKey, xPostId } from './sourceEvidence.ts';
 import { foldTopicText } from './topicWatchText.ts';
 
 type TopicReadFailure = 'timeout' | 'dns' | 'network' | 'access_denied' | 'rate_limited' | 'not_found' | 'unsupported_format' | 'too_large' | 'empty_content' | 'http_error' | 'redirect' | 'unknown';
@@ -89,7 +89,7 @@ function directQuoted(text: string) {
 
 function splitSentences(raw: string) {
   const text = raw.replace(/\s+/gu, ' ').trim();
-  return text ? text.match(/[^.!?。！？]+(?:[.!?。！？]+|$)/gu)?.map(value => value.trim()).filter(Boolean) ?? [text] : [];
+  return text ? text.match(/(?:[^.!?。！？]|(?<=\d)\.(?=\d))+(?:[.!?。！？]+|$)/gu)?.map(value => value.trim()).filter(Boolean) ?? [text] : [];
 }
 
 function labeledLines(speaker: string, raw: string) {
@@ -157,70 +157,71 @@ function normalizeXPayload(payload: unknown): ParsedXTweet | null {
     name: vx.data.user_name ?? '', screen: vx.data.user_screen_name ?? '', timestamp: vx.data.date_epoch ?? NaN };
 }
 
-function xIdentity(url: URL) {
-  const match = url.pathname.match(/\/(?:([A-Za-z0-9_]{1,15})\/status|i\/(?:web\/)?status)\/(\d{1,20})\/?$/u);
-  return match ? { screenName: match[1] ?? null, id: match[2]! } : null;
+const xRepost = /^\s*RT\s+@[A-Za-z0-9_]{1,15}\s*[:：]/iu;
+
+class RepostedXSource extends ConnectorError {
+  constructor() { super('unsupported_format'); }
 }
 
-async function readXOfficial(url: URL, id: string, token: string): Promise<ConnectedTopicRead | null> {
+async function readXOfficial(id: string, token: string): Promise<ConnectedTopicRead> {
   const api = new URL(`https://api.x.com/2/tweets/${id}`);
-  api.searchParams.set('tweet.fields', 'created_at,author_id');
+  api.searchParams.set('tweet.fields', 'created_at,author_id,referenced_tweets');
   api.searchParams.set('expansions', 'author_id');
   api.searchParams.set('user.fields', 'name,username');
   const schema = z.object({
-    data: z.object({ id: z.string(), text: z.string(), created_at: z.string(), author_id: z.string() }),
+    data: z.object({ id: z.string(), text: z.string(), created_at: z.string(), author_id: z.string(),
+      referenced_tweets: z.array(z.object({ type: z.string() })).optional() }),
     includes: z.object({ users: z.array(z.object({ id: z.string(), name: z.string(), username: z.string() })) }),
   }).passthrough();
   const parsed = schema.safeParse(await fetchJson(api, { headers: { Authorization: `Bearer ${token}` } }));
   if (!parsed.success || parsed.data.data.id !== id) throw new ConnectorError('unsupported_format');
+  const { text, referenced_tweets } = parsed.data.data;
+  if (xRepost.test(text) || referenced_tweets?.some(reference => reference.type === 'retweeted')) throw new RepostedXSource();
   const user = parsed.data.includes.users.find(item => item.id === parsed.data.data.author_id);
   if (!user || !/^[A-Za-z0-9_]{1,15}$/u.test(user.username)) throw new ConnectorError('unsupported_format');
   const canonical = `https://x.com/${user.username}/status/${id}`;
   return {
-    sourceTitle: `X · @${user.username}`, rawText: labeledLines(user.name.replace(/[:：\n\r]+/g, ' ').trim(), parsed.data.data.text),
+    sourceTitle: `X · @${user.username}`, rawText: labeledLines(user.name.replace(/[:：\n\r]+/g, ' ').trim(), text),
     verifiedPublishedAt: publicationDate(new Date(parsed.data.data.created_at)), sourcePublishedAt: parsed.data.data.created_at,
     finalUrl: canonical, ...(isXPostUrl(canonical) ? {} : { topicAccessRestricted: true as const }),
   };
 }
 
 async function readXProxy(id: string, host: 'api.fxtwitter.com' | 'api.vxtwitter.com'): Promise<ConnectedTopicRead> {
-  const tweet = normalizeXPayload(await fetchJson(new URL(`https://${host}/2/status/${id}`)));
-  if (!tweet || tweet.id !== id || !tweet.text.trim()) throw new ConnectorError('unsupported_format');
-  const canonicalTextUrl = publicCrawlCitationUrl(tweet.url);
-  const responseId = canonicalTextUrl ? xIdentity(canonicalTextUrl)?.id : null;
-  if (!tweet.name || !/^[A-Za-z0-9_]{1,15}$/u.test(tweet.screen) || (responseId && responseId !== id)) throw new ConnectorError('unsupported_format');
-  if (!Number.isFinite(tweet.timestamp)) throw new ConnectorError('unsupported_format');
+  const tweet = parseXConnectorPayload(await fetchJson(new URL(`https://${host}/2/status/${id}`)), id);
+  if (!tweet) throw new ConnectorError('unsupported_format');
   const canonical = `https://x.com/${tweet.screen}/status/${id}`;
   return {
     sourceTitle: `X · @${tweet.screen}`, rawText: labeledLines(tweet.name.replace(/[:：\n\r]+/g, ' ').trim(), tweet.text),
-    verifiedPublishedAt: publicationDate(new Date(tweet.timestamp * 1000)), sourcePublishedAt: new Date(tweet.timestamp * 1000).toISOString(),
+    verifiedPublishedAt: publicationDate(tweet.publishedAt), sourcePublishedAt: tweet.publishedAt.toISOString(),
     finalUrl: canonical,
   };
 }
 
 export function parseXConnectorPayload(payload: unknown, id: string) {
   const tweet = normalizeXPayload(payload);
-  if (!tweet || tweet.id !== id) return null;
+  if (!tweet || tweet.id !== id || !tweet.text.trim() || xRepost.test(tweet.text)) return null;
   const responseUrl = tweet.url ? publicCrawlCitationUrl(tweet.url) : null;
-  const responseId = responseUrl ? xIdentity(responseUrl)?.id : null;
-  return tweet.name && /^[A-Za-z0-9_]{1,15}$/u.test(tweet.screen) && Number.isFinite(tweet.timestamp) && (!responseId || responseId === id)
+  return tweet.name && /^[A-Za-z0-9_]{1,15}$/u.test(tweet.screen) && Number.isFinite(tweet.timestamp) &&
+      (!tweet.url || responseUrl && xPostId(responseUrl) === id)
     ? { screen: tweet.screen, name: tweet.name, text: tweet.text, publishedAt: new Date(tweet.timestamp * 1000) } : null;
 }
 
 async function readX(url: URL): Promise<ConnectedTopicRead> {
-  const identity = xIdentity(url);
-  if (!identity) throw new ConnectorError('unsupported_format');
+  const id = xPostId(url);
+  if (!id) throw new ConnectorError('unsupported_format');
   const token = process.env.X_BEARER_TOKEN?.trim() || process.env.TWITTER_BEARER_TOKEN?.trim();
   let officialError: unknown;
   if (token) {
-    try {
-      const official = await readXOfficial(url, identity.id, token);
-      if (official) return official;
-    } catch (error) { officialError = error; }
+    try { return await readXOfficial(id, token); }
+    catch (error) {
+      if (error instanceof RepostedXSource) throw error;
+      officialError = error;
+    }
   }
   let lastError: unknown = officialError;
   for (const host of ['api.fxtwitter.com', 'api.vxtwitter.com'] as const) {
-    try { return await readXProxy(identity.id, host); }
+    try { return await readXProxy(id, host); }
     catch (error) { lastError = error; }
   }
   throw lastError instanceof ConnectorError ? lastError : new ConnectorError('network');

@@ -1,5 +1,6 @@
 import { isXPostUrl, publicCrawlCitationUrl, sourceKey } from './sourceEvidence.ts';
 import { publicationDate, validPublicationDay } from './publicationWindow.ts';
+import { containsTopicExcerpt, foldTopicText, topicStatementKey } from './topicWatchText.ts';
 
 export function normalizeForMatch(value: string): string {
   return value
@@ -24,33 +25,10 @@ export function textSimilarity(a: string, b: string): number {
   return inter / (sa.size + sb.size - inter);
 }
 
-// A quote counts as verified only when the fetched page actually carries it. Long excerpts may be
-// joined with an ellipsis, so most of the quote must appear in contiguous chunks; a bare majority
-// of scattered words is not enough.
-const MIN_EXACT_QUOTE_LENGTH = 20;
-const MATCH_WINDOW = 24;
-const MATCH_STEP = 12;
-const MIN_WINDOW_COVERAGE = 0.6;
-
+// Compare literal text on one source line. Fuzzy matching belongs in deduplication,
+// never in publication: punctuation can change figures, signs and meaning.
 export function quoteFoundInSource(quote: string, sourceText: string): boolean {
-  const needle = normalizeForMatch(quote);
-  const haystack = normalizeForMatch(sourceText);
-  if (!needle || !haystack) return false;
-  if (haystack.includes(needle)) return true;
-  if (needle.length < MIN_EXACT_QUOTE_LENGTH) return false;
-
-  let windows = 0;
-  let matched = 0;
-  for (let start = 0; start + MATCH_WINDOW <= needle.length; start += MATCH_STEP) {
-    windows += 1;
-    if (haystack.includes(needle.slice(start, start + MATCH_WINDOW))) matched += 1;
-  }
-  const tail = needle.slice(-MATCH_WINDOW);
-  if (needle.length % MATCH_STEP !== 0) {
-    windows += 1;
-    if (haystack.includes(tail)) matched += 1;
-  }
-  return windows > 0 && matched / windows >= MIN_WINDOW_COVERAGE;
+  return sourceText.split(/\r?\n/u).some(line => containsTopicExcerpt(line, quote));
 }
 
 type SignedArticle = { name: string; paragraphs: readonly string[] };
@@ -58,6 +36,7 @@ const directQuotePattern = /“([^”\n]+)”|"([^"\n]+)"|「([^」\n]+)」|『(
 const quoteMarkers = /[“”"「」『』]|‘[^’]+’|(?:^|\s)'[^']+'(?=\s|[,.!?]|$)/u;
 const reportingLanguage = /\b(?:said|says|stated|wrote|told|asked|according to|in the words of|quot(?:e[ds]?|ing))\b/u;
 const borrowedQuote = /\b(?:quot(?:e[ds]?|ing)|cit(?:e[ds]?|ing)|recit(?:e[ds]?|ing)|read(?:s|ing)?\s+(?:aloud|out|from)|according to|in the words of)\b|朗读|转述|引述|引用|援引|照念/u;
+const isBorrowedQuote = (value: string) => borrowedQuote.test(foldTopicText(value));
 const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const normalizeName = (name: string) => name.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ');
 
@@ -91,16 +70,13 @@ export function quoteAttributedToSpeaker(
   quote: string, sourceText: string, names: readonly (string | null | undefined)[], signedArticle?: SignedArticle | null,
   anchor?: { lineNumber: number; quoteStart: number | null },
 ): boolean {
-  // Private topic evidence requires the exact located passage, including decimals
-  // and signs. The legacy people crawler keeps its existing match contract.
-  const normalize = anchor ? normalizeName : normalizeForMatch;
-  const needle = normalize(quote);
+  const needle = foldTopicText(quote);
   const nameSet = new Set(names.flatMap(name => name?.trim() ? [normalizeName(name)] : []));
   if (needle.length < 10 || !nameSet.size) return false;
-  const contains = (text: string) => normalize(text).includes(needle);
+  const contains = (text: string) => containsTopicExcerpt(text, quote);
   if (!anchor && signedArticle && nameSet.has(normalizeName(signedArticle.name)) && signedArticle.paragraphs.some(paragraph =>
     /\b(?:I|we|my|our)\b/i.test(paragraph.slice(0, 180)) && !quoteMarkers.test(paragraph) &&
-    !reportingLanguage.test(paragraph.toLowerCase()) && contains(paragraph),
+    !reportingLanguage.test(paragraph.toLowerCase()) && !isBorrowedQuote(paragraph) && contains(paragraph),
   )) return true;
 
   const nameRegex = [...nameSet].map(escapeRegExp).join('|');
@@ -117,22 +93,21 @@ export function quoteAttributedToSpeaker(
     const label = line.match(/^\s*([^:：]{1,100})[:：]\s*/u);
     const body = label ? line.slice(label[0].length) : line;
     const speakerLabel = !!label && nameSet.has(normalizeName(label[1]));
-    // Only a direct opinion counts for private topics, not a quote the named
-    // speaker reads or attributes to someone else. Leave legacy matching intact.
-    const borrowed = (value: string) => !!anchor && borrowedQuote.test(value.normalize('NFKC').toLowerCase());
-    if ((!anchor || anchor.quoteStart === null) && speakerLabel && !quoteMarkers.test(body) && contains(body) && !borrowed(body)) return true;
+    // Both auto-publication paths require this person's own words, not a
+    // statement read out or explicitly credited to someone else.
+    if ((!anchor || anchor.quoteStart === null) && speakerLabel && !quoteMarkers.test(body) && contains(body) && !isBorrowedQuote(body)) return true;
     for (const match of line.matchAll(directQuotePattern)) {
       if (anchor && match.index !== anchor.quoteStart) continue;
       const excerpt = match[1] ?? match[2] ?? match[3] ?? match[4];
       // Nested quotations may belong to a third person, not the outer speaker.
-      if (quoteMarkers.test(excerpt) || !contains(excerpt) || borrowed(excerpt)) continue;
+      if (quoteMarkers.test(excerpt) || !contains(excerpt) || isBorrowedQuote(excerpt)) continue;
       const before = line.slice(0, match.index);
       const after = line.slice(match.index + match[0].length).normalize('NFKC').replace(/\s+/g, ' ');
-      if (borrowed(after.split(/[.!?。！？;；]/u, 1)[0])) continue;
+      if (isBorrowedQuote(after.split(/[.!?。！？;；]/u, 1)[0])) continue;
       const matchesSuffix = (pattern: RegExp) => {
         const attribution = after.match(pattern);
         // A verb introducing the next quoted passage does not attribute this one.
-        return !!attribution && (!anchor || !/^\s*[,，:：]?\s*[“"「『]/u.test(after.slice(attribution[0].length)));
+        return !!attribution && !/^\s*[,，:：]?\s*[“"‘「『]/u.test(after.slice(attribution[0].length));
       };
       if (speakerLabel && before.length === label![0].length && !after.trim()) return true;
       if (prefix.test(before.normalize('NFKC').replace(/\s+/g, ' ')) || matchesSuffix(suffix)) return true;
@@ -155,10 +130,9 @@ export function matchGroundingChunk(
     const sameLink = chunks.find((chunk) => sameSource(chunk.url, item.sourceUrl!));
     if (sameLink) return sameLink;
   }
-  const byTitle = chunks.find(
-    (chunk) => chunk.title && textSimilarity(chunk.title, item.sourceTitle) >= MIN_TITLE_SIMILARITY
-  );
-  return byTitle ?? null;
+  const byTitle = new Map(chunks.filter(chunk => chunk.title && textSimilarity(chunk.title, item.sourceTitle) >= MIN_TITLE_SIMILARITY)
+    .map(chunk => [sourceKey(chunk.url), chunk]));
+  return byTitle.size === 1 ? [...byTitle.values()][0] : null;
 }
 
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -201,17 +175,29 @@ function localizedStoryKey(key: string): string | null {
   return localized ? `${localized[1]}/${localized[2]}` : null;
 }
 
+function numericEvidence(quote: string): string {
+  return (foldTopicText(quote).match(/(?:[+−–—-]\s*)?\d+(?:[.,]\d+)*/gu) ?? [])
+    .map(token => token.replace(/\s/gu, '').replace(/[−–—]/gu, '-')).join(' ');
+}
+
 export function sameStatementEvidence(a: StatementEvidence, b: StatementEvidence): boolean {
   const day = statementDay(a.publishedAt);
-  if (!day || day !== statementDay(b.publishedAt) || a.viewpointType !== b.viewpointType) return false;
+  if (!day || day !== statementDay(b.publishedAt)) return false;
+  const keyA = a.sourceUrl ? sourceKey(a.sourceUrl) : null;
+  const keyB = b.sourceUrl ? sourceKey(b.sourceUrl) : null;
+  const exact = topicStatementKey(a.evidenceQuote);
+  // The same dated source passage cannot become a new record just because the
+  // model categorized it differently. Keep category checks for fuzzy matches.
+  if (keyA && keyA === keyB && exact && exact === topicStatementKey(b.evidenceQuote)) return true;
+  // The legacy fuzzy fold discards decimal points and signs. Compare the
+  // actual figures first so that e.g. 2.5, 25 and -2.5 remain distinct.
+  if (a.viewpointType !== b.viewpointType || numericEvidence(a.evidenceQuote) !== numericEvidence(b.evidenceQuote)) return false;
   const quoteA = normalizeForMatch(a.evidenceQuote);
   const quoteB = normalizeForMatch(b.evidenceQuote);
   const short = Math.min(quoteA.length, quoteB.length);
   const long = Math.max(quoteA.length, quoteB.length);
   if (quoteA && quoteA === quoteB && short >= 25) return true;
-  if (!a.sourceUrl || !b.sourceUrl) return false;
-  const keyA = sourceKey(a.sourceUrl);
-  const keyB = sourceKey(b.sourceUrl);
+  if (!keyA || !keyB) return false;
   if (keyA === keyB && quoteA && quoteA === quoteB) return true;
   if (short < 25) return false;
   if (keyA === keyB) {

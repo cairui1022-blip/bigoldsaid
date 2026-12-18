@@ -117,7 +117,7 @@ function readAt(url: URL, address: string, signal: AbortSignal): Promise<ReadRes
   });
 }
 
-async function getPublicText(input: URL, signal: AbortSignal): Promise<{ body: string; mime: string; finalUrl: URL }> {
+async function getPublicText(input: URL, signal: AbortSignal, allowRedirect?: (target: URL) => boolean): Promise<{ body: string; mime: string; finalUrl: URL }> {
   let url = input;
   for (let redirects = 0; redirects < 4; redirects++) {
     if (!manualPublicSourceUrl(url.href)) throw new Error('Unsupported public source');
@@ -137,7 +137,9 @@ async function getPublicText(input: URL, signal: AbortSignal): Promise<{ body: s
     }
     if (!result) throw lastError ?? new Error('Source text unavailable');
     if ('body' in result) return { ...result, finalUrl: url };
-    url = new URL(result.redirect, url);
+    const target = new URL(result.redirect, url);
+    if (allowRedirect && !allowRedirect(target)) throw new Error('Unsupported source redirect');
+    url = target;
   }
   throw new Error('Too many redirects');
 }
@@ -358,7 +360,7 @@ function restrictTopicContent($: ReturnType<typeof load>, content: ReturnType<ty
 // Explicit reprint credit makes the wrapper's publication date unsuitable as original evidence.
 const reprintCredit = /(?:^|[\r\n。.!?]\s*)(?:(?:this (?:article|story|piece|post) (?:was )?)?(?:originally published (?:at|in|on|by)\b|originally appeared (?:at|in|on)\b|republished (?:with permission|from)\b)|(?:本文|原文|原稿)?\s*(?:转载自|转引自|最初发表于|首次发表于|原载于))/i;
 
-export async function readPublicSource(url: URL, options: { topicWatch?: boolean } = {}): Promise<{
+export async function readPublicSource(url: URL, options: { topicWatch?: boolean; allowRedirect?: (target: URL) => boolean } = {}): Promise<{
   sourceTitle: string; publishedAt: string; verifiedPublishedAt: string; author: string; rawText: string;
   finalUrl?: string; sourcePublishedAt?: string; signedArticle?: ReturnType<typeof readSignedGoogleArticle>;
   topicSourceKind?: TopicPublicKind; topicAccessRestricted?: true;
@@ -367,9 +369,9 @@ export async function readPublicSource(url: URL, options: { topicWatch?: boolean
   const signal = AbortSignal.timeout(12_000);
   const videoId = youtubeVideoId(url);
   const pageUrl = videoId ? new URL(`https://www.youtube.com/watch?v=${videoId}`) : url;
-  const { body, mime, finalUrl } = await getPublicText(pageUrl, signal);
+  const { body, mime, finalUrl } = await getPublicText(pageUrl, signal, options.allowRedirect);
   if (!/html/.test(mime)) {
-    return { sourceTitle: '', publishedAt: '', verifiedPublishedAt: '', author: '', rawText: body.trim().slice(0, MAX_SOURCE_TEXT) };
+    return { sourceTitle: '', publishedAt: '', verifiedPublishedAt: '', author: '', finalUrl: finalUrl.href, rawText: body.trim().slice(0, MAX_SOURCE_TEXT) };
   }
   const $ = load(body);
   const metaValues = (key: string) => $(`meta[property="${key}"], meta[name="${key}"], meta[itemprop="${key}"]`)
@@ -386,7 +388,7 @@ export async function readPublicSource(url: URL, options: { topicWatch?: boolean
   let topicContent: ReturnType<typeof topicArticleContent> | undefined;
   let topicAccessRestricted = false;
   if (topicWatch) {
-    $('template, [hidden], [inert], [aria-hidden=true], details:not([open]), [itemprop~=abstract], [role=doc-abstract], .article-summary, .uni-ai-summary').remove();
+    $('template, [hidden], [inert], [aria-hidden=true], details:not([open]), [itemprop~=abstract], [role=doc-abstract], .article-summary, .story-summary, .uni-ai-summary').remove();
     $('[style]').filter((_, node) => /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse))\s*(?:!important)?\s*(?:;|$)/i.test($(node).attr('style') ?? '')).remove();
     const content = topicArticleContent($);
     const access = restrictTopicContent($, content, records);

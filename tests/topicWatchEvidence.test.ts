@@ -3,7 +3,7 @@ import { Resolver } from 'node:dns/promises';
 import { EventEmitter } from 'node:events';
 import https from 'node:https';
 import { test, type TestContext } from 'node:test';
-import { deepSeekTopicCandidates, diverseTopicCandidates, parseTopicDiscovery, topicAiProvider } from '../src/lib/topicWatchDiscovery.ts';
+import { deepSeekTopicCandidates, diverseTopicCandidates, parseTopicDiscovery, searchTopicPublicSources, topicAiProvider } from '../src/lib/topicWatchDiscovery.ts';
 import { selectTopicOpinions, supportedForecast, verifyTopicCandidate } from '../src/lib/topicWatchEvidence.ts';
 import { runTopicWatchTick, topicWorkerDependencies } from '../src/lib/topicWatchScheduler.ts';
 import { summarizeTopicCoverage } from '../src/lib/topicWatchPolicy.ts';
@@ -228,6 +228,49 @@ function fixtureHtml(t: TestContext, pages: Record<string, string>) {
 
 const newsHtml = (address: string, body: string, extra: object = {}) =>
   `<html><head><script type="application/ld+json">${JSON.stringify({ '@type': 'NewsArticle', url: address, datePublished: date, ...extra })}</script></head><body>${body}</body></html>`;
+
+test('DeepSeek finds a topic quotation in the dated original even when the search snippet is a paraphrase', async t => {
+  fixtureHtml(t, { [url]: newsHtml(url, `<main><article><p>${linked}</p></article></main>`) });
+  const prior = process.env.TOPIC_WATCH_SEARCH_PROVIDER;
+  process.env.TOPIC_WATCH_SEARCH_PROVIDER = 'deepseek';
+  t.after(() => { if (prior === undefined) delete process.env.TOPIC_WATCH_SEARCH_PROVIDER; else process.env.TOPIC_WATCH_SEARCH_PROVIDER = prior; });
+  let attempts = 0;
+  const response = await searchTopicPublicSources({ query: 'Bitcoin price', aliases: [], ...media }, {
+    generate: async (provider, request, validate) => {
+      assert.equal(provider, 'deepseek');
+      attempts++;
+      if (attempts === 1) {
+        assert.ok(request.config?.tools);
+        const response = { text: 'Not used', webSearchCompleted: true, webSearchSources: [
+          { url: 'https://www.google.com/finance/quote/BTC-USD', snippet: 'This market quote has no speaker.' },
+          { url, title: 'Market outlook', snippet: 'In an interview, the analyst discussed potential price changes.' },
+        ] };
+        validate(response);
+        return response;
+      }
+      assert.equal(request.config?.tools, undefined, 'extraction does not do another search');
+      assert.match(String(request.contents), new RegExp(speaker));
+      assert.ok(String(request.contents).includes(quote), 'the extraction receives the original line');
+      assert.ok(!String(request.contents).includes('the analyst discussed potential price changes'));
+      const response = { text: JSON.stringify([{ sourceIndex: 0, quote, speaker },
+        { sourceIndex: 1, quote, speaker }, { sourceIndex: 0, quote: 'Bitcoin will instantly double in value.', speaker }]) };
+      validate(response);
+      return response;
+    },
+  });
+  assert.equal(attempts, 2);
+  assert.deepEqual(parseTopicDiscovery(response).candidates, [{ url, quote, speaker, dateHint: date }]);
+});
+
+test('a sibling story summary neither hides the actual article nor supplies its evidence', async t => {
+  const summary = 'Bitcoin will double in price if every major institution adds it.';
+  fixtureHtml(t, { [url]: newsHtml(url, `<div class="tlp-content"><article class="story-summary"><p>${speaker} said, “${summary}”</p></article></div>
+    <div class="scroller01"><article class="article-wrap01"><p>${linked}</p></article></div>`) });
+  const worker = topicWorkerDependencies({} as TopicWatchRepository, async () => false);
+  const proof = await worker.verify({ url, speaker, quote }, { ...media, gap: null });
+  assert.ok('evidence' in proof && proof.evidence.quote === `${quote}.` && proof.evidence.publishedDay === date);
+  assert.deepEqual(await worker.verify({ url, speaker, quote: summary }, { ...media, gap: null }), { reason: 'quote_unverified', limited: false });
+});
 
 test('related articles cannot borrow the current article date or URL for an older quote', async t => {
   const original = 'Bitcoin adoption could accelerate if regulated custody becomes widely available.';

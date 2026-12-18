@@ -51,7 +51,8 @@ export interface HarnessOptions {
   existingCandidates?: Array<Record<string, any>>;
   search?: (params: { leaderName: string; today: string; lookbackDays: number }) => HarnessSearchResult | Promise<HarnessSearchResult>;
   sources?: Record<string, { rawText: string; publishedAt?: string; sourceTitle?: string; author?: string }>;
-  readSource?: (url: URL) => Promise<unknown>;
+  readSource?: (url: URL, options?: { topicWatch?: boolean }) => Promise<unknown>;
+  readConnectedSource?: typeof import('../src/lib/topicWatchConnectors.ts').readConnectedTopicSource;
   redirects?: Record<string, string>;
 }
 
@@ -331,9 +332,10 @@ export function createHarness(options: HarnessOptions = {}) {
       if (!options.search) return { items: [], groundingSources: [] };
       return options.search(params);
     },
-    readPublicSource: async (url: URL) => {
+    readConnectedTopicSource: options.readConnectedSource ?? (async () => null),
+    readPublicSource: async (url: URL, readerOptions?: { topicWatch?: boolean }) => {
       state.readCalls.push(url.toString());
-      if (options.readSource) return options.readSource(url);
+      if (options.readSource) return options.readSource(url, readerOptions);
       const found = sources[url.toString()];
       if (!found) throw new Error('Source text unavailable');
       return { sourceTitle: found.sourceTitle ?? '', publishedAt: found.publishedAt ?? '', verifiedPublishedAt: found.publishedAt ?? '',
@@ -350,6 +352,7 @@ export function createHarness(options: HarnessOptions = {}) {
   loadSources(context, [
     'lib/publicationWindow.ts',
     'lib/sourceEvidence.ts',
+    'lib/topicWatchText.ts',
     'lib/autoCrawlVerify.ts',
     'lib/autoCrawlPolicy.ts',
     'lib/autoCrawler.ts',

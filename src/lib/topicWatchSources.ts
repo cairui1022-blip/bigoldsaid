@@ -12,15 +12,23 @@ const officialOrigins: Record<string, string[]> = {
   'https://bitcoin.org': ['Bitcoin.org'],
 };
 
-export function officialTopicPublisherNames(url: URL): string[] {
-  const names = officialOrigins[url.origin] ?? [];
+function registeredOfficialOrigins(): Record<string, string[]> {
   try {
     const sources: unknown = JSON.parse(process.env.TOPIC_WATCH_OFFICIAL_ORIGINS ?? '{}');
-    if (!sources || typeof sources !== 'object' || Array.isArray(sources) || !Object.hasOwn(sources, url.origin)) return names;
-    const registered = (sources as Record<string, unknown>)[url.origin];
-    if (url.protocol === 'https:' && publicCrawlCitationUrl(url.href) && Array.isArray(registered)) {
-      return [...names, ...registered.filter((name): name is string => typeof name === 'string' && !!name.trim() && name.length <= 100)];
-    }
-  } catch { /* Invalid optional settings cannot confer official status. */ }
-  return names;
+    if (!sources || typeof sources !== 'object' || Array.isArray(sources)) return {};
+    return Object.fromEntries(Object.entries(sources).flatMap(([origin, names]) => {
+      const url = publicCrawlCitationUrl(origin);
+      if (url?.protocol !== 'https:' || origin !== url.origin || !Array.isArray(names)) return [];
+      const valid = names.filter((name): name is string => typeof name === 'string' && !!name.trim() && name.length <= 100);
+      return valid.length ? [[origin, valid]] : [];
+    }));
+  } catch { return {}; }
+}
+
+export function officialTopicOrigins(): string[] {
+  return [...new Set([...Object.keys(officialOrigins), ...Object.keys(registeredOfficialOrigins())])];
+}
+
+export function officialTopicPublisherNames(url: URL): string[] {
+  return [...officialOrigins[url.origin] ?? [], ...registeredOfficialOrigins()[url.origin] ?? []];
 }

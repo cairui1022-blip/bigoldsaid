@@ -49,6 +49,21 @@ test('X connector payload must match the cited status id and author shape', () =
   assert.equal(parseXConnectorPayload({ status: { id, text: 'Bad author', author: { name: 'A', screen_name: 'not a handle' } } }, id), null);
 });
 
+test('the official X lookup rejects retweet metadata even if the returned text lacks an RT prefix', async t => {
+  const saved = process.env.X_BEARER_TOKEN;
+  process.env.X_BEARER_TOKEN = 'fixture-token';
+  t.after(() => { if (saved === undefined) delete process.env.X_BEARER_TOKEN; else process.env.X_BEARER_TOKEN = saved; });
+  const text = 'Bitcoin demand is broadening among institutional investors.';
+  t.mock.method(globalThis, 'fetch', async (url: URL) => {
+    if (url.hostname !== 'api.x.com') return Response.json({ tweet: { id: '12345', text, created_timestamp: 1_800_000_000,
+      author: { name: 'Public Analyst', screen_name: 'publicanalyst' } } });
+    return Response.json({ data: { id: '12345', text, author_id: '12', created_at: '2026-12-17T08:00:00Z',
+      referenced_tweets: [{ type: 'retweeted', id: '43210' }] },
+    includes: { users: [{ id: '12', name: 'Public Analyst', username: 'publicanalyst' }] } });
+  });
+  await assert.rejects(readConnectedTopicSource(new URL('https://x.com/publicanalyst/status/12345')), /unsupported_format/u);
+});
+
 test('vxtwitter top-level tweet payload is read without trusting a different status id', () => {
   assert.deepEqual(parseXConnectorPayload({
     tweetID: '20', tweetURL: 'https://twitter.com/jack/status/20', text: 'just setting up my twttr',
@@ -129,6 +144,47 @@ test('a zero-result dedicated source search may fall back only to discovery of s
     if (priorProvider === undefined) delete process.env.TOPIC_WATCH_SEARCH_PROVIDER;
     else process.env.TOPIC_WATCH_SEARCH_PROVIDER = priorProvider;
   }
+});
+
+test('official discovery queues only registered publisher links for original-source checking', async () => {
+  const result = await discoverTopicCandidatesFromAllSources({
+    query: 'Bitcoin financial stability', aliases: [], kind: 'official', from: '2026-12-15', to: '2026-12-17',
+  }, { ai: async () => ({ searched: true, candidates: [
+    { url: 'https://www.imf.org/en/Publications/fixture', quote: 'Digital assets need a clear regulatory perimeter.', speaker: 'International Monetary Fund' },
+    { url: 'https://publisher.org/rewrites/imf', quote: 'Digital assets need a clear regulatory perimeter.', speaker: 'International Monetary Fund' },
+  ] }) });
+  assert.deepEqual(result.candidates.map(candidate => candidate.url), ['https://www.imf.org/en/Publications/fixture']);
+});
+
+test('first forum hits do not prevent discovery from other supported public discussions', async () => {
+  const result = await discoverTopicCandidatesFromAllSources({
+    query: 'Bitcoin adoption', aliases: ['BTC'], kind: 'social', from: '2026-12-15', to: '2026-12-17',
+  }, {
+    connected: async () => ({ searched: true, candidates: [
+      { url: 'https://news.ycombinator.com/item?id=42', quote: 'Bitcoin was mentioned in passing by the author.', speaker: 'forum-a' },
+    ] }),
+    ai: async () => ({ searched: true, candidates: [
+      { url: 'https://lemmy.world/comment/91', quote: 'Bitcoin adoption depends on ease of self-custody.', speaker: 'forum-b' },
+      { url: 'https://publisher.org/rewrites/adoption', quote: 'Bitcoin adoption depends on ease of self-custody.', speaker: 'forum-b' },
+    ] }),
+  });
+  assert.deepEqual(result.candidates.map(candidate => candidate.url), ['https://news.ycombinator.com/item?id=42', 'https://lemmy.world/comment/91']);
+});
+
+test('forum search keeps verified-read candidates when supplemental search fails, without doubling covered routes', async () => {
+  const input = { query: 'Bitcoin adoption', aliases: [], kind: 'social' as const, from: '2026-12-15', to: '2026-12-17' };
+  const candidates = [
+    { url: 'https://news.ycombinator.com/item?id=42', quote: 'Bitcoin adoption depends on usable custody.', speaker: 'forum-a' },
+    { url: 'https://lemmy.world/comment/91', quote: 'Custody is a barrier to broader Bitcoin adoption.', speaker: 'forum-b' },
+  ];
+  let aiCalls = 0;
+  const ai = async () => { aiCalls++; throw new Error('supplemental search unavailable'); };
+  for (const subset of [candidates.slice(0, 1), candidates]) {
+    assert.deepEqual(await discoverTopicCandidatesFromAllSources(input, {
+      connected: async () => ({ searched: true, candidates: subset }), ai,
+    }), { searched: true, candidates: subset });
+  }
+  assert.equal(aiCalls, 1);
 });
 
 test('Agent-Reach platforms enter AI fallback only while the Agent-Reach switch is enabled', async () => {

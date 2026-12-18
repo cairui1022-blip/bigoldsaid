@@ -2,14 +2,17 @@ import type { TopicCandidate, TopicSourceKind } from '../types/topicWatch.ts';
 import { agentReachConfigured } from './agentReachBridge.ts';
 import { diverseTopicCandidates, discoverTopicCandidates, searchTopicPublicSources, type TopicSearchInput } from './topicWatchDiscovery.ts';
 import { discoverConnectedTopicCandidates } from './topicWatchConnectors.ts';
-import { isXPostUrl, publicCrawlCitationUrl } from './sourceEvidence.ts';
+import { isSearchOrMarketPage, isXPostUrl, publicCrawlCitationUrl } from './sourceEvidence.ts';
+import { officialTopicPublisherNames } from './topicWatchSources.ts';
 
 type TopicDiscovery = { searched: boolean; candidates: TopicCandidate[] };
 type CompletedTopicDiscovery = { searched: true; candidates: TopicCandidate[] };
 
 function aiCandidateAllowed(candidate: TopicCandidate, kind: TopicSourceKind) {
   const url = publicCrawlCitationUrl(candidate.url);
-  if (!url) return false;
+  if (!url || isSearchOrMarketPage(url)) return false;
+  if (kind === 'official') return officialTopicPublisherNames(url).length > 0 ||
+    (url.hostname === 'vertexaisearch.cloud.google.com' && url.pathname.startsWith('/grounding-api-redirect/'));
   if (kind === 'x') return isXPostUrl(url.href);
   if (kind === 'transcript') {
     return url.hostname.toLowerCase() === 'podcasts.apple.com' && /\/id\d+(?:\/|$)/u.test(url.pathname)
@@ -38,16 +41,19 @@ export async function discoverTopicCandidatesFromAllSources(
   dependencies: { connected?: (input: TopicSearchInput) => Promise<TopicDiscovery>; ai?: (input: TopicSearchInput) => Promise<CompletedTopicDiscovery> } = {},
 ): Promise<CompletedTopicDiscovery> {
   const aiSearch = dependencies.ai ?? (value => discoverTopicCandidates(value, searchTopicPublicSources));
-  if (input.kind === 'official' || input.kind === 'media') return aiSearch(input);
-  // Source APIs are the primary index. A normal zero-result is still a valid
-  // search result, but web search may discover a supported exact public link
-  // that the source API has not indexed. Any such link still has to pass the
-  // source-specific reader and the full original-text verification below.
+  const searchWeb = async () => (await aiSearch(input)).candidates.filter(candidate => aiCandidateAllowed(candidate, input.kind));
+  if (input.kind === 'official' || input.kind === 'media') return { searched: true, candidates: await searchWeb() };
+  // Use the dedicated APIs first. For social discovery, one noisy forum must
+  // not crowd out the other supported platforms; supplement only when thin.
   const connected = dependencies.connected ?? discoverConnectedTopicCandidates;
   const connectedResult = await connected(input).catch(() => ({ searched: false, candidates: [] as TopicCandidate[] }));
-  if (connectedResult.searched && connectedResult.candidates.length) {
-    return { searched: true, candidates: diverseTopicCandidates(connectedResult.candidates) };
+  const direct = connectedResult.searched ? diverseTopicCandidates(connectedResult.candidates) : [];
+  const hosts = new Set(direct.map(candidate => new URL(candidate.url).hostname));
+  if (direct.length && (input.kind !== 'social' || hosts.size >= 2)) return { searched: true, candidates: direct };
+  try {
+    return { searched: true, candidates: diverseTopicCandidates([...direct, ...await searchWeb()]) };
+  } catch (error) {
+    if (!connectedResult.searched) throw error;
+    return { searched: true, candidates: direct };
   }
-  const ai = await aiSearch(input);
-  return { searched: true, candidates: diverseTopicCandidates(ai.candidates.filter(candidate => aiCandidateAllowed(candidate, input.kind))) };
 }

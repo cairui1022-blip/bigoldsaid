@@ -5,6 +5,7 @@ import { EventEmitter } from 'node:events';
 import https from 'node:https';
 import test from 'node:test';
 import { readPublicSource } from '../src/lib/readPublicSource.ts';
+import { readConnectedTopicSource } from '../src/lib/topicWatchConnectors.ts';
 import { createHarness, item } from './autoCrawlHarness.ts';
 
 function deferred<T>() {
@@ -26,9 +27,10 @@ test('platform labels in storage, the pending queue and run totals follow actual
   const prior = { ...item({ sourceUrl: media, platform: 'x', evidenceQuote: 'The industry needs more storage for renewable energy.' }), id: 'old-x', leaderId: 'leader-1', runId: 'old-run', status: 'pending', sourceDateVerified: true };
   const h = createHarness({
     now: '2026-12-07T00:15:00Z',
+    leaders: [{ id: 'leader-1', name: 'Leader 1', xHandle: 'fixture' }],
     existingCandidates: [prior],
     search: () => ({ items: [item({ platform: 'x', sourceUrl: media }), item({ platform: 'x', sourceUrl: profile }), item({ platform: 'news', sourceUrl: post })], groundingSources: [] }),
-    sources: { [post]: readableSource },
+    readConnectedSource: async url => url.href === post ? { ...readableSource, finalUrl: post, verifiedPublishedAt: readableSource.publishedAt } : null,
   });
   assert.equal((await h.readStatus()).pendingCandidates[0].platform, 'news');
   assert.equal(h.state.candidates[0].platform, 'x', 'reading the queue does not rewrite legacy rows');
@@ -147,23 +149,42 @@ test('one persistently failing leader does not block the next daily batch', asyn
   assert.equal(harness.run(2).retryOfRunId, null);
 });
 
-test('crawling does not publish a second card for the same op-ed quote with a different lead-in', async () => {
-  const first = item({
-    summary: '卡帕西援引Amodei发言，确认Anthropic将向第三方评估者开放员工级权限，并主张以三步安全计划为前沿AI发展节奏设限。',
-    evidenceQuote: 'Anthropic will grant evaluators employee-level access and urges a 3-step plan to pace frontier AI, per Dario Amodei.',
-  });
-  const second = item({
-    summary: '卡帕西援引并评论Anthropic向第三方评估者开放员工级访问权限及三步安全计划，暗示前沿AI能力管控正从实验室内部向受信任外部评估者延伸，安全治理框架进入可操作阶段。',
-    evidenceQuote: `According to karpathy, ${first.evidenceQuote}`,
-  });
+test('crawling does not publish a second card for the same quote with a different lead-in', async () => {
+  const first = item({ evidenceQuote: 'Our plan to increase capacity has three steps and requires access for independent evaluators.' });
+  const second = item({ evidenceQuote: `In my view, ${first.evidenceQuote}`, summary: 'The article restates the same plan.' });
   const harness = createHarness({
     search: () => ({ items: [first, second], groundingSources: [] }),
-    sources: { 'https://example.com/interview': { ...readableSource, rawText: `Leader 1: ${second.evidenceQuote}` } },
+    sources: { 'https://example.com/interview': { ...readableSource, rawText: `Leader 1: ${first.evidenceQuote}\nLeader 1: ${second.evidenceQuote}` } },
   });
   await harness.tick();
   assert.equal(harness.state.viewpoints.length, 1);
   assert.equal(harness.run().itemsPublished, 1);
   assert.equal(harness.run().itemsDeduplicated, 1);
+});
+
+test('one dated quote on one source is published once even when the model changes its category', async () => {
+  const first = item({ viewpointType: 'prediction' });
+  const second = item({ viewpointType: 'judgment', summary: 'The model gave this same quote another interpretation.' });
+  const harness = createHarness({
+    search: () => ({ items: [first, second], groundingSources: [] }),
+    sources: { [first.sourceUrl!]: readableSource },
+  });
+  await harness.tick();
+  assert.equal(harness.run().itemsPublished, 1);
+  assert.equal(harness.run().itemsDeduplicated, 1);
+  assert.equal(harness.state.viewpoints.length, 1);
+});
+
+test('distinct figures or signs in separate verified statements are not deduplicated', async () => {
+  const quotes = ['2.5', '25', '-2.5'].map(rate => `We expect market capacity to change by ${rate} percent next year.`);
+  const harness = createHarness({
+    search: () => ({ items: quotes.map(evidenceQuote => item({ evidenceQuote })), groundingSources: [] }),
+    sources: { 'https://example.com/interview': { ...readableSource, rawText: quotes.map(quote => `Leader 1: ${quote}`).join('\n') } },
+  });
+  await harness.tick();
+  assert.equal(harness.run().itemsPublished, 3);
+  assert.equal(harness.run().itemsDeduplicated, 0);
+  assert.deepEqual(harness.state.viewpoints.map(viewpoint => viewpoint.evidenceQuote), quotes);
 });
 
 test('a successful zero-result search has a completion time without claiming any source was inspected', async () => {
@@ -259,6 +280,144 @@ test('an unrelated reachable result never replaces an unreachable original sourc
   assert.equal(harness.state.candidates.length, 1);
   assert.equal(harness.state.candidates[0].sourceUrl, 'https://example.com/original');
   assert.equal(harness.state.candidates[0].holdReason, 'source_unreadable');
+});
+
+test('a search or stock-quote page cannot take precedence over the matching grounded original', async t => {
+  for (const path of ['/search', '/finance/quote/FIXTURE:NASDAQ']) await t.test(path, async () => {
+    const original = 'https://publisher.org/interview/capacity';
+    const placeholder = `https://www.google.com${path}`;
+    const harness = createHarness({
+      search: () => ({ items: [item({ sourceUrl: placeholder })], groundingSources: [{ title: item().sourceTitle, uri: original }] }),
+      sources: { [original]: readableSource },
+    });
+    await harness.tick();
+    await harness.settle();
+    assert.deepEqual(harness.state.readCalls, [original]);
+    assert.equal(harness.run().itemsPublished, 1);
+    assert.equal(harness.state.raws[0].sourceUrl, original);
+  });
+});
+
+test('an unresolvable path can recover only to a unique same-publisher grounded article with the original dated quote', async () => {
+  const original = 'https://publisher.org/interview/capacity';
+  const wrongPath = 'https://publisher.org/wrong-path';
+  const harness = createHarness({
+    search: () => ({ items: [item({ sourceUrl: wrongPath })], groundingSources: [{ title: item().sourceTitle, uri: original }] }),
+    sources: { [original]: readableSource },
+  });
+  await harness.tick();
+  await harness.settle();
+  assert.equal(harness.run().itemsPublished, 1);
+  assert.equal(harness.state.raws[0].sourceUrl, original);
+});
+
+test('ambiguous grounded titles cannot substitute for a missing original', async () => {
+  const first = 'https://publisher.org/interview/capacity';
+  const second = 'https://publisher.org/news/other-interview';
+  const harness = createHarness({
+    search: () => ({ items: [item({ sourceUrl: 'https://www.google.com/search' })],
+      groundingSources: [first, second].map(uri => ({ title: item().sourceTitle, uri })) }),
+    sources: { [first]: readableSource, [second]: readableSource },
+  });
+  await harness.tick();
+  assert.equal(harness.run().itemsPublished, 0);
+  assert.equal(harness.run().itemsRejected, 1);
+  assert.deepEqual(harness.state.readCalls, []);
+});
+
+test('X auto-publication needs the registered original author and an intact dated quote', async t => {
+  const opinion = 'We project a 2.5 percent increase in market capacity next year.';
+  const textWithoutOpinion = item().evidenceQuote;
+  for (const [name, account, registered, text, outcome] of [
+    ['canonical original', 'fixture', 'fixture', textWithoutOpinion, 'verified'],
+    ['different actual account', 'lookalike', 'fixture', textWithoutOpinion, 'speaker_unverified'],
+    ['unregistered account', 'fixture', null, textWithoutOpinion, 'speaker_unverified'],
+    ['pure repost', 'fixture', 'fixture', `RT @another: ${textWithoutOpinion}`, 'source_unreadable'],
+    ['decimal in original', 'fixture', 'fixture', opinion, 'verified'],
+  ] as const) await t.test(name, async t => {
+    const quote = name === 'decimal in original' ? opinion : textWithoutOpinion;
+    const url = 'https://x.com/fixture/status/12345';
+    const timestamp = Date.parse('2026-12-07T00:00:00Z') / 1000;
+    t.mock.method(globalThis, 'fetch', async (address: URL) => {
+      if (address.origin === 'https://api.x.com') {
+        assert.equal(address.pathname, '/2/tweets/12345');
+        return Response.json({ data: { id: '12345', text, created_at: '2026-12-07T00:00:00Z', author_id: '987' },
+          includes: { users: [{ id: '987', name: 'Leader 1', username: account }] } });
+      }
+      assert.match(address.href, /^https:\/\/api\.[fv]xtwitter\.com\/2\/status\/12345$/u);
+      return Response.json({ code: 200, tweet: {
+        id: '12345', url: `https://x.com/${account}/status/12345`, text, created_timestamp: timestamp,
+        author: { name: 'Leader 1', screen_name: account },
+      } });
+    });
+    const harness = createHarness({ leaders: [{ id: 'leader-1', name: 'Leader 1', xHandle: registered }],
+      search: () => ({ items: [item({ sourceUrl: `${url}/video/1`, platform: 'x', evidenceQuote: quote })], groundingSources: [] }),
+      readConnectedSource: readConnectedTopicSource,
+    });
+    await harness.tick();
+    await harness.settle();
+    assert.deepEqual(harness.state.readCalls, [], 'no generic HTML fetch for an X original');
+    assert.equal(harness.run().details[0].sourceChecks[0].outcome, outcome);
+    assert.equal(harness.run().itemsPublished, outcome === 'verified' ? 1 : 0);
+    if (outcome === 'verified') {
+      assert.equal(harness.state.raws[0].sourceUrl, url);
+      assert.equal(harness.state.viewpoints[0].evidenceQuote, quote);
+    }
+  });
+});
+
+test('an unavailable X post cannot be substituted with another post by that same account', async () => {
+  const claimed = 'https://x.com/fixture/status/12345';
+  const other = 'https://x.com/fixture/status/12346';
+  const harness = createHarness({ leaders: [{ id: 'leader-1', name: 'Leader 1', xHandle: 'fixture' }],
+    search: () => ({ items: [item({ sourceUrl: claimed, platform: 'x' })],
+      groundingSources: [{ title: item().sourceTitle, uri: other }] }),
+    sources: { [other]: readableSource },
+  });
+  await harness.tick();
+  assert.equal(harness.run().itemsPublished, 0);
+  assert.equal(harness.state.candidates[0].sourceUrl, claimed);
+  assert.deepEqual(harness.state.readCalls, [], 'never use generic HTML to verify an X post');
+});
+
+test('publication preserves decimals and signs in the specific attributed passage', async t => {
+  const original = 'We project a -2.5 percent change in output next year.';
+  for (const [name, quote, signed, published] of [
+    ['exact quote', original, false, 1],
+    ['missing decimal', original.replace('-2.5', '-25'), false, 0],
+    ['changed sign in signed prose', original.replace('-2.5', '2.5'), true, 0],
+  ] as const) await t.test(name, async () => {
+    const harness = createHarness({
+      search: () => ({ items: [item({ evidenceQuote: quote })], groundingSources: [] }),
+      readSource: async () => ({ ...readableSource, verifiedPublishedAt: readableSource.publishedAt,
+        rawText: `${signed ? original : `“${original}” said Leader 1.`}\nOther Speaker: ${quote}`,
+        signedArticle: signed ? { name: 'Leader 1', paragraphs: [original] } : null,
+      }),
+    });
+    await harness.tick();
+    assert.equal(harness.run().itemsPublished, published);
+    if (!published) assert.equal(harness.state.candidates[0].holdReason, 'speaker_unverified');
+  });
+});
+
+test('publication requires the dated quote to belong to the tracked speaker, not a borrowed or adjacent quote', async t => {
+  const quote = item().evidenceQuote;
+  for (const [name, rawText, published] of [
+    ['direct transcript turn', `Leader 1: ${quote}`, 1],
+    ['direct attribution with context', `“${quote}” Leader 1 said, in an interview.`, 1],
+    ['transcript borrowing a claim', `Leader 1: According to Pat, ${quote}`, 0],
+    ['explicit borrowing inside a quote', `Leader 1 said, “According to Pat, ${quote}”`, 0],
+    ['suffix credits a report', `“${quote}” Leader 1 said, quoting a report by Pat.`, 0],
+    ['attribution actually starts the next quote', `“${quote}” Leader 1 said, “I have no opinion about that.”`, 0],
+  ] as const) await t.test(name, async () => {
+    const harness = createHarness({
+      search: () => ({ items: [item({ evidenceQuote: quote })], groundingSources: [] }),
+      sources: { 'https://example.com/interview': { ...readableSource, rawText } },
+    });
+    await harness.tick();
+    assert.equal(harness.run().itemsPublished, published);
+    if (!published) assert.equal(harness.state.candidates[0].holdReason, 'speaker_unverified');
+  });
 });
 
 test('crawling publishes a verified statement by default, without a review step', async () => {
@@ -575,6 +734,7 @@ test('P1 source attribution from real HTML keeps the original speaker boundary',
     { name: 'another credited author', url: google, byline: `${author}${author.replace('Mei Chen','Lin Wu')}`, body: authorBody(`<p>${quote}</p>`), publishes: false },
     { name: 'AI summary not in the signed prose', url: google, byline: author, body: `<div class="uni-ai-summary"><p>${quote}</p></div>${authorBody('<p>We work on water.</p>')}`, publishes: false },
     { name: 'a signed article quotes another person', url: google, byline: author, body: authorBody(`<p>Our partner Lin Wu said, “${quote}”</p>`), publishes: false },
+    { name: 'an author reading aloud from another report is not the original speaker', url: google, byline: author, body: authorBody(`<p>I am reading aloud from Pat’s report: ${quote}</p>`), publishes: false },
     { name: 'a block quote is not the author’s prose', url: google, byline: author, body: authorBody(`<blockquote><p>${quote}</p></blockquote>`), publishes: false },
     { name: 'an inline quote is not the author’s prose', url: google, byline: author, body: authorBody(`<p>We discussed the following finding: <q>${quote}</q></p>`), publishes: false },
     { name: 'unambiguous surname next to a direct quote', url: nvidia, byline: '', body: `<p>Researcher Mei Chen joined the panel.</p><p>“${quote}” Chen said.</p>`, publishes: true },
@@ -600,6 +760,37 @@ test('P1 source attribution from real HTML keeps the original speaker boundary',
       assert.equal(harness.state.candidates[0]?.status, publishes ? 'auto_published' : 'pending');
     });
   }
+});
+
+test('homepage ignores a redirect to another publisher before contacting it', async t => {
+  const url = 'https://publisher.org/interview';
+  for (const [final, published] of [
+    ['https://www.publisher.org/interview', 1],
+    ['https://another-publisher.org/year-in-review', 0],
+  ] as const) await t.test(final, async t => {
+    const requested: string[] = [];
+    t.mock.method(Resolver.prototype, 'resolve4', async () => ['93.184.215.14']);
+    t.mock.method(https, 'get', (address: URL, _options: object, receive: (response: EventEmitter) => void) => {
+      requested.push(address.href);
+      if (address.href === url) {
+        receive(Object.assign(new EventEmitter(), { statusCode: 302, headers: { location: final }, destroy() {} }));
+      } else {
+        const response = Object.assign(new EventEmitter(), { statusCode: 200, headers: { 'content-type': 'text/html' } });
+        receive(response);
+        queueMicrotask(() => {
+          response.emit('data', Buffer.from(`<html><head><meta property="article:published_time" content="2026-12-07"></head><body><article><p>${readableSource.rawText}</p></article></body></html>`));
+          response.emit('end');
+        });
+      }
+      return new EventEmitter();
+    });
+    const harness = createHarness({ search: () => ({ items: [item({ sourceUrl: url })], groundingSources: [] }), readSource: readPublicSource });
+    await harness.tick();
+    await harness.settle();
+    assert.deepEqual(requested, published ? [url, final] : [url]);
+    assert.equal(harness.run().itemsPublished, published);
+    assert.equal(harness.state.candidates[0].sourceUrl, published ? final : url);
+  });
 });
 
 test('a valid quote with a missing original publication date is held instead of published', async () => {

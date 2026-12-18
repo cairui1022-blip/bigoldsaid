@@ -5,8 +5,8 @@ import { matchGroundingChunk, quoteAttributedToSpeaker, quoteFoundInSource, reso
 const quote = 'We expect capacity to double before the end of next year.';
 const window = { from: '2026-12-06', to: '2026-12-07' };
 
-test('punctuation, case and spacing differences still count as the same quote', () => {
-  const page = 'Remarks: “we expect   capacity to double, before the end of next year!” — transcript';
+test('case and whitespace formatting still count as the same quote', () => {
+  const page = 'Remarks: “we expect   capacity to double before the end of next year.” — transcript';
   assert.equal(quoteFoundInSource(quote, page), true);
 });
 
@@ -14,10 +14,10 @@ test('a quote that is not on the page is not verified', () => {
   assert.equal(quoteFoundInSource(quote, 'An article about cooking pasta for a family dinner.'), false);
 });
 
-test('an excerpt joined with an ellipsis is verified when both halves are on the page', () => {
+test('separate passages cannot be joined into one verified quote', () => {
   const excerpt = 'We expect capacity to double before the end of next year … and prices will fall sharply afterwards.';
-  const page = 'First: we expect capacity to double before the end of next year. Later: and prices will fall sharply afterwards.';
-  assert.equal(quoteFoundInSource(excerpt, page), true);
+  const page = 'First: we expect capacity to double before the end of next year.\nLater: and prices will fall sharply afterwards.';
+  assert.equal(quoteFoundInSource(excerpt, page), false);
 });
 
 test('half of a quote on the page is not enough', () => {

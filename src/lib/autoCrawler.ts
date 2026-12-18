@@ -19,8 +19,9 @@ import {
   hasTextAi,
 } from './gemini.ts';
 import { AiServiceError } from './aiServiceError.ts';
-import { effectiveSourcePlatform, isXPostUrl, manualPublicSourceUrl, publicCrawlCitationUrl } from './sourceEvidence.ts';
+import { canReadCrawlRedirect, crawlPublisherKey, effectiveSourcePlatform, isSearchOrMarketPage, isXPostUrl, isXSiteUrl, manualPublicSourceUrl, publicCrawlCitationUrl, xPostId } from './sourceEvidence.ts';
 import { readPublicSource } from './readPublicSource.ts';
+import { readConnectedTopicSource } from './topicWatchConnectors.ts';
 import {
   AUTO_CRAWL_DEFAULTS_VERSION,
   MAX_LOOKBACK_DAYS,
@@ -190,6 +191,7 @@ async function verifyCandidateSource(params: {
   url: string;
   evidenceQuote: string;
   speakerNames: readonly (string | null | undefined)[];
+  xHandle: string | null;
   claimedDate: string;
   window: { from: string; to: string };
 }): Promise<VerifiedSource> {
@@ -202,29 +204,41 @@ async function verifyCandidateSource(params: {
   };
 
   const parsed = isSafePublicHttpUrl(params.url);
-  if (!parsed) return base;
+  if (!parsed || isSearchOrMarketPage(parsed) || (isXSiteUrl(parsed.href) && !isXPostUrl(parsed.href))) return base;
+  const postId = xPostId(parsed);
+  const handle = params.xHandle?.trim().match(/^@?([a-z0-9_]{1,15})$/i)?.[1]?.toLowerCase();
+  if (postId && !handle) return { ...base, holdReason: 'speaker_unverified' };
 
-  let page: Awaited<ReturnType<typeof readPublicSource>>;
+  let page: Awaited<ReturnType<typeof readPublicSource>> | NonNullable<Awaited<ReturnType<typeof readConnectedTopicSource>>>;
   try {
-    page = await readPublicSource(parsed);
+    const speaker = params.speakerNames.find(name => name?.trim());
+    const connected = await readConnectedTopicSource(parsed, speaker ? { url: parsed.href, quote: params.evidenceQuote, speaker } : undefined);
+    if (postId && !connected?.finalUrl) return base;
+    page = connected ?? await readPublicSource(parsed, { topicWatch: true, allowRedirect: target => canReadCrawlRedirect(parsed, target) });
   } catch {
     return base;
   }
+  const finalUrl = publicCrawlCitationUrl(page.finalUrl ?? parsed.href);
+  if (!finalUrl || isSearchOrMarketPage(finalUrl) || !page.rawText.trim() ||
+      (page.finalUrl && !sameSource(page.finalUrl, finalUrl.href)) || postId !== xPostId(finalUrl) ||
+      (!postId && !canReadCrawlRedirect(parsed, finalUrl))) return base;
 
+  const readable = { ...base, url: finalUrl.href, readable: true };
   const date = resolvePublishedDate(params.claimedDate, page.verifiedPublishedAt, params.window);
   if (!date.date) {
     return {
-      ...base, readable: true, publishedAt: validPublicationDay(page.verifiedPublishedAt),
+      ...readable, publishedAt: validPublicationDay(page.verifiedPublishedAt),
       holdReason: date.reason === 'unverified' ? 'date_unverified' : 'date_mismatch',
     };
   }
   if (!quoteFoundInSource(params.evidenceQuote, page.rawText)) {
-    return { ...base, readable: true, publishedAt: date.date, holdReason: 'quote_not_found' };
+    return { ...readable, publishedAt: date.date, holdReason: 'quote_not_found' };
   }
-  if (!quoteAttributedToSpeaker(params.evidenceQuote, page.rawText, params.speakerNames, page.signedArticle)) {
-    return { ...base, readable: true, publishedAt: date.date, holdReason: 'speaker_unverified' };
+  if ((postId && finalUrl.pathname.split('/')[1]?.toLowerCase() !== handle) ||
+      !quoteAttributedToSpeaker(params.evidenceQuote, page.rawText, params.speakerNames, 'signedArticle' in page ? page.signedArticle : null)) {
+    return { ...readable, publishedAt: date.date, holdReason: 'speaker_unverified' };
   }
-  return { url: params.url, readable: true, quoteVerified: true, publishedAt: date.date, holdReason: null };
+  return { ...readable, quoteVerified: true, publishedAt: date.date, holdReason: null };
 }
 
 function inferPlatformFromUrl(url: string, fallback: string): string {
@@ -772,11 +786,11 @@ async function executeAutoCrawlRun(params: {
         log.discovered = result.items.length;
         await persistProgress();
 
-        // Grounding links are only used to identify the item's own source, never as a substitute.
+        // Grounding links can locate the same publisher's original, but do not supply evidence.
         const resolvedChunks: Array<{ title: string; url: string }> = [];
         for (const chunk of result.groundingSources.slice(0, 6)) {
           const url = await resolveGroundingRedirect(chunk.uri);
-          if (url && !resolvedChunks.some((c) => c.url === url)) {
+          if (url && !isSearchOrMarketPage(new URL(url)) && !resolvedChunks.some(c => sameSource(c.url, url))) {
             resolvedChunks.push({ title: chunk.title, url });
           }
         }
@@ -784,27 +798,32 @@ async function executeAutoCrawlRun(params: {
         for (const item of result.items) {
           // The model's date is a hint. Only the source date can rule a linked item out of the window.
           const claimedUrl = item.sourceUrl ? await resolveGroundingRedirect(item.sourceUrl) : null;
-          const matched = matchGroundingChunk(
-            { sourceTitle: item.sourceTitle, sourceUrl: claimedUrl },
-            resolvedChunks
-          );
-          const candidateUrl = claimedUrl ?? matched?.url ?? null;
-          if (!candidateUrl) {
+          const claimed = claimedUrl ? new URL(claimedUrl) : null;
+          const hasDirectLink = claimed !== null && !isSearchOrMarketPage(claimed);
+          const selectedUrl = hasDirectLink ? claimed.href : matchGroundingChunk({ sourceTitle: item.sourceTitle, sourceUrl: null }, resolvedChunks)?.url;
+          if (!selectedUrl) {
             log.rejected += 1;
             continue;
           }
 
-          const verified = await verifyCandidateSource({
-            url: candidateUrl,
-            evidenceQuote: item.evidenceQuote,
-            speakerNames: [leader.name, leader.nameCn],
-            claimedDate: item.publishedAt,
-            window,
-          });
-          log.sourceChecks!.push({
-            host: new URL(verified.url).hostname, outcome: verified.holdReason ?? 'verified', checkedAt: new Date().toISOString(),
-            xPost: isXPostUrl(verified.url),
-          });
+          const check = async (url: string) => {
+            const result = await verifyCandidateSource({ url, evidenceQuote: item.evidenceQuote,
+              speakerNames: [leader.name, leader.nameCn], xHandle: leader.xHandle, claimedDate: item.publishedAt, window });
+            log.sourceChecks!.push({ host: new URL(result.url).hostname, outcome: result.holdReason ?? 'verified',
+              checkedAt: new Date().toISOString(), xPost: isXPostUrl(result.url) });
+            return result;
+          };
+          let verified = await check(selectedUrl);
+          if (!verified.readable && hasDirectLink && !isXSiteUrl(claimed.href)) {
+            const samePublisher = resolvedChunks.filter(chunk => !sameSource(chunk.url, claimed.href) &&
+              crawlPublisherKey(new URL(chunk.url)) === crawlPublisherKey(claimed));
+            const alternate = matchGroundingChunk({ sourceTitle: item.sourceTitle, sourceUrl: null }, samePublisher);
+            if (alternate) {
+              const fallback = await check(alternate.url);
+              if (fallback.quoteVerified && crawlPublisherKey(new URL(fallback.url)) === crawlPublisherKey(claimed)) verified = fallback;
+            }
+          }
+          const candidateUrl = verified.url;
           const publishedAt = verified.publishedAt ?? '';
           const horizon = publishedAt
             ? normalizeHorizonAndYear(item.timeHorizon ?? 'none', item.targetYear, new Date(`${publishedAt}T00:00:00Z`))

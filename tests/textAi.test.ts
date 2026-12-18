@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { Resolver } from 'node:dns/promises';
+import { EventEmitter } from 'node:events';
+import https from 'node:https';
 import test, { type TestContext } from 'node:test';
 import type { GenerateContentParameters } from '@google/genai';
 import { createPool } from '../src/db/index.ts';
@@ -51,12 +54,12 @@ async function fixture(t: TestContext, gemini = false) {
     return Response.json({ data: [{ id: 'deepseek-flash' }] });
   });
   await saveDeepSeekApiKey(null);
-  return { state, chat(respond: (attempt: number, options: RequestInit) => Response | Promise<Response>, tool = 'deepseek_read_url') {
+  return { state, chat(respond: (attempt: number, options: RequestInit) => Response | Promise<Response>, tool: string | (string | undefined)[] = 'deepseek_read_url') {
     provider.mock.mockImplementation(async (url: Parameters<typeof fetch>[0], options?: RequestInit) => {
       assert.equal(typeof url, 'string');
       if (String(url).endsWith('/models')) return Response.json({ data: [{ id: 'deepseek-flash' }] });
       assert.equal(url, 'https://api.deepseek.com/chat/completions');
-      assert.equal(JSON.parse(String(options?.body)).tools[0].type, tool);
+      assert.equal(JSON.parse(String(options?.body)).tools?.[0]?.type, typeof tool === 'string' ? tool : tool[calls]);
       return respond(++calls, options ?? {});
     });
     return () => calls;
@@ -220,6 +223,44 @@ test('search results with missing or malformed date hints remain available for s
   assert.deepEqual(items.map(item => [item.publishedAt, item.timeHorizon, item.targetYear]), [
     ['', '1m', null], ['', '1m', null],
   ]);
+});
+
+test('people discovery supplements a search-result URL with the grounded, dated publisher’s actual attributed words', async t => {
+  const f = await fixture(t);
+  await saveDeepSeekApiKey('fake-provider-key');
+  const quote = 'We expect capacity to double before the end of next year.';
+  const shell = 'https://www.google.com/search?q=fixture';
+  const draft = { sourceTitle: 'Search overview', sourceUrl: shell, summary: 'Old search summary without a real quote.', evidenceQuote: 'An unverified rewrite about capacity.' };
+  const reads: string[] = [];
+  t.mock.method(Resolver.prototype, 'resolve4', async () => ['93.184.215.14']);
+  t.mock.method(https, 'get', (url: URL, _options: object, receive: (response: EventEmitter) => void) => {
+    reads.push(url.href);
+    assert.equal(url.href, page);
+    const response = Object.assign(new EventEmitter(), { statusCode: 200, headers: { 'content-type': 'text/html' } });
+    receive(response);
+    queueMicrotask(() => {
+      response.emit('data', Buffer.from(`<html><head><meta property="article:published_time" content="2026-12-07"><title>Original interview</title></head><body><article><p>Fixture Leader said, “${quote}”</p></article></body></html>`));
+      response.emit('end');
+    });
+    return new EventEmitter();
+  });
+  const calls = f.chat((attempt, request) => {
+    if (attempt === 1) return Response.json({ choices: [{ finish_reason: 'stop', message: {
+      content: JSON.stringify([draft]), server_tool_calls: [{ calls: [{ status: 'completed', type: 'deepseek_web_search', action: { type: 'search' },
+        sources: [{ url: shell, title: draft.sourceTitle }, { url: page, title: 'Original interview' }] }] }],
+    } }] });
+    assert.ok(String(request.body).includes(quote));
+    return discoveryResponse(JSON.stringify([{ ...draft, sourceIndex: 0, evidenceQuote: quote },
+      { ...draft, sourceIndex: 0, evidenceQuote: 'An invented market prediction.' },
+      { ...draft, sourceIndex: 999, evidenceQuote: quote }]));
+  }, ['deepseek_web_search', undefined]);
+  const { items } = await discoverLeaderPublicVoicesWithSearch(discoveryInput);
+  assert.equal(calls(), 2);
+  assert.deepEqual(reads, [page]);
+  assert.equal(items[0].sourceUrl, page, 'the search model cannot choose an arbitrary URL');
+  assert.equal(items[0].publishedAt, '2026-12-07');
+  assert.equal(items[0].evidenceQuote, quote);
+  assert.ok(!items.some(item => item.evidenceQuote === 'An invented market prediction.'));
 });
 
 test('an empty DeepSeek result requires a completed web search, but not a source URL', async t => {
