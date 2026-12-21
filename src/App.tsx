@@ -26,6 +26,7 @@ import { apiGet, getCachedApiGet, invalidateApiCache } from './lib/api.ts';
 import type { LeaderRecord, ViewpointRecord } from './types/research.ts';
 import { PulseFeedView } from './components/PulseFeedView.tsx';
 import { LazyContent, LazyDialog } from './components/LazyContent.tsx';
+import { WorkspaceDialog } from './components/WorkspaceDialog.tsx';
 
 const loadHorizonMatrix = () => import('./components/HorizonMatrixView.tsx');
 const loadCredibilityLeaderboard = () => import('./components/CredibilityLeaderboardView.tsx');
@@ -181,6 +182,7 @@ function WorkspaceShell({
   const [activeTab, setActiveTab] = useState<NavTab>(tabFromLocation);
   const tabRef = useRef(activeTab);
   const [visitedPulse, setVisitedPulse] = useState(activeTab === 'pulse');
+  const [visitedTopics, setVisitedTopics] = useState(activeTab === 'topics');
   const [briefingOpen, setBriefingOpen] = useState(false);
   const pulseScroll = useRef(0);
   const [selectedLeaderId, setSelectedLeaderId] = useState<string | null>(null);
@@ -234,6 +236,7 @@ function WorkspaceShell({
     tabRef.current = tab;
     selectEvidence(null);
     if (tab === 'pulse') setVisitedPulse(true);
+    if (tab === 'topics') setVisitedTopics(true);
     setActiveTab(tab);
   }, [selectEvidence]);
 
@@ -282,11 +285,11 @@ function WorkspaceShell({
 
   useEffect(() => {
     if (!mobileMenuOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setMobileMenuOpen(false);
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    const desktop = window.matchMedia('(min-width: 64rem)');
+    const closeOnDesktop = () => { if (desktop.matches) setMobileMenuOpen(false); };
+    closeOnDesktop();
+    desktop.addEventListener('change', closeOnDesktop);
+    return () => desktop.removeEventListener('change', closeOnDesktop);
   }, [mobileMenuOpen]);
 
   useEffect(() => {
@@ -420,29 +423,28 @@ function WorkspaceShell({
     </>
   ) : null;
 
-  const sidebarContent = (
-    <div className="h-full flex flex-col justify-between bg-[#F7F8FA] dark:bg-[#0D1016] border-r border-slate-200 dark:border-slate-800/90">
-      <div className="p-4 space-y-6">
-        {/* Single-line Brand Wordmark */}
-        <div className="flex items-center justify-between px-2 pt-1">
-          <button
-            onClick={() => {
-              navigateTab('pulse');
-              setSelectedLeaderId(null);
-            }}
-            className="text-base font-bold tracking-tight text-slate-900 dark:text-slate-50 whitespace-nowrap shrink-0"
-          >
-            {t('听大佬的话', 'Voice of Leaders')}
-          </button>
-          <button
-            onClick={() => setMobileMenuOpen(false)}
-            className="lg:hidden p-1.5 rounded text-slate-500 hover:text-slate-900 dark:hover:text-slate-100"
-            aria-label={t('关闭侧边栏', 'Close sidebar')}
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-
+  const sidebarContent = (mobile: boolean) => (
+    <div className="h-full flex flex-col bg-[#F7F8FA] dark:bg-[#0D1016] border-r border-slate-200 dark:border-slate-800/90">
+      <div className="flex shrink-0 items-center justify-between px-6 pt-5 pb-6">
+        <button
+          onClick={() => {
+            navigateTab('pulse');
+            setSelectedLeaderId(null);
+          }}
+          className="text-base font-bold tracking-tight text-slate-900 dark:text-slate-50 whitespace-nowrap shrink-0"
+        >
+          {t('听大佬的话', 'Voice of Leaders')}
+        </button>
+        {mobile && <button
+          type="button"
+          onClick={() => setMobileMenuOpen(false)}
+          className="p-1.5 rounded text-slate-500 hover:text-slate-900 dark:hover:text-slate-100"
+          aria-label={t('关闭侧边栏', 'Close sidebar')}
+        >
+          <X className="w-4 h-4" />
+        </button>}
+      </div>
+      <div className="min-h-0 flex-1 space-y-6 overflow-y-auto overscroll-contain px-4 pb-4">
         {/* Workspace Navigation (User-Facing Only — Admin Isolated at /admin) */}
         <nav className="space-y-4" aria-label={t('主工作台导航', 'Main workspace navigation')}>
           {NAV_GROUPS.map((group) => (
@@ -494,7 +496,7 @@ function WorkspaceShell({
       </div>
 
       {/* Bottom Controls: Language Switch + Theme Toggle + Phone/Google Auth */}
-      <div className="p-4 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
+      <div className="shrink-0 p-4 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
         <div className="grid grid-cols-2 gap-1.5">
           <button
             onClick={toggleLang}
@@ -523,7 +525,11 @@ function WorkspaceShell({
               </p>
             </div>
             <button
-              onClick={() => void signOutUser()}
+              type="button"
+              onClick={() => {
+                if (mobile) setMobileMenuOpen(false);
+                void signOutUser();
+              }}
               className="p-1.5 rounded text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 shrink-0"
               title={t('退出登录', 'Sign out')}
             >
@@ -532,7 +538,12 @@ function WorkspaceShell({
           </div>
         ) : (
           <button
-            onClick={openAuthModal}
+            type="button"
+            onClick={() => {
+              // Return focus to the menu trigger before opening the sign-in dialog.
+              if (mobile) setMobileMenuOpen(false);
+              openAuthModal();
+            }}
             className="w-full flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium rounded-md bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 hover:opacity-90 transition-opacity whitespace-nowrap"
           >
             <LogIn className="w-3.5 h-3.5" />
@@ -551,22 +562,16 @@ function WorkspaceShell({
     <div className="min-h-screen flex bg-[#FAFAFA] dark:bg-[#0B0D11] text-slate-900 dark:text-slate-100">
       {/* Desktop Sidebar */}
       <aside className="hidden lg:block w-60 shrink-0 sticky top-0 h-screen">
-        {sidebarContent}
+        {sidebarContent(false)}
       </aside>
 
-      {/* Mobile Drawer Sidebar */}
+      {/* Modal nav makes the workspace behind it inert. */}
       {mobileMenuOpen && (
-        <div
-          className="fixed inset-0 z-40 lg:hidden bg-slate-950/40"
-          onClick={() => setMobileMenuOpen(false)}
-        >
-          <div
-            className="w-64 h-full"
-            onClick={(e) => e.stopPropagation()}
-          >
-            {sidebarContent}
+        <WorkspaceDialog label={t('工作台菜单', 'Workspace menu')} className="justify-start overflow-hidden overscroll-none" onClose={() => setMobileMenuOpen(false)}>
+          <div className="h-full max-h-dvh w-64 max-w-full">
+            {sidebarContent(true)}
           </div>
-        </div>
+        </WorkspaceDialog>
       )}
 
       {/* Main Content Area */}
@@ -575,9 +580,15 @@ function WorkspaceShell({
         <header className="h-14 px-4 sm:px-8 border-b border-slate-200 dark:border-slate-800 bg-white/90 dark:bg-[#0E1117]/90 backdrop-blur-xs sticky top-0 z-20 flex items-center justify-between gap-6">
           <div className="flex items-center gap-3 min-w-0">
             <button
-              onClick={() => setMobileMenuOpen(true)}
+              type="button"
+              onClick={event => {
+                event.currentTarget.focus({ preventScroll: true });
+                setMobileMenuOpen(true);
+              }}
               className="lg:hidden p-1.5 -ml-1.5 rounded-md text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
               aria-label={t('打开菜单', 'Open menu')}
+              aria-haspopup="dialog"
+              aria-expanded={mobileMenuOpen}
             >
               <Menu className="w-4 h-4" />
             </button>
@@ -647,8 +658,13 @@ function WorkspaceShell({
             </div>
           )}
 
+          {visitedTopics && (
+            <LazyContent hideFallback={activeTab !== 'topics'}>
+              <TopicWatchView active={activeTab === 'topics'} />
+            </LazyContent>
+          )}
+
           <LazyContent key={activeTab}>
-            {activeTab === 'topics' && <TopicWatchView />}
             {activeTab === 'matrix' && (
               <HorizonMatrixView
                 key={`matrix-${refreshTick}`}

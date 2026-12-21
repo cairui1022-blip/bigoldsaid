@@ -213,6 +213,78 @@ journey('briefing freshness labels describe calendar dates instead of rolling ho
 }, { '/api/daily-briefing': route => ok(route, { ...brief(), recent24hCount: 4, recent72hCount: 18 }) });
 
 const dateGate = hold();
+journey('UX P1 a short mobile viewport keeps menu controls usable and restores focus after sign-in', async page => {
+  await home(page);
+  const trigger = page.locator('button[aria-label="打开菜单"]');
+  await trigger.focus();
+  await page.keyboard.press('Enter');
+  const menu = page.getByRole('dialog', { name: '工作台菜单' });
+  await menu.waitFor();
+  assert.equal(await trigger.getAttribute('aria-expanded'), 'true');
+  await page.getByText('双人 PK 对比', { exact: true }).evaluate(el => el.focus());
+  assert.equal(await menu.evaluate(el => el.contains(document.activeElement)), true);
+  const signIn = button(menu, '登录 / 手机号注册');
+  const theme = button(menu, '暗黑');
+  for (const control of [signIn, theme]) {
+    const box = await control.boundingBox();
+    assert.ok(box.y >= 0 && box.y + box.height <= 568, 'account and theme controls are within the viewport');
+  }
+  const pk = button(menu, '发起双人 PK 对比');
+  await pk.focus();
+  await page.keyboard.press('Tab');
+  assert.equal(await menu.evaluate(el => el.contains(document.activeElement)), true);
+  await theme.click();
+  await page.waitForFunction(() => document.documentElement.classList.contains('dark'));
+  await page.keyboard.press('Escape');
+  await menu.waitFor({ state: 'hidden' });
+  assert.equal(await trigger.evaluate(el => document.activeElement === el), true);
+  await trigger.click();
+  await signIn.click();
+  const auth = page.getByRole('dialog', { name: '登录研究账号' });
+  await auth.waitFor();
+  assert.equal(await page.getByRole('dialog').count(), 1);
+  await page.keyboard.press('Escape');
+  await auth.waitFor({ state: 'hidden' });
+  assert.equal(await trigger.evaluate(el => document.activeElement === el), true);
+  await trigger.click();
+  await signIn.click();
+  await auth.getByLabel('手机号码').fill('4155550199');
+  await auth.getByLabel('登录密码').fill('fixture-password');
+  await button(auth.locator('form'), '手机号登录').click();
+  await auth.waitFor({ state: 'hidden' });
+  await trigger.click();
+  const signOut = menu.getByTitle('退出登录', { exact: true });
+  await signOut.waitFor();
+  const logoutBox = await signOut.boundingBox();
+  assert.ok(logoutBox.y >= 0 && logoutBox.y + logoutBox.height <= 568);
+  await signOut.click();
+  await menu.waitFor({ state: 'hidden' });
+  assert.equal(await trigger.evaluate(el => document.activeElement === el), true);
+  await trigger.click();
+  await menu.waitFor();
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await menu.waitFor({ state: 'hidden' });
+  await button(page, '双人 PK 对比').waitFor();
+}, {}, { width: 375, height: 568 });
+
+journey('UX P2 today and yesterday use two Beijing calendar days in both languages', async page => {
+  await home(page);
+  const request = basis => page.waitForRequest(r => {
+    const url = new URL(r.url());
+    return url.pathname === '/api/viewpoints' && url.searchParams.get('days') === '2' && (url.searchParams.get('dateBasis') ?? 'source') === basis;
+  });
+  const calendar = button(page, '今天和昨天');
+  await calendar.waitFor();
+  await Promise.all([request('source'), calendar.click()]);
+  await Promise.all([request('recorded'), button(page, '按入库日期').click()]);
+  assert.equal(await calendar.getAttribute('aria-pressed'), 'true');
+  await button(page, '打开菜单').click();
+  await button(page, 'English').click();
+  await button(page, 'Close sidebar').click();
+  assert.equal(await button(page, 'Today and Yesterday').getAttribute('aria-pressed'), 'true');
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+}, {}, { width: 375, height: 568 });
+
 journey('a late briefing GET cannot replace the latest date', async page => {
   await home(page);
   await openBriefing(page);
@@ -796,12 +868,18 @@ journey('admin can approve only the explicitly checked candidates', async page =
     items: [{ id: 'cand-1', status: 'published', viewpointId: vp.id }] }),
 });
 
+const verificationOnlyDay = '2026-12-04';
 journey('admin switches between people and anonymous topic logs without mistaking an error for no work', async page => {
   await openAdminCrawl(page);
   const logs = page.getByRole('region', { name: '每日抓取同步日志' });
   await logs.getByText('该日没有抓取记录。', { exact: true }).waitFor();
   await button(page, '话题任务').click();
-  await logs.getByText('已完成 · 无已核验新增', { exact: true }).waitFor();
+  const health = logs.getByRole('region', { name: '原文读取与信源健康' });
+  await health.getByText('通过核验候选', { exact: true }).locator('..').getByText('1 个', { exact: true }).waitFor();
+  const pendingRead = logs.locator('details').filter({ hasText: '已完成' });
+  await pendingRead.locator('summary').click();
+  await pendingRead.getByText('发现候选 1 个', { exact: true }).waitFor();
+  assert.equal(await pendingRead.getByText('无已核验新增', { exact: false }).count(), 0);
   await logs.getByText('部分完成', { exact: true }).click();
   await logs.getByText('X 原帖：原文读取或核验受限', { exact: true }).waitFor();
   const picker = logs.getByLabel('日志日期（北京时间）');
@@ -810,6 +888,8 @@ journey('admin switches between people and anonymous topic logs without mistakin
   assert.equal(await logs.getByText('该日未运行话题采集。', { exact: true }).count(), 0);
   await picker.fill(dates[2]);
   await logs.getByText('该日未运行话题采集。', { exact: true }).waitFor();
+  await picker.fill(verificationOnlyDay);
+  await logs.getByText('该日未启动检索或总结，原文核验记录见上方。', { exact: true }).waitFor();
   await button(page, '人物任务').click();
   await logs.getByText('该日没有抓取记录。', { exact: true }).waitFor();
 }, {
@@ -820,9 +900,72 @@ journey('admin switches between people and anonymous topic logs without mistakin
     const day = url.searchParams.get('date');
     if (day === dates[1]) return fail(route, '加载话题日志失败');
     const record = { startedAt: now, finishedAt: now, discovered: 0, inserted: 0, duplicates: 0, blocked: 0, coverage: [] };
-    const items = day === dates[0] ? [{ ...record, status: 'completed' }, { ...record, status: 'partial', discovered: 1, blocked: 1,
+    const items = day === dates[0] ? [{ ...record, status: 'completed', discovered: 1,
+      coverage: [{ kind: 'media', status: 'searched', reasons: {} }] },
+    { ...record, status: 'partial', discovered: 1, blocked: 1,
       coverage: [{ kind: 'x', status: 'read_limited', reasons: { timeout: 1 } }] }] : [];
     return ok(route, { day, page: 1, total: items.length, attempts: items.length, items });
+  },
+  '/api/admin/topic-watch/stats': (route, url) => {
+    const day = url.searchParams.get('date');
+    const ranVerification = day === dates[0] || day === verificationOnlyDay;
+    return ok(route, { day, attempts: ranVerification ? 1 : 0, verified: ranVerification ? 1 : 0,
+      rejected: 0, retrying: 0, restricted: 0,
+      backlog: { pending: 1, retrying: 0, processing: 0 }, reasons: [], domains: [] });
+  },
+});
+
+let topicStatsPhase;
+let topicStatsGate;
+journey('UX P1 an empty topic log never turns pending, unavailable or stale verification data into zero activity', async page => {
+  topicStatsPhase = 'unavailable';
+  await page.clock.install({ time: new Date(now) });
+  await openAdminCrawl(page);
+  await button(page, '话题任务').click();
+  const logs = page.getByRole('region', { name: '每日抓取同步日志' });
+  const noRun = logs.getByText('该日未运行话题采集。', { exact: true });
+  const unknown = logs.getByText('该日没有检索或总结记录，原文核验情况尚未确认。', { exact: true });
+  await unknown.waitFor();
+  await logs.getByText(/原文核验指标暂不可用/).waitFor();
+  assert.equal(await noRun.count(), 0);
+  topicStatsPhase = 'verified';
+  await button(logs, '刷新日志').click();
+  await logs.getByText('该日未启动检索或总结，原文核验记录见上方。', { exact: true }).waitFor();
+  for (const trigger of ['manual', 'automatic']) {
+    topicStatsPhase = 'zero';
+    await button(logs, '刷新日志').click();
+    await noRun.waitFor();
+    topicStatsPhase = 'unavailable';
+    const gate = topicStatsGate = hold();
+    try {
+      const requested = page.waitForRequest(r => new URL(r.url()).pathname === '/api/admin/topic-watch/stats');
+      if (trigger === 'manual') await button(logs, '刷新日志').click();
+      else await page.clock.fastForward(15_001);
+      await requested;
+      await painted(page);
+      assert.equal(await noRun.count(), 0, `${trigger} refresh must not claim zero while verification is still pending`);
+      await logs.getByText(/正在刷新话题日志与原文核验指标/).waitFor();
+      await logs.getByText('候选读取尝试', { exact: true }).locator('..').getByText('0 次', { exact: true }).waitFor();
+    } finally {
+      topicStatsGate = undefined;
+      gate.resolve();
+    }
+    await unknown.waitFor();
+    assert.equal(await noRun.count(), 0);
+  }
+}, {
+  ...adminAuth,
+  '/api/admin/auto-crawl/status': route => ok(route, adminState),
+  '/api/admin/auto-crawl/logs': route => ok(route, { date: dates[0], page: 1, hasNext: false, runs: [] }),
+  '/api/admin/topic-watch/logs': (route, url) => ok(route, { day: url.searchParams.get('date'), page: 1, total: 0, attempts: 0, items: [] }),
+  '/api/admin/topic-watch/stats': async (route, url) => {
+    const phase = topicStatsPhase;
+    if (topicStatsGate) await topicStatsGate.promise;
+    if (phase === 'unavailable') return route.fulfill({ status: 503, json: { error: '暂时不可用' } });
+    const attempted = phase === 'verified' ? 1 : 0;
+    return ok(route, { day: url.searchParams.get('date'), attempts: attempted, verified: attempted,
+      rejected: 0, retrying: 0, restricted: 0,
+      backlog: { pending: 0, retrying: 0, processing: 0 }, reasons: [], domains: [] });
   },
 });
 

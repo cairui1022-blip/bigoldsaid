@@ -100,7 +100,7 @@ export interface TopicSyncRun {
   coverage: (TopicSourceWindow & Pick<TopicSourceResult, 'status' | 'searched' | 'reasons'>)[];
 }
 export interface TopicSyncSummary {
-  state: TopicRunResult | 'waiting_first' | 'waiting_daily' | 'running' | 'verifying' | 'paused';
+  state: TopicSyncRun['status'] | 'waiting_first' | 'waiting_daily' | 'verifying' | 'paused' | 'not_run';
   lastCompletedAt: string | null; latest: TopicSyncRun | null; waitReason: TopicFailureReason | null;
   pendingCandidates?: number;
 }
@@ -112,7 +112,7 @@ export interface TopicAnalysisSnapshot {
   highlights: { aspect: string; kind: TopicHighlightKind; text: string; evidenceIds: string[] }[];
 }
 export interface TopicDailyAnalysis { day: string; state: 'waiting' | 'ready' | 'empty' | 'failed'; lastGood: TopicAnalysisSnapshot | null }
-export interface TopicDailyAnalysisStatus extends TopicDailyAnalysis { retryPending: boolean }
+export interface TopicDailyAnalysisStatus extends TopicDailyAnalysis { retryPending: boolean; waitReason?: 'budget' }
 export interface TopicDayResponse { analysis: TopicDailyAnalysisStatus; sync: TopicSyncSummary }
 
 export interface TopicOpsAttempt {

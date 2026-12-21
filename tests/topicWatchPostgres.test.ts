@@ -442,6 +442,53 @@ test('queued verification updates the discovering run and clears the verifying s
   });
 });
 
+test('a historical day reports its own result instead of the current queue or pause', { skip: !dbUrl }, async () => {
+  await withIsolatedSchema(async (_pool, repo) => {
+    const day = publicationDate(new Date()), yesterday = shiftTopicDay(day, -1);
+    const topic = await repo.addTopic('A', privateTopic('跨日采集'));
+    const old = (await repo.claimTopicWork(atNine(yesterday)))!;
+    await repo.recordTopicSource(old, source('official', true));
+    await repo.recordTopicSource(old, source('media', true));
+    await repo.finishTopicWork(old, atNine(yesterday));
+    const current = (await repo.claimTopicWork(atNine(day)))!;
+    await repo.recordTopicSource(current, { ...source('official', true), discovered: 1, candidates: [{
+      url: 'https://example.com/today-original', speaker: 'Fixture Author', quote: 'Bitcoin adoption depends on reliable custody.',
+    }] });
+    await repo.recordTopicSource(current, source('media', true));
+    await repo.finishTopicWork(current, atNine(day));
+    assert.equal((await repo.getTopicDay('A', topic.id, day))?.sync.state, 'verifying');
+    const historical = (await repo.getTopicDay('A', topic.id, yesterday))!;
+    assert.equal(historical.sync.state, 'completed');
+    assert.equal(historical.sync.pendingCandidates, 0);
+    assert.equal(historical.analysis.state, 'empty');
+    const earlier = (await repo.getTopicDay('A', topic.id, shiftTopicDay(yesterday, -1)))!;
+    assert.equal(earlier.sync.state, 'not_run');
+    assert.equal(earlier.sync.latest, null);
+    await repo.updateTopic('A', topic.id, { enabled: false });
+    assert.deepEqual((await repo.getTopicDay('A', topic.id, yesterday))?.sync, historical.sync);
+    assert.equal((await repo.getTopicDay('A', topic.id, day))?.sync.pendingCandidates, 1);
+  });
+});
+
+test('a verified topic with no remaining daily usage reports an analysis deferral', { skip: !dbUrl }, async () => {
+  await withIsolatedSchema(async (pool, repo) => {
+    const now = new Date(), day = publicationDate(now);
+    const topic = await repo.addTopic('A', privateTopic('每日总结额度'));
+    const work = (await repo.claimTopicWork(now))!;
+    await repo.recordTopicSource(work, source('official', true, [original('budget-evidence', day)]));
+    await repo.recordTopicSource(work, source('media', true));
+    await repo.finishTopicWork(work, now);
+    await pool.query('UPDATE topic_watch_daily_usage SET attempts=10 WHERE day=$1', [day]);
+    assert.equal(await repo.claimTopicWork(now), null);
+    const { sync, analysis } = (await repo.getTopicDay('A', topic.id, day))!;
+    assert.equal(sync.state, 'completed');
+    assert.equal(sync.latest?.inserted, 1);
+    assert.equal(sync.waitReason, null);
+    assert.equal(analysis.retryPending, false);
+    assert.equal(Reflect.get(analysis, 'waitReason'), 'budget');
+  });
+});
+
 test('schema upgrade links pre-existing candidates to the run that created them', { skip: !dbUrl }, async () => {
   await withIsolatedSchema(async (pool, repo) => {
     const now = new Date();

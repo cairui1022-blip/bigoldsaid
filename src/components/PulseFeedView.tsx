@@ -337,12 +337,12 @@ export function PulseFeedView({
 
         {/* Single primary time-range segmented switcher */}
         <div
-          className="inline-flex items-center self-start sm:self-auto rounded-lg border border-slate-200 bg-slate-100 p-1 dark:border-slate-800 dark:bg-slate-900 shrink-0"
+          className="inline-flex max-w-full flex-wrap items-center self-start sm:self-auto rounded-lg border border-slate-200 bg-slate-100 p-1 dark:border-slate-800 dark:bg-slate-900 shrink-0"
           role="group"
-          aria-label={t('时间范围筛选（北京时间）', 'Time range filter')}
+          aria-label={t('时间范围筛选（北京时间）', 'Time range filter (Beijing time)')}
         >
           {[
-            { label: t('近 1 天', 'Last 1d'), value: 2 },
+            { label: t('今天和昨天', 'Today and Yesterday'), value: 2 },
             { label: t('近 7 天', '7 Days'), value: 7 },
             { label: t('近 30 天', '30 Days'), value: 30 },
             { label: t('全部记录', 'All Time'), value: null },

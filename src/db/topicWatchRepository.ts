@@ -363,6 +363,7 @@ export class TopicWatchRepository {
     await this.ensureReady();
     const now = new Date();
     const today = publicationDate(now);
+    const liveDay = day === today;
     const row = (await this.pool.query<{
       enabled: boolean; has_run: boolean; version: number; run_version: number | null; last_completed: Date | null; attempts_used: number;
       run_day: string | null; first_started_at: Date | null; finished_at: Date | null; lease_until: Date | null;
@@ -371,12 +372,13 @@ export class TopicWatchRepository {
       analysis_attempts: number | null; pending_candidates: number;
     }>(`SELECT s.enabled, s.version, r.version AS run_version, r.day AS run_day, r.first_started_at, r.finished_at, r.lease_until,
         r.status, r.coverage, a.state, a.last_good, a.attempts AS analysis_attempts, coalesce(u.attempts,0) AS attempts_used,
-        (SELECT count(*)::int FROM topic_watch_candidates c WHERE c.topic_id=s.id AND c.rule_key=s.rule_key
+        (SELECT count(*)::int FROM topic_watch_candidates c WHERE $3=$4 AND c.topic_id=s.id AND c.rule_key=s.rule_key
           AND c.state IN ('pending','retrying','processing')) AS pending_candidates,
         EXISTS(SELECT 1 FROM topic_watch_runs v WHERE v.topic_id=s.id AND v.version=s.version AND v.day<=$3) AS has_run,
         (SELECT max(finished_at) FROM topic_watch_runs c WHERE c.topic_id=s.id AND c.rule_key=s.rule_key AND c.day<=$3 AND c.status='completed') AS last_completed
       FROM topic_subscriptions s LEFT JOIN LATERAL (SELECT * FROM topic_watch_runs
-        WHERE topic_id=s.id AND rule_key=s.rule_key AND day<=$3 ORDER BY day DESC, version DESC LIMIT 1) r ON true
+        WHERE topic_id=s.id AND rule_key=s.rule_key AND (day=$3 OR ($3=$4 AND day<$3))
+        ORDER BY day DESC, version DESC LIMIT 1) r ON true
       LEFT JOIN topic_watch_analyses a ON a.topic_id=s.id AND a.rule_key=s.rule_key AND a.day=$3
       LEFT JOIN topic_watch_daily_usage u ON u.day=$4
       WHERE s.owner_uid=$1 AND s.id=$2`, [uid, topicId, day, today])).rows[0];
@@ -393,24 +395,28 @@ export class TopicWatchRepository {
         coverage: row.coverage.map(({ kind, from, to, gap, status, searched, reasons }) => ({ kind, from, to, gap, status, searched, reasons })),
       };
     }
-    let state: TopicSyncSummary['state'] = row.has_run ? 'waiting_daily' : 'waiting_first';
-    if (!row.enabled) state = 'paused';
-    else if (latest?.day === day && row.run_version === row.version && latest.status !== 'cancelled') state = latest.status;
-    if (row.enabled) state = topicSyncProgressState(state, row.pending_candidates);
+    let state: TopicSyncSummary['state'];
+    if (!liveDay) state = latest?.status ?? 'not_run';
+    else if (!row.enabled) state = 'paused';
+    else {
+      const todayState = latest?.day === day && row.run_version === row.version && latest.status !== 'cancelled'
+        ? latest.status : row.has_run ? 'waiting_daily' : 'waiting_first';
+      state = topicSyncProgressState(todayState, row.pending_candidates);
+    }
     let waitReason: TopicSyncSummary['waitReason'] = null;
-    if (day === today && (state === 'waiting_first' || (state === 'waiting_daily' && scheduledTopicDayReady(now)))) {
-      if (row.attempts_used >= TOPIC_DAILY_BUDGET) waitReason = 'budget';
+    const quotaExhausted = row.attempts_used >= TOPIC_DAILY_BUDGET;
+    if (liveDay && (state === 'waiting_first' || (state === 'waiting_daily' && scheduledTopicDayReady(now)))) {
+      if (quotaExhausted) waitReason = 'budget';
       else if (await this.peopleActive?.().catch(() => false)) waitReason = 'people_active';
     }
     const analysisState = row.state ?? (state === 'completed' ? 'empty' : 'waiting');
-    const retryPending = row.state !== null && row.enabled &&
-      (row.state === 'waiting' || row.state === 'failed') &&
-      (row.analysis_attempts ?? 0) < TOPIC_ANALYSIS_ATTEMPTS &&
-      row.attempts_used < TOPIC_DAILY_BUDGET;
+    const canRetry = liveDay && row.enabled && (row.state === 'waiting' || row.state === 'failed') &&
+      (row.analysis_attempts ?? 0) < TOPIC_ANALYSIS_ATTEMPTS;
     return {
       sync: { state, lastCompletedAt: row.last_completed?.toISOString() ?? null, latest, waitReason,
         pendingCandidates: row.pending_candidates },
-      analysis: { day, state: analysisState, lastGood: row.last_good, retryPending },
+      analysis: { day, state: analysisState, lastGood: row.last_good, retryPending: canRetry && !quotaExhausted,
+        ...(canRetry && quotaExhausted ? { waitReason: 'budget' as const } : {}) },
     };
   }
 
