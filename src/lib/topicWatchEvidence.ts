@@ -11,7 +11,7 @@ import { containsTopicExcerpt, explicitTopicPriceForecast, foldTopicText as fold
 
 interface TopicRead {
   sourceTitle: string; rawText: string; verifiedPublishedAt: string; sourcePublishedAt?: string; finalUrl?: string;
-  topicSourceKind?: 'media' | 'transcript' | 'social'; signedArticle?: { name: string; paragraphs: readonly string[] } | null;
+  topicSourceKind?: 'media' | 'transcript' | 'social'; topicDeclaredArticle?: true; signedArticle?: { name: string; paragraphs: readonly string[] } | null;
   topicAccessRestricted?: true;
 }
 export type TopicHoldReason = 'invalid_link' | 'source_unreadable' | 'wrong_source_kind' | 'quote_unverified' | 'speaker_unverified' | 'date_unverified' | 'outside_window' | 'relevance_unavailable';
@@ -62,7 +62,16 @@ export async function verifyTopicCandidate(
     : { reason, limited: false };
   const isX = isXPostUrl(finalUrl.href);
   const publishers = scope.kind === 'official' ? officialTopicPublisherNames(finalUrl) : [];
-  if ((scope.kind === 'x') !== isX || (scope.kind === 'official' ? publishers.length === 0 : !isX && scope.kind !== page.topicSourceKind)) {
+  // Many Chinese finance outlets ship no schema.org classification. An absent
+  // marker cannot disprove "media"; only a page that explicitly declares a
+  // transcript or social post belongs to another route.
+  const contradictoryKind = !isX && page.topicSourceKind !== undefined && scope.kind !== page.topicSourceKind;
+  // A page declaring BlogPosting/Article but no media/news shape is not an
+  // original media report. A page with no classification at all is.
+  const unshapedArticle = scope.kind === 'media' && page.topicDeclaredArticle === true && page.topicSourceKind === undefined;
+  if ((scope.kind === 'x') !== isX || (scope.kind === 'official' ? publishers.length === 0 : contradictoryKind || unshapedArticle) ||
+      (scope.kind === 'transcript' && page.topicSourceKind !== 'transcript') ||
+      (scope.kind === 'social' && page.topicSourceKind !== 'social' && page.topicSourceKind !== undefined)) {
     return hold('wrong_source_kind');
   }
   // A 200 response with no extractable body is usually a script-rendered shell or
@@ -86,8 +95,22 @@ export async function verifyTopicCandidate(
     if (!folded(line).includes(needle) || needle.length < 10) continue;
     quoteSeen = true;
     const bounded = [...line.matchAll(directQuote)].map(match => ({ text: match[1] ?? match[2] ?? match[3] ?? match[4], quoteStart: match.index }));
-    const label = line.match(/^([^:：]{1,100})[:：]\s*/u);
+    const label = line.match(/^(?<label>[^:：]{1,100})[:：]\s*/u);
+    // A publisher headline "Name：statement" is its own explicit attribution even
+    // when the name is a short form ("Vitalik" rather than "Vitalik Buterin").
+    const headlineLabel = label?.groups?.label.trim() ?? '';
+    const headlineSpeaker = headlineLabel && (folded(headlineLabel) === speaker || folded(headlineLabel).includes(speaker) ||
+      speaker.includes(folded(headlineLabel))) && !/\s/u.test(headlineLabel.replace(/\p{Script=Han}/gu, ''));
     const implicit = label && folded(label[1]) === speaker ? line.slice(label[0].length) : line;
+    if (headlineSpeaker && !bounded.length && !/\.\s|。/.test(line)) {
+      const statement = line.slice(label![0].length).trim();
+      if (statement.length <= 500 && containsTopicExcerpt(statement, candidate.quote)) {
+        const evidenceKey = createHash('sha256').update(JSON.stringify([speaker, topicStatementKey(statement)])).digest('hex');
+        return { evidence: { evidenceKey, canonicalUrl: finalUrl.href, sourceTitle: page.sourceTitle.slice(0, 250) || finalUrl.hostname,
+          speaker: candidate.speaker, quote: statement, publishedDay: page.verifiedPublishedAt,
+          ...(dated && { sourcePublishedAt: page.sourcePublishedAt }), kind: scope.kind, verifiedAt: new Date().toISOString(), context: line.slice(0, 750) } };
+      }
+    }
     for (const { text, quoteStart } of bounded.length ? bounded : [{ text: implicit, quoteStart: null }]) {
       const statement = text.trim();
       if (statement.length > 500 || !containsTopicExcerpt(statement, candidate.quote)) continue;

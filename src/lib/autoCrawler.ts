@@ -13,15 +13,16 @@ import {
 } from '../db/schema.ts';
 import { ensureDatabaseSeeded } from '../db/seed.ts';
 import { DOMAIN_TAGS, TIME_HORIZONS } from './constants.ts';
-import {
-  discoverLeaderPublicVoicesWithSearch,
+import { discoverLeaderPublicVoicesWithSearch,
   generateEmbedding,
+  type DiscoveredPublicVoice,
   hasTextAi,
+  structureVerifiedPublicVoice,
 } from './gemini.ts';
 import { AiServiceError } from './aiServiceError.ts';
-import { canReadCrawlRedirect, crawlPublisherKey, effectiveSourcePlatform, isSearchOrMarketPage, isXPostUrl, isXSiteUrl, manualPublicSourceUrl, publicCrawlCitationUrl, xPostId } from './sourceEvidence.ts';
+import { canReadCrawlRedirect, crawlPublisherKey, effectiveSourcePlatform, isSearchOrMarketPage, isXPostUrl, isXSiteUrl, manualPublicSourceUrl, publicCrawlCitationUrl, sourceKey, xPostId } from './sourceEvidence.ts';
 import { readPublicSource } from './readPublicSource.ts';
-import { readConnectedTopicSource } from './topicWatchConnectors.ts';
+import { discoverLeaderFeedCandidates, readConnectedTopicSource } from './topicWatchConnectors.ts';
 import {
   AUTO_CRAWL_DEFAULTS_VERSION,
   MAX_LOOKBACK_DAYS,
@@ -724,6 +725,11 @@ const CRAWL_AI_ERRORS: Record<AiServiceError['code'], string> = {
   EMPTY_RESPONSE: '检索服务未返回有效结果。',
 };
 
+function feedScanEnabled(): boolean {
+  try { return globalThis.process?.env?.AUTO_CRAWL_FEEDS !== '0'; }
+  catch { return true; }
+}
+
 async function executeAutoCrawlRun(params: {
   database: CrawlWorkerDatabase;
   runId: string;
@@ -770,9 +776,11 @@ async function executeAutoCrawlRun(params: {
       details.push(log);
       await persistProgress();
       let searched = false;
+      let searchFailure: unknown = null;
+      let result: Awaited<ReturnType<typeof discoverLeaderPublicVoicesWithSearch>> = { items: [], groundingSources: [] };
 
       try {
-        const result = await discoverLeaderPublicVoicesWithSearch({
+        result = await discoverLeaderPublicVoicesWithSearch({
           leaderName: leader.name,
           leaderNameCn: leader.nameCn,
           company: leader.company,
@@ -783,7 +791,51 @@ async function executeAutoCrawlRun(params: {
           domainTags: DOMAIN_TAGS,
         });
         searched = true;
-        log.discovered = result.items.length;
+      } catch (error) {
+        // A model outage must not cancel the deterministic publisher path below.
+        searchFailure = error;
+      }
+
+      // Publisher feeds are scanned independently of the model. Each hit is
+      // re-read and verified against the article itself before it can be used,
+      // so a feed merely locates an item and never supplies evidence.
+      const pendingVoices: Array<{ item: DiscoveredPublicVoice; preverified?: VerifiedSource }> = result.items.map(item => ({ item }));
+      if (feedScanEnabled()) {
+        try {
+          const feedHits = await discoverLeaderFeedCandidates({
+            leaderName: leader.name, leaderNameCn: leader.nameCn,
+            from: shiftDateDays(today, -Math.max(1, params.lookbackDays)), to: today,
+          });
+          if (feedHits.searched) searched = true;
+          const seen = new Set(pendingVoices.map(entry => entry.item.sourceUrl).filter(Boolean).map(url => sourceKey(url!)));
+          for (const hit of feedHits.candidates.slice(0, 6)) {
+            const hitKey = sourceKey(hit.url);
+            if (seen.has(hitKey)) continue;
+            // The feed hit carries the publisher's own speaker label ("Vitalik" for
+            // "Vitalik Buterin"); it was matched against the tracked name before
+            // arriving here, so it is a valid attribution form for this person.
+            const check = await verifyCandidateSource({ url: hit.url, evidenceQuote: hit.quote,
+              speakerNames: [leader.name, leader.nameCn, hit.speaker], xHandle: leader.xHandle, claimedDate: hit.dateHint ?? '', window });
+            log.sourceChecks!.push({ host: new URL(check.url).hostname, outcome: check.holdReason ?? 'verified',
+              checkedAt: new Date().toISOString(), xPost: isXPostUrl(check.url) });
+            if (!check.quoteVerified || !check.publishedAt) { log.rejected += 1; continue; }
+            const voice = await structureVerifiedPublicVoice({
+              leaderName: leader.name, leaderNameCn: leader.nameCn, quote: hit.quote,
+              sourceTitle: `${new URL(check.url).hostname} · ${leader.name}`, sourceUrl: check.url,
+              publishedAt: check.publishedAt, domainTags: DOMAIN_TAGS,
+            }).catch(() => null);
+            if (!voice) continue;
+            seen.add(hitKey);
+            pendingVoices.push({ item: voice, preverified: check });
+          }
+        } catch {
+          // Feed transport problems are isolated from the model's results.
+        }
+      }
+
+      try {
+        if (!searched) throw searchFailure ?? new Error('discovery unavailable');
+        log.discovered = pendingVoices.length;
         await persistProgress();
 
         // Grounding links can locate the same publisher's original, but do not supply evidence.
@@ -795,9 +847,9 @@ async function executeAutoCrawlRun(params: {
           }
         }
 
-        for (const item of result.items) {
+        for (const { item, preverified } of pendingVoices) {
           // The model's date is a hint. Only the source date can rule a linked item out of the window.
-          const claimedUrl = item.sourceUrl ? await resolveGroundingRedirect(item.sourceUrl) : null;
+          const claimedUrl = preverified ? preverified.url : item.sourceUrl ? await resolveGroundingRedirect(item.sourceUrl) : null;
           const claimed = claimedUrl ? new URL(claimedUrl) : null;
           const hasDirectLink = claimed !== null && !isSearchOrMarketPage(claimed);
           const selectedUrl = hasDirectLink ? claimed.href : matchGroundingChunk({ sourceTitle: item.sourceTitle, sourceUrl: null }, resolvedChunks)?.url;
@@ -813,7 +865,7 @@ async function executeAutoCrawlRun(params: {
               checkedAt: new Date().toISOString(), xPost: isXPostUrl(result.url) });
             return result;
           };
-          let verified = await check(selectedUrl);
+          let verified = preverified ?? await check(selectedUrl);
           if (!verified.readable && hasDirectLink && !isXSiteUrl(claimed.href)) {
             const samePublisher = resolvedChunks.filter(chunk => !sameSource(chunk.url, claimed.href) &&
               crawlPublisherKey(new URL(chunk.url)) === crawlPublisherKey(claimed));

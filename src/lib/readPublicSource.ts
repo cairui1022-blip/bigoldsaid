@@ -360,10 +360,32 @@ function restrictTopicContent($: ReturnType<typeof load>, content: ReturnType<ty
 // Explicit reprint credit makes the wrapper's publication date unsuitable as original evidence.
 const reprintCredit = /(?:^|[\r\n。.!?]\s*)(?:(?:this (?:article|story|piece|post) (?:was )?)?(?:originally published (?:at|in|on|by)\b|originally appeared (?:at|in|on)\b|republished (?:with permission|from)\b)|(?:本文|原文|原稿)?\s*(?:转载自|转引自|最初发表于|首次发表于|原载于))/i;
 
+const visibleDateSelectors = 'time, [id*=pubtime i], [class*=pubtime i], [id*=publish i], [class*=publish i], [id*=date i], [class*=date i], [id*=time i], [class*=time i]';
+
+// Chinese outlets frequently print a publication timestamp in a span and ship
+// no schema.org record. Only short, explicit timestamp blocks on the article
+// page are trusted; arbitrary date-like prose elsewhere is not.
+function visiblePublicationDates($: ReturnType<typeof load>): string[] {
+  const scope = $('article, [itemprop=articleBody], main, [role=main]').first();
+  const container = scope.length ? scope : $('body');
+  const days = container.find(visibleDateSelectors).add(container.filter(visibleDateSelectors)).toArray().flatMap(node => {
+    const element = $(node);
+    const label = element.text().trim().replace(/\s+/gu, ' ');
+    const raw = `${element.attr('datetime') ?? ''}\n${label}`;
+    if (label.length > 40) return [];
+    return [...raw.matchAll(/(?<!\d)(20\d{2})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})(?!\d)/gu)]
+      .flatMap(match => {
+        const day = `${match[1]}-${match[2]!.padStart(2, '0')}-${match[3]!.padStart(2, '0')}`;
+        return z.iso.date().safeParse(day).data ? [day] : [];
+      });
+  });
+  return [...new Set(days)];
+}
+
 export async function readPublicSource(url: URL, options: { topicWatch?: boolean; allowRedirect?: (target: URL) => boolean } = {}): Promise<{
   sourceTitle: string; publishedAt: string; verifiedPublishedAt: string; author: string; rawText: string;
   finalUrl?: string; sourcePublishedAt?: string; signedArticle?: ReturnType<typeof readSignedGoogleArticle>;
-  topicSourceKind?: TopicPublicKind; topicAccessRestricted?: true;
+  topicSourceKind?: TopicPublicKind; topicDeclaredArticle?: true; topicAccessRestricted?: true;
 }> {
   const { topicWatch = false } = options;
   const signal = AbortSignal.timeout(12_000);
@@ -381,6 +403,10 @@ export async function readPublicSource(url: URL, options: { topicWatch?: boolean
   const records = pagePublicationRecords($, finalUrl);
   const topicKinds = new Set(topicWatch ? records.map(record => topicShape(record.types)).filter(Boolean) : []);
   const topicSourceKind = topicKinds.size === 1 ? [...topicKinds][0] : undefined;
+  // A JSON-LD Article/NewsArticle/Report/BlogPosting node names the page shape even when
+  // it is not a media report (e.g. BlogPosting). Only an entirely unlabeled page is
+  // treated as an ordinary publisher article.
+  const topicDeclaredArticle = topicWatch && records.some(record => record.types.some(type => articleSchemaTypes.has(type)));
   const namesAnotherPage = topicWatch && $('link[rel=canonical][href]').toArray().some(node => {
     try { return sourceKey(new URL($(node).attr('href')!, finalUrl).href) !== sourceKey(finalUrl.href); }
     catch { return true; }
@@ -405,17 +431,21 @@ export async function readPublicSource(url: URL, options: { topicWatch?: boolean
   const dateNodes = 'time[datetime][itemprop=datePublished]';
   const structuredDates = (readable ? (topicContent ? topicContent.article.find(dateNodes) : $(dateNodes)) : $())
     .map((_, node) => $(node).attr('datetime')?.trim()).get();
+  // A page's own printed timestamp is source evidence too, not a hint from search.
+  const pageDates = topicWatch && readable ? visiblePublicationDates($) : [];
   const explicitDates = [...metaValues('article:published_time'), ...metaValues('datePublished'), ...structuredDates,
     ...(videoId ? metaValues('uploadDate') : publicationDates(records, topicWatch)),
   ];
-  const verifiedDates = [...new Set(explicitDates.filter(value => value.length === 10 || Number.isFinite(Date.parse(value)))
+  const publishedDates = [...explicitDates, ...pageDates];
+  const verifiedDates = [...new Set(publishedDates.filter(value => value.length === 10 || Number.isFinite(Date.parse(value)))
     .map(value => z.iso.date().safeParse(value.slice(0, 10)).data).filter(Boolean))];
-  const dateHint = explicitDates.find(Boolean) || meta('uploadDate') || meta('date');
+  const dateHint = explicitDates.find(Boolean) || pageDates[0] || meta('uploadDate') || meta('date');
   const publishedAt = z.iso.date().safeParse(dateHint.slice(0, 10)).data ?? '';
   const dateEvidence = (context: string) => verifiedDates.length === 1 && !namesAnotherPage && !reprintCredit.test(context.trim()) ? verifiedDates[0] ?? '' : '';
   const timestamps = explicitDates.filter(value => /(?:Z|[+-]\d{2}:\d{2})$/i.test(value) && Number.isFinite(Date.parse(value)));
   const sourcePublishedAt = new Set(timestamps.map(value => Date.parse(value))).size === 1 ? timestamps[0] : undefined;
   const originalMeta = { finalUrl: finalUrl.href, sourcePublishedAt, ...(topicSourceKind && { topicSourceKind }),
+    ...(topicDeclaredArticle && { topicDeclaredArticle: true as const }),
     ...(topicAccessRestricted && { topicAccessRestricted: true as const }) };
 
   if (videoId) {
@@ -439,7 +469,15 @@ export async function readPublicSource(url: URL, options: { topicWatch?: boolean
       !$(node).closest('blockquote, q, figure, summary').length && !$(node).find('blockquote, q, figure, summary').length)
     .map((_, node) => $(node).text().trim().replace(/\s+/g, ' ')).get().filter(Boolean) : [];
   const signedArticle = organization && signedParagraphs.length ? { name: organization, paragraphs: signedParagraphs } : articleAuthor;
-  root.find('br, p, li, blockquote, h2, h3').after('\n');
+  // A printed timestamp is often an inline <span>; keep it on its own line so it
+  // cannot be glued onto the byline and break speaker attribution.
+  if (topicWatch) root.find(visibleDateSelectors).after('\n');
+  // Headlines and bylines must not share a line with the previous story's title
+  // or the next navigation blob: "Name：quote" attribution depends on it.
+  root.find('br, p, li, blockquote, h1, h2, h3, [class*=title], [id*=title]').after('\n');
+  // De-duplicate adjacent repeated block breaks so long pages stay readable.
+  const blocks = root.find('br, p, li, blockquote, h1, h2, h3, [class*=title], [id*=title]');
+  if (topicWatch) blocks.before('\n').after('\n');
   const rawText = root.text().split(/\r?\n/).map(line => line.replace(/\s+/g, ' ').trim()).filter(Boolean).join('\n');
   const verifiedPublishedAt = dateEvidence(`${sourceCredit}\n${rawText.slice(0, MAX_SOURCE_TEXT)}`);
   if (trackSrc) {
@@ -462,7 +500,16 @@ export async function readPublicSource(url: URL, options: { topicWatch?: boolean
   // timing or speaker-labelled transcript text.
   const explicitTranscript = /^\s*(?:WEBVTT\b|<v(?:\.[^ ]+)*\s)|^\s*\d{2}:\d{2}:\d{2}[,.]\d{3}\s+-->/mu.test(rawText)
     || rawText.split(/\r?\n/u).some(line => /^[^:：\n]{1,60}[:：]\s*\S/u.test(line));
-  return { ...originalMeta, topicSourceKind: topicSourceKind === 'transcript' && !explicitTranscript ? undefined : topicSourceKind,
+  // With no schema.org marker, a readable article body from a publisher page is
+  // the media route. Transcript/social pages are only ever accepted when the
+  // page itself declares that shape.
+  // Non-media article types (BlogPosting) must stay unlabeled: the media route
+  // is only for pages that either declare media or declare no article shape.
+  const inferredMedia = topicWatch && !topicSourceKind && !topicDeclaredArticle && readable && !topicAccessRestricted &&
+    !!(topicContent?.article.length || root.find('p').length >= 2);
+  const finalKind = topicSourceKind === 'transcript' && !explicitTranscript ? undefined
+    : topicSourceKind ?? (inferredMedia ? 'media' as const : undefined);
+  return { ...originalMeta, ...(finalKind && { topicSourceKind: finalKind }),
     sourceTitle, publishedAt: date, verifiedPublishedAt, author: signedArticle?.name || author,
     rawText: rawText.slice(0, MAX_SOURCE_TEXT), signedArticle };
 }

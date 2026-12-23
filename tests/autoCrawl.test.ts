@@ -1071,3 +1071,24 @@ test('a quote reachable only via a credentialed URL is not verified at its publi
   assert.equal(harness.state.candidates[0].sourceUrl, 'https://example.com/interview');
   assert.equal(harness.state.candidates[0].holdReason, 'source_unreadable');
 });
+
+test('a failed model search does not discard verified publisher-feed statements', async () => {
+  const h = createHarness({
+    now: '2026-12-07T00:15:00Z',
+    leaders: [{ id: 'leader-1', name: 'Leader 1', company: 'Fixture Lab', title: 'Researcher' }],
+    search: () => { throw new Error('search provider offline'); },
+    leaderFeed: async () => ({ searched: true, candidates: [{
+      url: 'https://feed.example.com/leader-1', speaker: 'Leader 1',
+      quote: 'We expect capacity to double before the end of next year.', dateHint: '2026-12-07',
+    }] }),
+    sources: { 'https://feed.example.com/leader-1': {
+      rawText: 'Leader 1: We expect capacity to double before the end of next year.',
+      publishedAt: '2026-12-07',
+    } },
+  });
+  await h.tick();
+  assert.equal(h.run().status, 'completed');
+  assert.equal(h.run().details[0].status, 'completed');
+  assert.equal(h.state.candidates.length, 1);
+  assert.equal(h.state.candidates[0].sourceUrl, 'https://feed.example.com/leader-1');
+});
