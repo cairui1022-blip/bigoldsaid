@@ -87,7 +87,8 @@ export interface TopicOpsStats {
 }
 
 export type TopicFeedScope = 'today' | 'unread' | 'history';
-export interface TopicFeedQuery { topicId?: string; scope: TopicFeedScope; day?: string; page: number }
+export const TOPIC_FEED_KEYWORD_MAX = 120;
+export interface TopicFeedQuery { topicId?: string; scope: TopicFeedScope; day?: string; page: number; keyword?: string }
 export interface TopicEntryRef { topicId: string; entryId: string }
 export interface TopicEntryCard extends TopicEvidence {
   firstAddedAt: string; firstAddedDay: string; isBackfill: boolean; isRead: boolean;

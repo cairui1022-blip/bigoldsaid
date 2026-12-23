@@ -6,7 +6,7 @@ import express from 'express';
 import { signSessionToken } from '../src/lib/authCrypto.ts';
 import { publicationDate } from '../src/lib/publicationWindow.ts';
 import { createTopicWatchRouter } from '../src/routes/topicWatch.ts';
-import type { TopicInput, TopicPerspectivePlan, TopicPerspectiveRange, TopicSubscription } from '../src/types/topicWatch.ts';
+import type { TopicFeedQuery, TopicInput, TopicPerspectivePlan, TopicPerspectiveRange, TopicSubscription } from '../src/types/topicWatch.ts';
 
 // Treat the database as an external dependency in this HTTP test. The SQL repository
 // has its own PostgreSQL test with concurrent transactions.
@@ -28,9 +28,13 @@ const perspectiveEntries = [
   firstAddedAt: `${publicationDate(new Date())}T0${index + 1}:00:00.000Z`, firstAddedDay: publicationDate(new Date()), isBackfill: false, isRead: false,
   topics: [] as { topicId: string; query: string; entryId: string; usesCurrentRule: boolean }[],
 }));
+let feedRead: { uid: string; query: TopicFeedQuery } | undefined;
 const repo = {
   async listTopics(uid: string) { return byOwner(uid); },
-  async listTopicEntries() { return { items: [], page: 1, total: 0 }; },
+  async listTopicEntries(uid: string, query: TopicFeedQuery) {
+    feedRead = { uid, query };
+    return { items: [], page: query.page, total: 0 };
+  },
   async getTopicEntry() { return null; },
   async getTopicDay() { return null; },
   async markTopicRead() { return 0; },
@@ -146,6 +150,20 @@ test('private feed routes validate dates and evidence pairs without exposing own
   const result = await request('GET', 'reader', '/feed?scope=unread');
   assert.equal(result.headers.get('cache-control'), 'private, no-store');
   assert.deepEqual(await result.json(), { items: [], page: 1, total: 0 });
+});
+
+test('feed search forwards the literal keyword and scope only for the signed-in owner', async () => {
+  const topicId = randomUUID();
+  const query = new URLSearchParams({ topicId, scope: 'history', page: '2', keyword: '  机构 ETF_%  ' });
+  const found = await request('GET', 'search-owner', `/feed?${query}`);
+  assert.equal(found.status, 200);
+  assert.equal(found.headers.get('cache-control'), 'private, no-store');
+  assert.deepEqual(feedRead, { uid: 'search-owner', query: { topicId, scope: 'history', page: 2, keyword: '机构 ETF_%' } });
+  assert.equal((await request('GET', 'search-owner', '/feed?keyword=%20%20')).status, 200);
+  for (const raw of [`keyword=${encodeURIComponent('字'.repeat(121))}`, 'keyword=abc%00', 'keyword=A&keyword=B']) {
+    assert.equal((await request('GET', 'search-owner', `/feed?${raw}`)).status, 400);
+  }
+  assert.equal((await request('GET', undefined, `/feed?${query}`)).status, 401);
 });
 
 test('perspective comparison validates range/ownership, counts verified people, and reuses the exact-input cache', async () => {

@@ -125,6 +125,9 @@ test('a shared slot, replay, checkpoint-only retry and logical-day versus actual
     assert.equal(first.id, topic.id);
     const result = source('official', true, [original('one', yesterday)]);
     assert.deepEqual(await repo.recordTopicSource(first, result), { accepted: true, inserted: 1 });
+    assert.equal(await repo.canWriteTopicWork(first), true);
+    const liveFeed = await repo.listTopicEntries('A', { topicId: topic.id, scope: 'today', page: 1, keyword: '托管' });
+    assert.deepEqual(liveFeed?.items.map(item => item.evidenceKey), ['one'], 'a committed entry is searchable before the rest of the run finishes');
     assert.deepEqual(await repo.recordTopicSource(first, result), { accepted: true, inserted: 0 });
     assert.equal((await pool.query('SELECT first_added_day, is_backfill FROM topic_watch_entries')).rows[0].first_added_day, day);
     assert.equal((await pool.query('SELECT is_backfill FROM topic_watch_entries')).rows[0].is_backfill, true);
@@ -313,6 +316,41 @@ test('feed groups evidence only within the same user and marks only the requeste
     assert.deepEqual(unread.items[0].topics.map(item => item.topicId), [two.id]);
     assert.equal(await repo.listTopicEntries('B', { scope: 'today', topicId, page: 1 }), null);
     assert.equal(await repo.getTopicDay('B', topicId, day), null);
+  });
+});
+
+test('feed search covers all four evidence fields before pagination without leaking other accounts or splitting duplicate cards', { skip: !dbUrl }, async () => {
+  await withIsolatedSchema(async (pool, repo) => {
+    const day = publicationDate(new Date());
+    const mine = await repo.addTopic('A', privateTopic('比特币发展'));
+    const second = await repo.addTopic('A', privateTopic('比特币监管'));
+    const other = await repo.addTopic('B', privateTopic('比特币发展'));
+    async function seed(topicId: string, key: string, sequence: number, patch: Partial<TopicEvidence> = {}, firstAddedDay = day) {
+      await pool.query(`INSERT INTO topic_watch_entries
+        (id, topic_id, evidence_key, rule_key, evidence, first_added_at, first_added_day, is_backfill)
+        VALUES ($1,$2,$3,'rule',$4::jsonb,to_timestamp($5),$6,false)`, [
+        randomUUID(), topicId, key, JSON.stringify({ ...original(key, day), ...patch }), 1_800_000_000 + sequence, firstAddedDay,
+      ]);
+    }
+    for (let i = 0; i < 26; i++) await seed(mine.id, `non-match-${i}`, 100 + i);
+    await seed(mine.id, 'speaker', 4, { speaker: 'Desk ETF_%' });
+    await seed(mine.id, 'summary', 3, { summary: 'ETF_% 已入池' });
+    await seed(mine.id, 'quote', 2, { quote: 'We expect ETF_% to grow.' });
+    await seed(mine.id, 'title', 1, { sourceTitle: '机构 ETF_% Report' });
+    await seed(second.id, 'title', 0, { sourceTitle: 'Syndicated report' });
+    await seed(mine.id, 'not-literal', 10, { speaker: 'Desk ETFAB' });
+    await seed(other.id, 'private', 20, { speaker: 'ETF_%' });
+    await seed(mine.id, 'prior', -1, { quote: 'Historical ETF_%' }, shiftTopicDay(day, -1));
+    const query = { scope: 'today' as const, day, page: 1, keyword: 'etf_%' };
+    const result = (await repo.listTopicEntries('A', query))!;
+    assert.equal(result.total, 4);
+    assert.deepEqual(result.items.map(item => item.evidenceKey), ['speaker', 'summary', 'quote', 'title']);
+    assert.equal(result.items.at(-1)?.sourceTitle, '机构 ETF_% Report');
+    assert.deepEqual(result.items.at(-1)?.topics.map(item => item.topicId), [mine.id, second.id]);
+    assert.equal((await repo.listTopicEntries('A', { ...query, keyword: '机构 etf' }))?.total, 1);
+    assert.equal((await repo.listTopicEntries('A', { ...query, topicId: second.id }))?.total, 0);
+    assert.equal(await repo.listTopicEntries('A', { ...query, topicId: other.id }), null);
+    assert.equal((await repo.listTopicEntries('A', { ...query, scope: 'history', day: undefined }))?.total, 5);
   });
 });
 

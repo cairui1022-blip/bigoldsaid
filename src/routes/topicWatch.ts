@@ -2,7 +2,7 @@ import express from 'express';
 import { z } from 'zod';
 import { requireAdmin, requireAuth, type AuthRequest } from '../middleware/auth.ts';
 import { TopicWatchConflict, type TopicWatchRepository } from '../db/topicWatchRepository.ts';
-import type { TopicAvailability } from '../types/topicWatch.ts';
+import { TOPIC_FEED_KEYWORD_MAX, type TopicAvailability } from '../types/topicWatch.ts';
 import { validPublicationDay, publicationDate } from '../lib/publicationWindow.ts';
 import {
   cachedPerspectivePlan, generateTopicPerspectiveGroups, prepareTopicPerspectives, renderTopicPerspectives,
@@ -23,7 +23,10 @@ const topicPatch = z.strictObject({ ...topicFields, enabled: z.boolean() }).part
 const topicId = z.uuid();
 const topicDay = z.string().refine(day => validPublicationDay(day) !== null);
 const topicPage = z.string().regex(/^[1-9]\d{0,3}$/u).transform(Number).default(1);
-const feedQuery = z.strictObject({ topicId: topicId.optional(), scope: z.enum(['today', 'unread', 'history']).default('today'), day: topicDay.optional(), page: topicPage });
+const feedQuery = z.strictObject({
+  topicId: topicId.optional(), scope: z.enum(['today', 'unread', 'history']).default('today'), day: topicDay.optional(),
+  page: topicPage, keyword: topicText(0, TOPIC_FEED_KEYWORD_MAX).optional(),
+});
 const readEntry = z.strictObject({ topicId, entryId: z.uuid() });
 const markReadInput = z.strictObject({ items: z.array(readEntry).min(1).max(25) });
 const opsQuery = z.strictObject({ date: topicDay, page: topicPage });

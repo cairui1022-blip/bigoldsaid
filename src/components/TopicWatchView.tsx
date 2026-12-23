@@ -6,7 +6,7 @@ import { beijingDayBounds, publicationDate } from '../lib/publicationWindow.ts';
 import { publicCrawlCitationUrl } from '../lib/sourceEvidence.ts';
 import { shouldPollTopicStatus } from '../lib/topicWatchPolling.ts';
 import { topicCoverageLabel, topicFailureLabel, topicHighlightLabel, topicSourceLabel, topicSyncLabel, topicTime } from '../lib/topicWatchLabels.ts';
-import type { TopicAvailability, TopicDayResponse, TopicEntryCard, TopicEntryRef, TopicFeedPage, TopicFeedScope, TopicInput, TopicPerspectiveRange, TopicPerspectiveStatement, TopicPerspectivesResponse, TopicSubscription, TopicSyncSummary } from '../types/topicWatch.ts';
+import { TOPIC_FEED_KEYWORD_MAX, type TopicAvailability, type TopicDayResponse, type TopicEntryCard, type TopicEntryRef, type TopicFeedPage, type TopicFeedScope, type TopicInput, type TopicPerspectiveRange, type TopicPerspectiveStatement, type TopicPerspectivesResponse, type TopicSubscription, type TopicSyncSummary } from '../types/topicWatch.ts';
 import { WorkspaceDialog } from './WorkspaceDialog.tsx';
 
 const surface = 'rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900';
@@ -27,33 +27,42 @@ type PerspectiveMode = keyof typeof perspectiveModeLabels;
 type FormState = { kind: 'create' } | { kind: 'edit' | 'delete'; topic: TopicSubscription };
 type TopicNavigation = {
   section: Section; scope: TopicFeedScope; selected: string; page: number; pageDay: string;
-  day: string; perspectiveRange: TopicPerspectiveRange; perspectiveMode: PerspectiveMode;
+  day: string; perspectiveRange: TopicPerspectiveRange; perspectiveMode: PerspectiveMode; keyword: string;
 };
 const initialNavigation: TopicNavigation = {
-  section: 'pool', scope: 'today', selected: '', page: 1, pageDay: '', day: '', perspectiveRange: '7d', perspectiveMode: 'groups',
+  section: 'pool', scope: 'today', selected: '', page: 1, pageDay: '', day: '', perspectiveRange: '7d', perspectiveMode: 'groups', keyword: '',
 };
+const topicPollMs = 30_000;
+const activeFeedPollMs = 5_000;
 
 function usePrivateRead<T>(url: string | null, revision: number | string) {
   const [result, setResult] = useState<{ url: string; data?: T; error?: string }>();
   const current = useRef<AbortController | null>(null);
+  const loadCurrent = useRef<(() => void) | null>(null);
   useEffect(() => {
-    // An in-flight response can advance the revision after the tab has been hidden.
-    if (!url || document.hidden) return;
-    const controller = new AbortController();
-    current.current = controller;
-    void apiGet<T>(url, { noStore: true, signal: controller.signal }).then(data => {
-      if (!controller.signal.aborted) setResult({ url, data });
-    }, error => {
-      if (!controller.signal.aborted) setResult(old => ({ url, data: old?.url === url ? old.data : undefined,
-        error: error instanceof Error ? error.message : '连接异常，请重试。' }));
-    });
-    return () => { controller.abort(); if (current.current === controller) current.current = null; };
+    if (!url) return;
+    const load = () => {
+      // Background ticks never replace an in-flight request. Navigation and writes still invalidate it.
+      if (document.hidden || current.current) return;
+      const controller = new AbortController();
+      current.current = controller;
+      void apiGet<T>(url, { noStore: true, signal: controller.signal }).then(data => {
+        if (!controller.signal.aborted) setResult({ url, data });
+      }, error => {
+        if (!controller.signal.aborted) setResult(old => ({ url, data: old?.url === url ? old.data : undefined,
+          error: error instanceof Error ? error.message : '连接异常，请重试。' }));
+      }).finally(() => { if (current.current === controller) current.current = null; });
+    };
+    loadCurrent.current = load;
+    load();
+    return () => { loadCurrent.current = null; current.current?.abort(); current.current = null; };
   }, [url, revision]);
   const applyWrite = useCallback((update: (data: T) => T) => {
     current.current?.abort();
     setResult(old => old?.url === url && old.data !== undefined ? { url, data: update(old.data) } : old);
   }, [url]);
-  return [result?.url === url ? result : undefined, applyWrite] as const;
+  const reload = useCallback(() => loadCurrent.current?.(), []);
+  return [result?.url === url ? result : undefined, applyWrite, reload] as const;
 }
 
 function ErrorLine({ children }: { children?: string }) {
@@ -80,7 +89,10 @@ function EvidenceContent({ item }: { item: TopicEntryCard }) {
       <span title={item.sourcePublishedAt ?? '来源只提供日期'}>原文日期 {item.publishedDay}</span>
       <time dateTime={item.firstAddedAt} title="北京时间">首次入池 {item.firstAddedDay} · 北京时间 {topicTime(item.firstAddedAt).split(' ').at(-1)}</time>
     </div>
-    {link && <a className="inline-flex items-center gap-1 text-sm font-medium text-sky-700 underline underline-offset-2 dark:text-sky-300" href={link.href} target="_blank" rel="noreferrer noopener"><ExternalLink size={14} aria-hidden="true" /> 查看原文</a>}
+    {link && <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+      <a className="inline-flex items-center gap-1 text-sm font-medium text-sky-700 underline underline-offset-2 dark:text-sky-300" href={link.href} target="_blank" rel="noreferrer noopener"><ExternalLink size={14} aria-hidden="true" /> 查看原文</a>
+      {item.sourceTitle && <span className={`${quiet} [overflow-wrap:anywhere]`}>{item.sourceTitle}</span>}
+    </div>}
   </>;
 }
 
@@ -111,8 +123,8 @@ function TopicSyncOverviewRow({ topic, today, available, revision, onSelect }: {
   </li>;
 }
 
-function TopicSync({ sync, liveDay, active, refreshing, todayCount, onToday }: {
-  sync: TopicSyncSummary; liveDay: boolean; active: boolean; refreshing: boolean; todayCount?: number; onToday?(): void;
+function TopicSync({ sync, liveDay, active, refreshMs, todayCount, onToday }: {
+  sync: TopicSyncSummary; liveDay: boolean; active: boolean; refreshMs?: number; todayCount?: number; onToday?(): void;
 }) {
   const latest = sync.latest;
   const pending = liveDay ? sync.pendingCandidates ?? 0 : 0;
@@ -124,7 +136,7 @@ function TopicSync({ sync, liveDay, active, refreshing, todayCount, onToday }: {
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         <h2 className="text-sm font-semibold">同步状态</h2>
         <span role="status" className={quiet}>{unavailable ? '自动采集不可用' : topicSyncLabel[sync.state]}</span>
-        {refreshing && <span className={quiet}>每 30 秒自动更新</span>}
+        {refreshMs && <span className={quiet}>每 {refreshMs / 1_000} 秒自动更新</span>}
       </div>
       {onToday && <button type="button" className="text-sm font-medium text-sky-700 underline underline-offset-2 focus-visible:outline-2 dark:text-sky-300" onClick={onToday}>查看今日新增</button>}
     </div>
@@ -246,8 +258,16 @@ function TopicFollow({ navigation, setNavigation }: {
   const [config, applyConfig] = usePrivateRead<{ topics: TopicSubscription[]; availability: TopicAvailability }>('/api/topics', revision + availabilityRevision);
   const topics = config?.data?.topics ?? [];
   const availability = config?.error ? undefined : config?.data?.availability;
-  const { section, scope, selected, day, perspectiveRange, perspectiveMode } = navigation;
+  const { section, scope, selected, day, perspectiveRange, perspectiveMode, keyword } = navigation;
+  const [searchDraft, setSearchDraft] = useState(keyword);
+  const [composingSearch, setComposingSearch] = useState(false);
   const [today, setToday] = useState(() => publicationDate(new Date()));
+  useEffect(() => {
+    const next = searchDraft.trim();
+    if (section !== 'pool' || composingSearch || next === keyword) return;
+    const timer = window.setTimeout(() => setNavigation(value => ({ ...value, keyword: next, page: 1, pageDay: today })), 250);
+    return () => window.clearTimeout(timer);
+  }, [composingSearch, keyword, searchDraft, section, setNavigation, today]);
   const page = scope === 'today' && navigation.pageDay !== today ? 1 : navigation.page;
   const [form, setForm] = useState<FormState | null>(null);
   const [ref, setRef] = useState<TopicEntryRef | null>(null);
@@ -261,13 +281,17 @@ function TopicFollow({ navigation, setNavigation }: {
   const liveDay = dayQuery === today;
   const enabledSelection = currentTopic ? currentTopic.enabled : topics.some(topic => topic.enabled);
   const allTopics = section === 'pool' && !topicId;
+  const selectedTodayPool = section === 'pool' && scope === 'today' && !!topicId;
   // A health transition must re-read today's data even if its polling was paused.
-  const liveRevision = `${revision}:${autoRevision}:${availability ?? ''}`;
-  const feedParams = new URLSearchParams({ scope, page: String(page), ...(scope === 'today' ? { day: today } : {}), ...(topicId ? { topicId } : {}) });
-  const [feed] = usePrivateRead<TopicFeedPage>(topics.length && section === 'pool' ? `/api/topics/feed?${feedParams}` : null,
-    scope === 'today' ? liveRevision : revision);
-  const [daily] = usePrivateRead<TopicDayResponse>(topicId && (section === 'pool' || section === 'analysis')
-    ? `/api/topics/${topicId}/day?day=${dayQuery}` : null, liveDay ? liveRevision : revision);
+  const healthRevision = `${revision}:${availability ?? ''}`;
+  const liveRevision = `${healthRevision}:${autoRevision}`;
+  const selectedRevision = selectedTodayPool ? healthRevision : liveRevision;
+  const feedParams = new URLSearchParams({ scope, page: String(page), ...(scope === 'today' ? { day: today } : {}),
+    ...(topicId ? { topicId } : {}), ...(keyword ? { keyword } : {}) });
+  const [feed, , reloadFeed] = usePrivateRead<TopicFeedPage>(topics.length && section === 'pool' ? `/api/topics/feed?${feedParams}` : null,
+    scope === 'today' ? selectedRevision : revision);
+  const [daily, , reloadDaily] = usePrivateRead<TopicDayResponse>(topicId && (section === 'pool' || section === 'analysis')
+    ? `/api/topics/${topicId}/day?day=${dayQuery}` : null, liveDay ? selectedRevision : revision);
   const [perspectives] = usePrivateRead<TopicPerspectivesResponse>(topicId && section === 'perspectives'
     ? `/api/topics/${topicId}/perspectives?range=${perspectiveRange}` : null, revision);
   const [evidence] = usePrivateRead<{ item: TopicEntryCard }>(ref ? `/api/topics/${ref.topicId}/entries/${ref.entryId}` : null, revision);
@@ -278,6 +302,13 @@ function TopicFollow({ navigation, setNavigation }: {
   const shouldPoll = (availability === 'ready' && section === 'pool' && enabledSelection && (allTopics || scope === 'today')) || shouldPollTopicStatus({
     availability, topicEnabled: currentTopic?.enabled === true, currentDay: liveDay, section, sync, analysis,
   });
+  const activePoolPolling = selectedTodayPool && canUpdate && (!sync ||
+    (sync.state === 'waiting_first' && !sync.waitReason) || sync.state === 'running' || sync.state === 'verifying' || (sync.pendingCandidates ?? 0) > 0);
+  useEffect(() => {
+    if (!activePoolPolling) return;
+    const timer = window.setInterval(() => { reloadFeed(); reloadDaily(); }, activeFeedPollMs);
+    return () => window.clearInterval(timer);
+  }, [activePoolPolling, reloadDaily, reloadFeed, topicId]);
   useEffect(() => {
     const checkDay = () => {
       if (!document.hidden) setToday(publicationDate(new Date()));
@@ -288,11 +319,12 @@ function TopicFollow({ navigation, setNavigation }: {
       if (document.hidden) return;
       checkDay();
       if (monitorAvailability) setAvailabilityRevision(value => value + 1);
-      if (shouldPoll) setAutoRevision(value => value + 1);
-    }, 30_000) : undefined;
+      if (shouldPoll && !selectedTodayPool) setAutoRevision(value => value + 1);
+      if (shouldPoll && selectedTodayPool && !activePoolPolling) { reloadFeed(); reloadDaily(); }
+    }, topicPollMs) : undefined;
     const midnight = window.setTimeout(checkDay, Math.max(1, beijingDayBounds(today).end.getTime() - Date.now()));
     return () => { document.removeEventListener('visibilitychange', whenVisible); window.clearInterval(timer); window.clearTimeout(midnight); };
-  }, [monitorAvailability, refresh, shouldPoll, today]);
+  }, [activePoolPolling, monitorAvailability, refresh, reloadDaily, reloadFeed, selectedTodayPool, shouldPoll, today]);
 
   function changeNavigation(patch: Partial<TopicNavigation>) {
     setNavigation(value => ({ ...value, ...patch }));
@@ -334,14 +366,18 @@ function TopicFollow({ navigation, setNavigation }: {
       : apiPost<{ topic: TopicSubscription }>('/api/topics', input, { signal }), result => {
       saveInList(result.topic);
       openForm(null);
-      changeNavigation({ selected: result.topic.id, section: 'analysis', day: '', scope: 'today', page: 1 });
+      setSearchDraft('');
+      setComposingSearch(false);
+      changeNavigation({ selected: result.topic.id, section: 'pool', day: '', scope: 'today', page: 1, keyword: '' });
     });
   }
   const formTopic = form && 'topic' in form ? form.topic : undefined;
   const firstAdd = !topics.length && !!config?.data;
-  const todayCount = section === 'pool' && scope === 'today' ? feed?.data?.total : undefined;
-  const noResults = scope === 'unread' ? '没有未读观点。' : availability === 'ready' && scope === 'today' && sync?.state === 'completed' && (sync.pendingCandidates ?? 0) === 0
-    ? '本轮无已核验新增。' : scope === 'today' ? '今天尚未收到已核验观点。可选择话题查看同步状态。' : '暂无已核验的历史观点。';
+  const todayCount = section === 'pool' && scope === 'today' && !keyword ? feed?.data?.total : undefined;
+  const noResults = keyword ? '当前范围内没有匹配的已入池观点。' : scope === 'unread' ? '没有未读观点。'
+    : availability === 'ready' && scope === 'today' && sync?.state === 'completed' && (sync.pendingCandidates ?? 0) === 0
+      ? '本轮无已核验新增。' : scope === 'today' ? currentTopic ? '今天尚未收到已核验观点。核验通过后会自动入池。'
+        : '今天尚未收到已核验观点。可选择话题查看同步状态。' : '暂无已核验的历史观点。';
   const analysisDeferred = liveDay && canUpdate && analysis?.waitReason === 'budget';
   const analysisWaitingText = !liveDay
     ? analysis?.lastGood ? '所选日期的总结未更新，以下为该日上一次成功结果。' : '所选日期暂无已保存的总结。'
@@ -386,7 +422,8 @@ function TopicFollow({ navigation, setNavigation }: {
           <button className={button} disabled={busy} onClick={() => openForm({ kind: 'delete', topic: item })}>删除</button></div>
       </article>)}</section> : <>
         <ErrorLine>{daily?.error}</ErrorLine>
-        {sync && <TopicSync sync={sync} liveDay={liveDay} active={canUpdate} refreshing={shouldPoll} todayCount={todayCount}
+        {sync && <TopicSync sync={sync} liveDay={liveDay} active={canUpdate}
+          refreshMs={activePoolPolling ? activeFeedPollMs : shouldPoll ? topicPollMs : undefined} todayCount={todayCount}
           onToday={section === 'analysis' || scope !== 'today' ? showToday : undefined} />}
         {allTopics && <section aria-label="全部话题同步状态" className={`${surface} px-3 py-2.5 sm:px-4`}>
           <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
@@ -408,8 +445,23 @@ function TopicFollow({ navigation, setNavigation }: {
               : <span className={quiet}>观点范围按首次入池日期筛选</span>}
         </div>
         {section === 'pool' ? <section aria-label="关注池观点" className="space-y-3">
+          <div role="search" aria-label="关注池关键词检索" className="flex flex-wrap items-end gap-2">
+            <label className={`min-w-0 flex-1 ${quiet}`}>检索已入池观点
+              <input type="search" aria-describedby="topic-pool-search-help" className={field} value={searchDraft}
+                placeholder="发言人、摘要、原文或来源标题" maxLength={TOPIC_FEED_KEYWORD_MAX}
+                onChange={event => setSearchDraft(event.target.value)}
+                onCompositionStart={() => setComposingSearch(true)} onCompositionEnd={() => setComposingSearch(false)} />
+            </label>
+            {searchDraft && <button type="button" className={button} onClick={() => {
+              setSearchDraft('');
+              setComposingSearch(false);
+              changeNavigation({ keyword: '', page: 1, pageDay: today });
+            }}>清空检索</button>}
+            <p id="topic-pool-search-help" className={`w-full ${quiet}`}>只检索当前筛选范围内已核验入池的观点，不会触发联网抓取。</p>
+          </div>
           <ErrorLine>{feed?.error}</ErrorLine>
-          {!feed && <p role="status" className={quiet}>正在读取关注池…</p>}
+          {!feed && <p role="status" className={quiet}>{keyword ? '正在检索已入池观点…' : '正在读取关注池…'}</p>}
+          {keyword && !!feed?.data?.total && <p role="status" className={quiet}>匹配 {feed.data.total} 条观点</p>}
           {feed?.data?.total === 0 && !feed.error && <p className={`${surface} ${quiet} p-4`}>{noResults}</p>}
           {feed?.data?.items.map(item => <article key={item.evidenceKey} className={`${surface} space-y-2 p-4`}>
             <EvidenceContent item={item} />

@@ -139,9 +139,12 @@ journey('create, follow a daily update, inspect an earlier citation, mark read, 
   await page.getByLabel('我想追踪').fill(title);
   await page.getByLabel('同义词（可选）').fill('BTC');
   await button(page, '保存并开始追踪').click();
-  await text(page, '话题总结结论').waitFor();
-  await text(page, '首轮公开搜源已进入队列，开始后会自动完成核验并在此输出总结结论。').waitFor();
+  await page.getByRole('region', { name: '关注池观点' }).waitFor();
+  assert.equal(await page.getByLabel('筛选话题').inputValue(), topic.id);
+  assert.equal(await button(page, '今日新增').getAttribute('aria-pressed'), 'true');
   assert.equal(state.saves, 1);
+  await button(page, '总结结论').click();
+  await text(page, '首轮公开搜源已进入队列，开始后会自动完成核验并在此输出总结结论。').waitFor();
   state.content = true;
   await button(page, '刷新关注池').click();
   const progress = page.getByRole('region', { name: '话题同步状态' });
@@ -266,9 +269,66 @@ journey('a completed topic refreshes the today pool at Beijing midnight', async 
   await text(pool, entry.summary).waitFor();
   state.content = false;
   await page.clock.fastForward(6_000);
-  await text(pool, '今天尚未收到已核验观点。可选择话题查看同步状态。').waitFor();
+  await text(pool, '今天尚未收到已核验观点。核验通过后会自动入池。').waitFor();
   assert.equal(await text(pool, entry.summary).count(), 0);
 });
+
+journey('live pool preserves a keyword and existing cards while a verification refresh is slow', async (page, state) => {
+  state.topics = [topic];
+  const pool = page.getByRole('region', { name: '关注池观点' });
+  const search = page.getByRole('searchbox', { name: '检索已入池观点' });
+  await page.clock.install({ time: new Date(now) });
+  await signIn(page);
+  await page.getByLabel('筛选话题').selectOption(topic.id);
+  await page.getByRole('region', { name: '话题同步状态' }).getByText(/有 2 个候选待核验/).waitFor();
+  await text(page, '每 5 秒自动更新').waitFor();
+  await search.fill('  托管  ');
+  await page.clock.runFor(300);
+  await text(pool, entry.summary).waitFor();
+  assert.equal(state.keyword, '托管');
+  assert.equal(state.page, '1');
+  const held = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  state.holdFeed = { promise: held.promise, notify: started.resolve };
+  try {
+    await page.clock.fastForward(5_001);
+    await started.promise;
+    const feedCalls = state.searchCalls;
+    await page.clock.fastForward(5_001);
+    assert.equal(state.searchCalls, feedCalls, 'a poll must not replace a slow in-flight request');
+    assert.equal(await text(pool, entry.summary).count(), 1);
+    state.content = true;
+    held.resolve();
+    await text(pool, '新的托管观点').waitFor();
+    assert.equal(await search.inputValue(), '  托管  ');
+  } finally { held.resolve(); }
+  await search.fill('未命中');
+  await page.clock.runFor(300);
+  await text(pool, '当前范围内没有匹配的已入池观点。').waitFor();
+  await button(page, '清空检索').click();
+  await text(pool, entry.summary).waitFor();
+  assert.equal(await search.inputValue(), '');
+}, { override: async (route, url, state) => {
+  if (url.pathname.endsWith('/day')) {
+    await api(route, { sync: { ...sync, state: 'verifying', pendingCandidates: 2 },
+      analysis: { day, state: 'failed', lastGood: null, retryPending: false } });
+    return true;
+  }
+  if (url.pathname !== '/api/topics/feed') return false;
+  const keyword = url.searchParams.get('keyword');
+  if (keyword === '托管') state.searchCalls = (state.searchCalls || 0) + 1;
+  state.keyword = keyword;
+  state.page = url.searchParams.get('page');
+  if (state.holdFeed && keyword === '托管') {
+    const hold = state.holdFeed;
+    hold.notify();
+    await hold.promise;
+  }
+  const items = keyword === '未命中' ? [] : state.content
+    ? [{ ...entry, evidenceKey: 'fresh', summary: '新的托管观点' }, entry] : [entry];
+  await api(route, { items, page: Number(state.page), total: items.length });
+  return true;
+} });
 
 journey('the default all-topics today pool displays arrivals without a manual refresh', async (page, state) => {
   state.topics = [topic];
@@ -323,7 +383,8 @@ journey('a second saved topic loads its own status before the refreshed topic li
     await button(page, '新增话题').click();
     await page.getByLabel('我想追踪').fill(newTopic.query);
     await button(page, '保存并开始追踪').click();
-    await text(page, '首轮公开搜源已进入队列，开始后会自动完成核验并在此输出总结结论。').waitFor();
+    await text(page.getByRole('region', { name: '话题同步状态' }), '等待首采').waitFor();
+    assert.equal(await button(page, '我的关注池').getAttribute('aria-pressed'), 'true');
     assert.equal(await page.getByLabel('筛选话题').inputValue(), newTopic.id);
     assert.equal(await text(page, entry.quote).count(), 0);
   } finally { topicListGate.resolve(); }

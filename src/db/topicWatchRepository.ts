@@ -285,16 +285,24 @@ export class TopicWatchRepository {
   async listTopicEntries(uid: string, query: TopicFeedQuery): Promise<TopicFeedPage | null> {
     await this.ensureReady();
     const day = query.day ?? (query.scope === 'today' ? publicationDate(new Date()) : null);
+    const keyword = query.keyword?.trim() || null;
     const { rows } = await this.pool.query<EntryRow & { allowed: boolean; total: number }>(`
       WITH owned AS (SELECT id, query, rule_key FROM topic_subscriptions WHERE owner_uid=$1 AND ($2::uuid IS NULL OR id=$2)),
-      scoped AS (SELECT e.*, s.query, e.rule_key=s.rule_key AS is_current FROM owned s JOIN topic_watch_entries e ON s.id=e.topic_id
+      scoped AS (SELECT e.*, s.query, e.rule_key=s.rule_key AS is_current,
+          ($6::text IS NULL OR coalesce(greatest(
+            strpos(lower(e.evidence->>'speaker'), lower($6)),
+            strpos(lower(e.evidence->>'summary'), lower($6)),
+            strpos(lower(e.evidence->>'quote'), lower($6)),
+            strpos(lower(e.evidence->>'sourceTitle'), lower($6))
+          ), 0) > 0) AS keyword_match
+        FROM owned s JOIN topic_watch_entries e ON s.id=e.topic_id
         WHERE ($3::text IS NULL OR e.first_added_day=$3) AND (NOT $4::boolean OR e.read_at IS NULL)),
-      grouped AS (SELECT evidence_key, max(first_added_at) AS latest FROM scoped GROUP BY evidence_key),
+      grouped AS (SELECT evidence_key, max(first_added_at) AS latest FROM scoped GROUP BY evidence_key HAVING bool_or(keyword_match)),
       selected AS (SELECT * FROM grouped ORDER BY latest DESC, evidence_key DESC LIMIT 25 OFFSET $5),
       counts AS (SELECT EXISTS(SELECT 1 FROM owned) AS allowed, (SELECT count(*)::int FROM grouped) AS total)
       SELECT counts.*, s.* FROM counts LEFT JOIN (selected p JOIN scoped s USING(evidence_key)) ON true
-      ORDER BY p.latest DESC, p.evidence_key DESC, s.first_added_at DESC, s.id
-    `, [uid, query.topicId ?? null, day, query.scope === 'unread', (query.page - 1) * pageSize]);
+      ORDER BY p.latest DESC, p.evidence_key DESC, s.keyword_match DESC, s.first_added_at DESC, s.id
+    `, [uid, query.topicId ?? null, day, query.scope === 'unread', (query.page - 1) * pageSize, keyword]);
     if (query.topicId && !rows[0].allowed) return null;
     const items = new Map<string, TopicEntryCard>();
     for (const row of rows) {
