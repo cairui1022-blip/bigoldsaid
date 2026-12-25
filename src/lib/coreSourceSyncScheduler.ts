@@ -9,7 +9,7 @@ const SCHEDULE_MS = (8 * 60 + 15) * MINUTE_MS;
 const BATCH_SIZE = 6;
 
 export function nextCoreRetryAt(now: Date, attempt: number, failure: FailureCode, providerWaitMs = 0): Date | null {
-  if (failure === 'missing_credentials' || failure === 'unauthorized') return null;
+  if (failure === 'missing_credentials' || failure === 'budget_unconfigured' || failure === 'unauthorized') return null;
   const minutes = RETRY_MINUTES[attempt - 1];
   if (minutes === undefined) return null;
   return new Date(now.getTime() + Math.max(minutes * MINUTE_MS, providerWaitMs));
@@ -21,15 +21,20 @@ export interface CoreSourceTickDeps {
   discover(lease: DiscoveryLease, now: Date): Promise<DiscoveryResult>;
   clock?: () => Date;
   prepare?: () => Promise<void>;
+  recordBlocked?: (day: string, now: Date) => Promise<void>;
   afterDiscovery?: (now: Date) => Promise<void>;
   onError?: () => void;
 }
 
 export async function runCoreSourceTick(now: Date, deps: CoreSourceTickDeps): Promise<void> {
-  if (!deps.enabled.length) return;
+  if (!deps.enabled.length && !deps.recordBlocked) return;
   await deps.prepare?.();
   const day = publicationDate(now);
-  if (now.getTime() - beijingDayBounds(day).start.getTime() >= SCHEDULE_MS) await deps.repo.enqueueDay(day, deps.enabled);
+  if (now.getTime() - beijingDayBounds(day).start.getTime() >= SCHEDULE_MS) {
+    await deps.recordBlocked?.(day, now);
+    if (deps.enabled.length) await deps.repo.enqueueDay(day, deps.enabled);
+  }
+  if (!deps.enabled.length) return;
   for (let count = 0; count < BATCH_SIZE; count++) {
     const started = deps.clock?.() ?? now;
     const lease = await deps.repo.claimDue(started, deps.enabled);
@@ -48,7 +53,8 @@ export async function runCoreSourceTick(now: Date, deps: CoreSourceTickDeps): Pr
       await deps.repo.commitDiscovery(lease, result.items, result.nextCursor, result.complete, code,
         result.complete ? null : nextCoreRetryAt(finished, lease.attempt, code, providerWait), hold, result.checkpointRecovered);
     } catch {
-      await deps.repo.markDiscoveryFailure(lease, 'write_failed', nextCoreRetryAt(finished, lease.attempt, 'write_failed')).catch(() => deps.onError?.());
+      await deps.repo.markDiscoveryFailure(lease, 'write_failed', nextCoreRetryAt(finished, lease.attempt, 'write_failed', providerWait), hold)
+        .catch(() => deps.onError?.());
     }
   }
   await deps.afterDiscovery?.(deps.clock?.() ?? now);
@@ -64,7 +70,7 @@ export function createCoreSourceScheduler(deps: CoreSourceTickDeps) {
   };
   return {
     start() {
-      if (interval || !deps.enabled.length) return;
+      if (interval || (!deps.enabled.length && !deps.recordBlocked)) return;
       interval = setInterval(wake, 20_000);
       interval.unref();
       wake();

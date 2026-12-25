@@ -106,7 +106,7 @@ async function readX(request: Request, source: CoreSource, w: DiscoveryWindow, i
   throw new DiscoveryError('incomplete');
 }
 
-type UploadPage = { items?: { contentDetails?: { videoId?: string; videoPublishedAt?: string } }[]; nextPageToken?: string };
+type UploadPage = { items?: { contentDetails?: { videoId?: string } }[]; nextPageToken?: string };
 type VideoPage = { items?: { id: string; snippet?: { channelId?: string; publishedAt?: string; title?: string; description?: string; liveBroadcastContent?: string }; status?: { privacyStatus?: string; uploadStatus?: string } }[] };
 
 async function readYouTube(request: Request, source: CoreSource, w: DiscoveryWindow, items: Map<string, DiscoveredItem>): Promise<{ nextCursor: string | null; checkpointRecovered?: boolean }> {
@@ -135,6 +135,7 @@ async function readYouTube(request: Request, source: CoreSource, w: DiscoveryWin
     const idsBeforeAnchor = new Set(ids.slice(0, w.cursor && ids.includes(w.cursor) ? ids.indexOf(w.cursor) : ids.length));
     const beyondAnchor = encounteredAnchor;
     encounteredAnchor ||= !!w.cursor && ids.includes(w.cursor);
+    let confirmedOld = 0;
     if (ids.length) {
       const response = await request<VideoPage>('/youtube/v3/videos', { part: 'snippet,status', id: ids.join(',') });
       if (!Array.isArray(response?.items)) throw new DiscoveryError('incomplete');
@@ -144,15 +145,17 @@ async function readYouTube(request: Request, source: CoreSource, w: DiscoveryWin
         const sn = row?.snippet;
         if (row?.status?.privacyStatus !== 'public' || row.status.uploadStatus !== 'processed' || !sn || sn.channelId !== source.platformId || sn.liveBroadcastContent !== 'none') continue;
         if (!absoluteTimestamp(sn.publishedAt)) throw new DiscoveryError('incomplete');
-        if (Date.parse(sn.publishedAt) > w.now.getTime() || Date.parse(sn.publishedAt) < w.initialSince.getTime() || id === w.cursor) continue;
+        const published = Date.parse(sn.publishedAt);
+        if (published < w.initialSince.getTime()) { confirmedOld++; continue; }
+        if (published > w.now.getTime() || id === w.cursor) continue;
         if (!beyondAnchor && idsBeforeAnchor.has(id) && head === w.cursor) head = id;
         // Read one page past a stable anchor for reordered uploads; the DB discards duplicates.
         items.set(id, { platform: 'youtube', contentId: id, authorPlatformId: source.platformId,
           sourceUrl: `https://www.youtube.com/watch?v=${id}`, uploadedAt: sn.publishedAt, title: (sn.title ?? '').slice(0, 500), text: (sn.description ?? '').slice(0, 5000) });
       }
     }
-    if (!w.cursor) olderPages = uploads.items.length && uploads.items.every(r =>
-      absoluteTimestamp(r.contentDetails?.videoPublishedAt) && Date.parse(r.contentDetails.videoPublishedAt) < w.initialSince.getTime()) ? olderPages + 1 : 0;
+    // Repeated IDs, previews, and private/missing results cannot establish the first-scan time boundary.
+    if (!w.cursor) olderPages = confirmedOld > 0 && confirmedOld === uploads.items.length ? olderPages + 1 : 0;
     token = uploads.nextPageToken;
     if (!token) {
       if (w.cursor && !encounteredAnchor) {

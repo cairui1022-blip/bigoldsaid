@@ -3,6 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { Pool } from 'pg';
 import { CoreSourceSyncRepository } from '../src/db/coreSourceSyncRepository.ts';
+import { createCoreSourceRuntime } from '../src/lib/coreSourceRuntime.ts';
+import { runCoreSourceTick } from '../src/lib/coreSourceSyncScheduler.ts';
 import type { DiscoveredItem } from '../src/types/coreSourceSync.ts';
 
 const url = process.env.CORE_SOURCE_SYNC_TEST_DATABASE_URL;
@@ -11,15 +13,16 @@ const item = (id: string): DiscoveredItem => ({
   platform: 'x', contentId: id, authorPlatformId: '42', sourceUrl: `https://x.com/i/status/${id}`,
   uploadedAt: at(25, 1).toISOString(), title: 'X 原帖', text: 'AI 文本',
 });
-async function withRepo(run: (pool: Pool, repo: CoreSourceSyncRepository) => Promise<void>) {
+async function withRepo(run: (pool: Pool, repo: CoreSourceSyncRepository, setClock: (now: Date) => void) => Promise<void>) {
   const name = `core_sync_test_${randomUUID().replaceAll('-', '')}`;
   const root = new Pool({ connectionString: url });
   const pool = new Pool({ connectionString: url, options: `-c search_path=${name}` });
   try {
     await root.query(`CREATE SCHEMA ${name}`);
-    const repo = new CoreSourceSyncRepository(pool);
+    let currentTime = at(25);
+    const repo = new CoreSourceSyncRepository(pool, () => currentTime);
     await repo.ensureReady();
-    await run(pool, repo);
+    await run(pool, repo, now => { currentTime = now; });
   } finally {
     await pool.end();
     await root.query(`DROP SCHEMA IF EXISTS ${name} CASCADE`);
@@ -64,7 +67,7 @@ test('a failed candidate write rolls back earlier inserts and the cursor', { ski
 
 test('stale lease cannot commit, and same-source next day cannot overtake an active lease', { skip: !url }, () => withRepo(async (pool, repo) => {
   await enable(pool);
-  const other = new CoreSourceSyncRepository(pool);
+  const other = new CoreSourceSyncRepository(pool, () => at(25));
   await repo.enqueueDay('2026-12-25', ['x']);
   await repo.enqueueDay('2026-12-26', ['x']);
   const stale = (await repo.claimDue(at(25), ['x']))!;
@@ -76,6 +79,72 @@ test('stale lease cannot commit, and same-source next day cannot overtake an act
   assert.equal(await other.commitDiscovery(fresh, [item('50')], '50', true), true);
   const next = (await repo.claimDue(at(26), ['x']))!;
   assert.equal(next.cursor, '50');
+}));
+
+test('an expired worker cannot write before another worker reclaims the lease', { skip: !url }, () => withRepo(async (pool, repo, setClock) => {
+  await enable(pool);
+  await repo.enqueueDay('2026-12-25', ['x']);
+  const expired = (await repo.claimDue(at(25), ['x']))!;
+  setClock(at(25, 20));
+  assert.equal(await repo.commitDiscovery(expired, [item('99')], '99', true), false);
+  assert.equal((await pool.query('SELECT count(*)::int AS n FROM core_sync_candidates')).rows[0].n, 0);
+  const current = (await repo.claimDue(at(25, 20), ['x']))!;
+  assert.equal(current.cursor, null);
+  assert.equal(await repo.commitDiscovery(current, [item('50')], '50', true), true);
+  const candidate = (await repo.claimVerification(at(25, 21), ['x']))!;
+  setClock(at(25, 26));
+  assert.equal(await repo.finishVerification(candidate, { kind: 'out_of_scope' }, at(25, 26)), false);
+  assert.equal((await repo.listCandidates(current.runId, 1))?.items[0].state, 'pending');
+}));
+
+test('failed candidate persistence preserves the longer provider hold across days', { skip: !url }, () => withRepo(async (pool, repo) => {
+  await enable(pool);
+  await runCoreSourceTick(at(25), { repo, enabled: ['x'], discover: async () => ({
+    items: [{ ...item('51'), uploadedAt: 'not-a-date' }], nextCursor: null, complete: false,
+    failure: { code: 'rate_limited', retryAfterMs: 86_400_000 + 300_000 },
+  }) });
+  const failed = (await repo.listRunLogs('2026-12-25', 1)).items[0];
+  assert.equal(failed.failure, 'write_failed');
+  assert.equal(new Date(failed.nextAt!).toISOString(), '2026-12-26T00:20:00.000Z');
+  await repo.enqueueDay('2026-12-26', ['x']);
+  assert.equal(await repo.claimDue(at(26, 19), ['x']), null);
+  assert.equal((await repo.claimDue(at(26, 20), ['x']))?.day, '2026-12-25');
+}));
+
+test('enabled sources log configuration failures with no external request and recover that same day', { skip: !url }, () => withRepo(async (pool, repo) => {
+  await enable(pool);
+  await pool.query(`UPDATE core_sync_sources SET state='enabled', platform_id='UCfixture', verified=true WHERE id='youtube-openai'`);
+  const common = { repo, clock: () => at(25), findLeader: async () => null };
+  let requests = 0;
+  const blocked = createCoreSourceRuntime({ ...common, env: { CORE_SOURCE_X_ENABLED: '1', CORE_SOURCE_X_DAILY_REQUEST_LIMIT: '5',
+    CORE_SOURCE_YOUTUBE_ENABLED: '1', YOUTUBE_DATA_API_KEY: 'fixture' }, fetchImpl: async () => { requests++; return Response.json({}); } });
+  await blocked.tick();
+  await blocked.tick();
+  assert.equal(requests, 0);
+  const logs = await repo.listRunLogs('2026-12-25', 1);
+  assert.deepEqual(logs.items.map(r => [r.sourceId, r.status, r.failure, r.attempt]), [
+    ['x-elon-musk', 'failed', 'missing_credentials', 0], ['youtube-openai', 'failed', 'budget_unconfigured', 0],
+  ]);
+  const corrected = createCoreSourceRuntime({ ...common, env: { CORE_SOURCE_X_ENABLED: '1', CORE_SOURCE_X_DAILY_REQUEST_LIMIT: '5', X_BEARER_TOKEN: 'fixture' },
+    fetchImpl: async () => { requests++; return Response.json({ meta: { result_count: 0 } }); } });
+  await corrected.tick();
+  const resumed = (await repo.listRunLogs('2026-12-25', 1)).items[0];
+  assert.equal(requests, 1);
+  assert.equal(resumed.id, logs.items[0].id);
+  assert.equal(resumed.status, 'no_updates');
+}));
+
+test('overdue automatic transcript rechecks do not run after day three; manual recheck still works', { skip: !url }, () => withRepo(async (pool, repo) => {
+  await pool.query(`UPDATE core_sync_sources SET state='enabled', platform_id='UCfixture', verified=true WHERE id='youtube-openai'`);
+  await repo.enqueueDay('2026-12-25', ['youtube']);
+  const discovery = (await repo.claimDue(at(25), ['youtube']))!;
+  await repo.commitDiscovery(discovery, [{ ...item('50'), platform: 'youtube', authorPlatformId: 'UCfixture' }], 'video', true);
+  const first = (await repo.claimVerification(at(25, 17), ['youtube']))!;
+  await repo.finishVerification(first, { kind: 'missing_evidence', reason: 'missing_transcript' }, at(25, 17));
+  assert.equal(await repo.claimVerification(at(29), ['youtube']), null);
+  assert.equal((await repo.listCandidates(discovery.runId, 1))?.items[0].nextAt, null);
+  assert.equal(await repo.scheduleRecheck(first.id, ['youtube'], at(29)), 'queued');
+  assert.equal((await repo.claimVerification(at(29), ['youtube']))?.id, first.id);
 }));
 
 test('daily platform budget is atomic across workers and a provider hold applies across scheduled days', { skip: !url }, () => withRepo(async (pool, repo) => {

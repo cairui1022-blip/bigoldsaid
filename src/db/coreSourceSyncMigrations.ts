@@ -52,6 +52,7 @@ export async function ensureCoreSourceSyncSchema(pool: Pool) {
       ALTER TABLE core_sync_candidates ADD COLUMN IF NOT EXISTS published_count integer NOT NULL DEFAULT 0;
       ALTER TABLE core_sync_candidates ADD COLUMN IF NOT EXISTS manual_day date;
       ALTER TABLE core_sync_candidates ADD COLUMN IF NOT EXISTS hold_until timestamptz;
+      ALTER TABLE core_sync_candidates ADD COLUMN IF NOT EXISTS transcript_deadline timestamptz;
       CREATE INDEX IF NOT EXISTS core_sync_candidate_run ON core_sync_candidates(run_id);
       CREATE INDEX IF NOT EXISTS core_sync_candidate_due ON core_sync_candidates(next_at, discovered_at);
     `);

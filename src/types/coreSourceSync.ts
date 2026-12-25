@@ -3,7 +3,8 @@ import type { CandidateViewpointInput } from '../lib/crawlPublication.ts';
 export type CorePlatform = 'x' | 'youtube';
 export type SourceState = 'unconfigured' | 'enabled' | 'paused';
 export type RunStatus = 'pending' | 'running' | 'no_updates' | 'new_items' | 'partial' | 'failed';
-export type FailureCode = 'missing_credentials' | 'unauthorized' | 'rate_limited' | 'timeout' | 'upstream' | 'incomplete' | 'write_failed' | 'paused' | 'interrupted';
+export type CoreConfigurationFailure = 'missing_credentials' | 'budget_unconfigured';
+export type FailureCode = CoreConfigurationFailure | 'unauthorized' | 'rate_limited' | 'timeout' | 'upstream' | 'incomplete' | 'write_failed' | 'paused' | 'interrupted';
 export type CandidateState = 'pending' | 'missing_evidence' | 'retryable' | 'out_of_scope' | 'duplicate' | 'published';
 
 export interface CoreSource {

@@ -74,6 +74,30 @@ test('YouTube reads the uploads of the bound channel and confirms public, alread
   assert.equal(result.nextCursor, publicId);
 });
 
+test('unverified old playlist entries do not end the first scan before a later public upload', async () => {
+  const prv = 'prv12345678', upcoming = 'sch12345678', recent = 'new12345678';
+  const old = '2025-12-24T22:00:00Z';
+  const connector = createCoreSourceConnector('youtube', { credential: 'fixture', fetchImpl: async input => {
+    const url = new URL(String(input));
+    if (url.pathname.endsWith('/channels')) return body({ items: [{ id: channel.platformId, contentDetails: { relatedPlaylists: { uploads: 'uploads' } } }] });
+    if (url.pathname.endsWith('/playlistItems')) {
+      const token = url.searchParams.get('pageToken');
+      const rows = token === null ? [prv] : token === 'second' ? [prv, upcoming] : [recent];
+      return body({ items: rows.map(videoId => ({ contentDetails: { videoId, videoPublishedAt: old } })),
+        nextPageToken: token === null ? 'second' : token === 'second' ? 'third' : undefined });
+    }
+    return body({ items: url.searchParams.get('id')!.split(',').map(id => ({ id, snippet: { channelId: channel.platformId,
+      publishedAt: id === recent ? '2026-12-24T22:00:00Z' : old, title: id, liveBroadcastContent: id === upcoming ? 'upcoming' : 'none' },
+      status: { uploadStatus: 'processed', privacyStatus: id === prv ? 'private' : 'public' } })) });
+  } });
+  const result = await connector.discover(channel, window);
+  assert.equal(result.complete, true);
+  assert.deepEqual(result.items.map(i => i.contentId), [recent]);
+  const limited = await connector.discover(channel, { ...window, maxPages: 2 });
+  assert.equal(limited.complete, false);
+  assert.equal(limited.nextCursor, null);
+});
+
 test('YouTube missing its earlier playlist checkpoint retains partial results but never advances', async () => {
   const connector = createCoreSourceConnector('youtube', { credential: 'fixture', fetchImpl: async input => {
     const endpoint = new URL(String(input)).pathname.split('/').at(-1);

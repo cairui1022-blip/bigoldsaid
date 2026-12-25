@@ -58,6 +58,26 @@ test('a publisher transcript must link to the exact video and give a recording d
   }
 });
 
+test('transcript reports, quotations and event calls to action are leads, not the host’s opinions', async () => {
+  const host = 'Sam Altman';
+  const text = [
+    'Andrej Karpathy says AI models will become more capable over the next few years.',
+    'As Jensen Huang put it, “AI models will make existing workflows obsolete.”',
+    'You can sign up for the AI event and find the livestream link below.',
+    'Will AI models make these processes less expensive?',
+  ];
+  const html = page(host).replace(quote, text.join(`</p><p>${host}: `));
+  const transcript = parsePublisherTranscript(html, video);
+  const result = await verifyCoreSourceCandidate(yt, now, { ...deps,
+    readTranscript: async () => transcript && { ...transcript, url: 'https://openai.com/example-transcript' } });
+  assert.notEqual(result.kind, 'verified');
+  const mixed = parsePublisherTranscript(page(host).replace('</section>', `<p>${host}: ${text[0]}</p></section>`), video)!;
+  const accepted = await verifyCoreSourceCandidate(yt, now, { ...deps,
+    readTranscript: async () => ({ ...mixed, url: 'https://openai.com/example-transcript' }) });
+  assert.equal(accepted.kind, 'verified');
+  if (accepted.kind === 'verified') assert.deepEqual(accepted.views.map(v => v.evidenceQuote), [quote]);
+});
+
 test('a description or unregistered guest stays a lead; it is never assigned to the channel', async () => {
   assert.deepEqual(await verifyCoreSourceCandidate(yt, now, deps), { kind: 'missing_evidence', reason: 'missing_transcript' });
   const readTranscript = async () => ({ url: 'https://openai.com/example-transcript', ...parsePublisherTranscript(page('Unregistered Guest'), video)! });
@@ -84,6 +104,18 @@ test('the public X proof propagates longer provider waits to the verification qu
   } });
   const expected = new Date(now.getTime() + 21_600_000);
   assert.deepEqual(result, { kind: 'retryable', reason: 'rate_limited', nextAt: expected, notBefore: expected });
+});
+
+test('verification write failure preserves a known provider hold', async () => {
+  let issued = false;
+  const records: unknown[] = [];
+  await runCoreVerificationTick(now, { platforms: ['x'], deps: { ...deps, readX: lease => readCoreXEmbed(lease,
+    async () => new Response(null, { status: 429, headers: { 'Retry-After': '21600' } }), now) }, repo: {
+    async claimVerification() { if (issued) return null; issued = true; return x; },
+    async finishVerification(_lease, value) { records.push(value); if (records.length === 1) throw new Error('transaction rolled back'); return true; },
+  } });
+  const expected = new Date('2026-12-25T06:20:00Z');
+  assert.deepEqual(records.at(-1), { kind: 'retryable', reason: 'write_failed', nextAt: expected, notBefore: expected });
 });
 
 test('missing transcripts get only the next three Beijing natural-day checks', () => {

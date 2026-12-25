@@ -72,6 +72,7 @@ function runtimeFixture(env: NodeJS.ProcessEnv, permit = true) {
     repo: {
       async ensureReady() { schemas++; },
       async enqueueDay() { return 1; },
+      async recordBlockedDay() {},
       async claimDue() { if (leaseUsed) return null; leaseUsed = true; return { source, runId: 'id', day: '2026-12-25', cursor: null, initialSince: initial, attempt: 1, leaseToken: 'lease' }; },
       async commitDiscovery(_lease, items) { stored.push(...items); return true; },
       async markDiscoveryFailure() { return true; },
@@ -97,7 +98,7 @@ test('fixed-source runtime is opt-in and even opted-in platforms cannot spend wi
     const { runtime, counters, requests } = runtimeFixture(env);
     await runtime.tick();
     assert.deepEqual(runtime.availability, { collect: [], publish: [] });
-    assert.deepEqual(counters(), { checks: 0, schemas: 0 });
+    assert.deepEqual(counters(), { checks: 0, schemas: env.CORE_SOURCE_YOUTUBE_ENABLED === '1' ? 1 : 0 });
     assert.deepEqual(requests, []);
   }
   const blocked = runtimeFixture({ CORE_SOURCE_YOUTUBE_ENABLED: '1', YOUTUBE_DATA_API_KEY: 'fixture', CORE_SOURCE_YOUTUBE_DAILY_REQUEST_LIMIT: '10' }, false);

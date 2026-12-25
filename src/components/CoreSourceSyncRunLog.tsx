@@ -12,7 +12,7 @@ const link = 'text-sky-700 underline dark:text-sky-300';
 const labels = { pending: '等待执行', running: '采集中', no_updates: '无更新', new_items: '已发现新增', partial: '部分完成', failed: '采集失败' };
 const candidateLabels = { pending: '待核验', missing_evidence: '缺少原文证据', retryable: '核验暂时失败', out_of_scope: '非目标观点', duplicate: '已有相同观点', published: '已发布' };
 const reasons: Record<string, string> = {
-  missing_credentials: '缺少平台凭据', unauthorized: '平台访问未授权', rate_limited: '达到平台或本日额度上限', timeout: '连接超时',
+  missing_credentials: '缺少平台凭据', budget_unconfigured: '未配置已批准的请求预算', unauthorized: '平台访问未授权', rate_limited: '达到平台或本日额度上限', timeout: '连接超时',
   upstream: '上游暂不可用', incomplete: '分页未完成，断点未推进', write_failed: '保存失败', paused: '来源已暂停', interrupted: '执行中断',
   missing_transcript: '尚未找到发布方公开逐字稿', source_unreadable: '未读到公开原帖', speaker_unverified: '作者或发言人未核实',
   speaker_not_registered: '发言人未建档或姓名不唯一', date_unverified: '原发言日期未核实', quote_unverified: '原话未核实',

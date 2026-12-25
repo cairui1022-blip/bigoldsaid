@@ -18,7 +18,14 @@ const transcriptOrigins: Record<string, readonly string[]> = {
 const aiTopic = /\b(?:AI|AGI|LLMs?|artificial intelligence|machine learning|frontier models?|language models?|Gemini|ChatGPT|Claude|Grok|AI agents?)\b|人工智能|大语言模型|大模型|通用人工智能|智能体/iu;
 const judgment = /\b(?:think|believe|expect|will|could|should|must|predict|likely|can|need|enables?|will not|more than)\b|预计|预测|认为|判断|将会|应该|有望|可能|必须|能够/iu;
 const clean = (text: string) => text.normalize('NFKC').replace(/https?:\/\/[^\s]+/giu, '').replace(/\s+/gu, ' ').trim();
-const meaningful = (text: string) => clean(text).length >= 24 && aiTopic.test(clean(text)) && judgment.test(clean(text));
+const reportedSpeech = /\b(?:according to|in .{1,70}'s words|(?:put|puts) it|(?:say|says|said|tell|tells|told|argues|argued|claims|claimed|predicts|predicted|suggests|suggested|believes|thinks|expects|warns|warned|reported|maintains|maintained|noted|wrote|writes|stated|states that|explains|explained|announced|announces))\b|转述|据.+称|(?:他|她|对方|这位|那位).{0,12}(?:说过|表示|认为|指出)|[“”「」『』"]|(?:^|[\s:])[‘']\S[^\n]+[’'](?:[.!?\s]|$)/iu;
+const announcement = /\b(?:sign up|register(?: now| for)|join us|watch (?:live|the stream)|livestream link|RSVP|buy tickets?|get your tickets?|link (?:in (?:the )?(?:bio|description)|below)|save the date|tune in|subscribe|click (?:here|the link)|download (?:the|our|this))\b|报名|订阅|点击链接|直播链接|预约直播/iu;
+const speakerOwnsJudgment = /\b(?:I|we) (?:think|believe|expect|predict|would argue|(?:do not|don't) (?:think|believe)|(?:can|will|should|must|need))\b|\b(?:my|our)\b|(?:我|我们)(?:认为|判断|预计|预测|相信|可能|将会|可以|应该|必须|的)/iu;
+const meaningful = (text: string) => {
+  const value = clean(text);
+  return value.length >= 24 && aiTopic.test(value) && judgment.test(value)
+    && !reportedSpeech.test(value) && !announcement.test(value) && !/[?？]/u.test(value);
+};
 
 export interface XPublicProof { id: string; handle: string; utcDay: string; text: string }
 interface TranscriptLine { speaker: string; quote: string; seconds?: number }
@@ -29,11 +36,15 @@ export interface VerificationDeps {
   findLeader: (name: string) => Promise<string | null>;
 }
 
+export function transcriptRecheckDeadline(discovered: Date): Date {
+  return new Date(beijingDayBounds(publicationDate(discovered)).start.getTime() + 4 * dayMs);
+}
+
 export function nextTranscriptCheckAt(discovered: Date, now: Date): Date | null {
   const first = beijingDayBounds(publicationDate(discovered)).start.getTime();
   const today = beijingDayBounds(publicationDate(now)).start.getTime();
   const next = Math.max(first, today) + dayMs;
-  return next <= first + 3 * dayMs ? new Date(next + 495 * 60_000) : null;
+  return next < transcriptRecheckDeadline(discovered).getTime() ? new Date(next + 495 * 60_000) : null;
 }
 
 function makeView(lease: VerificationLease, leaderId: string, day: string, quote: string, sourceUrl: string, seconds?: number): CandidateViewpointInput {
@@ -63,7 +74,8 @@ export async function verifyCoreSourceCandidate(lease: VerificationLease, now: D
   const proof = await deps.readTranscript(lease);
   if (!proof) return { kind: 'missing_evidence', reason: 'missing_transcript' };
   if (!validPublicationDay(proof.recordedDay) || proof.recordedDay > publicationDate(now) || proof.recordedDay > publicationDate(new Date(lease.item.uploadedAt))) return { kind: 'missing_evidence', reason: 'date_unverified' };
-  const relevant = proof.lines.filter(line => meaningful(line.quote));
+  // A speaker label proves who uttered the words, not whose judgment was being reported.
+  const relevant = proof.lines.filter(line => meaningful(line.quote) && speakerOwnsJudgment.test(clean(line.quote)));
   if (!relevant.length) return { kind: 'out_of_scope' };
   const views: CandidateViewpointInput[] = [];
   const leaders = new Map<string, string | null>();
@@ -189,8 +201,10 @@ export async function runCoreVerificationTick(now: Date, input: {
     const finished = input.clock?.() ?? now;
     try { await input.repo.finishVerification(lease, result, finished); }
     catch {
+      const hold = result.kind === 'retryable' ? result.notBefore : null;
+      const providerWait = hold ? Math.max(0, hold.getTime() - finished.getTime()) : 0;
       await input.repo.finishVerification(lease, { kind: 'retryable', reason: 'write_failed',
-        nextAt: nextCoreRetryAt(finished, lease.attempt, 'write_failed') }, finished).catch(() => input.onError?.());
+        nextAt: nextCoreRetryAt(finished, lease.attempt, 'write_failed', providerWait), notBefore: hold }, finished).catch(() => input.onError?.());
     }
   }
 }
