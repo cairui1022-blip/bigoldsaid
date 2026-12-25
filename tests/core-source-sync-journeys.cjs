@@ -23,6 +23,7 @@ test('admin distinguishes no run, zero, partial and failed; old date responses c
     lastAttemptAt: '2026-12-21T01:15:00Z', nextAt: null, attempt: 2, discovered: status === 'partial' ? 26 : 0, duplicates: 0, published: 0, missing: 0, manualDay: null, candidates: [], attempts: [] });
   const todayBeacon = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', dateStyle: 'short' }).format(new Date());
   let rechecks = 0;
+  let published = false;
   const late = Promise.withResolvers();
   await page.route('**/*', async route => {
     const url = new URL(route.request().url());
@@ -39,8 +40,9 @@ test('admin distinguishes no run, zero, partial and failed; old date responses c
     if (url.pathname === '/api/admin/core-source-sync/runs/x-partial/candidates') {
       assert.equal(url.searchParams.get('page'), '2');
       return route.fulfill({ json: { page: 2, total: 26, items: [{ id: 'older-candidate', title: '翻页才可见的候选', sourceUrl: 'https://x.com/fixture/status/50',
-        evidenceUrl: null, uploadDay: day, sourceDay: null, ingestedDay: null, state: 'missing_evidence', reason: 'source_unreadable', nextAt: null,
-        manualDay: rechecks ? todayBeacon : null, viewpointIds: [] }] } });
+        evidenceUrl: null, uploadDay: day, sourceDay: null, ingestedDay: published ? todayBeacon : null,
+        state: published ? 'published' : 'missing_evidence', reason: published ? null : 'source_unreadable', nextAt: null,
+        manualDay: rechecks ? todayBeacon : null, viewpointIds: published ? ['released-viewpoint'] : [] }] } });
     }
     if (url.pathname === '/api/admin/core-source-sync/candidates/older-candidate/recheck' && route.request().method() === 'POST') {
       rechecks++;
@@ -49,12 +51,14 @@ test('admin distinguishes no run, zero, partial and failed; old date responses c
     if (url.pathname === '/api/admin/core-source-sync/logs') {
       const date = url.searchParams.get('date');
       if (date === lateDay) { await late.promise; return route.fulfill({ json: { page: 1, items: [makeRun('x-fail', 'failed')], total: 1 } }).catch(() => {}); }
-      const items = date === day ? [makeRun('x-partial','partial'),makeRun('x-zero','no_updates'),makeRun('x-fail','failed')] : [];
+      const items = date === day ? [makeRun('x-partial','partial'),makeRun('x-zero','no_updates'),makeRun('x-fail','failed')]
+        : date === todayBeacon ? [{ ...makeRun('x-partial', 'partial'), day: todayBeacon, published: Number(published) }] : [];
       return route.fulfill({ json: { page: 1, items, total: items.length } });
     }
     return route.fulfill({ status: 404, json: { error: 'No fixture for this route' } });
   });
   try {
+    await page.clock.install();
     await page.goto(`${origin}/admin?tab=autocrawl`, { waitUntil: 'domcontentloaded' });
     await page.locator('input[type=password]').first().fill('fixture-passcode');
     await page.locator('form button[type=submit]').click();
@@ -81,6 +85,14 @@ test('admin distinguishes no run, zero, partial and failed; old date responses c
     late.resolve();
     await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
     assert.equal(await page.getByText('采集失败', { exact: true }).count(), 0);
+    await page.getByRole('button', { name: '回到今天' }).click();
+    await run.getByText('查看运行和候选明细').click();
+    await run.getByRole('button', { name: '下一页候选' }).click();
+    await run.getByText('缺少原文证据', { exact: false }).waitFor();
+    published = true;
+    await page.clock.runFor(15_000);
+    await run.getByRole('button', { name: '查看观点', exact: true }).waitFor({ timeout: 2500 });
+    assert.equal(await run.getByText('第 2 页 · 共 26 条', { exact: true }).count(), 1);
     assert.deepEqual(errors, []);
   } finally { late.resolve(); await page.close(); }
 });

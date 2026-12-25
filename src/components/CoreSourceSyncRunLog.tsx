@@ -62,7 +62,8 @@ function RunDetail({ run, source, today, availability, busy, version, action, op
       .then(data => { if (!controller.signal.aborted) setExtra({ key, data }); })
       .catch(() => { if (!controller.signal.aborted) setExtra({ key, error: true }); });
     return () => controller.abort();
-  }, [page, run.id, key]);
+    // A fresh summary snapshot also invalidates later candidate pages without resetting pagination.
+  }, [page, run, key]);
   const candidates = page === 1 ? run.candidates : extra?.key === key ? extra.data?.items : undefined;
   return <details className="mt-2 rounded-md border border-slate-200 p-2.5 dark:border-slate-800">
     <summary className="cursor-pointer text-xs font-medium">查看运行和候选明细</summary>
