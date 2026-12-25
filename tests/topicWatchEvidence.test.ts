@@ -124,6 +124,44 @@ test('a readable page with an empty body is retried instead of permanently rejec
     { reason: 'source_unreadable', limited: true, readFailure: 'access_denied' });
 });
 
+test('a readable article page without JSON-LD classification is still valid media evidence', async () => {
+  // Chinese finance outlets (sina, eastmoney, sohu, cnstock) commonly ship no
+  // schema.org classification. Only an explicit transcript/social marker may
+  // rule a page out; an absent marker is not proof of a wrong source.
+  const unlabeled = { ...source, topicSourceKind: undefined };
+  const verified = await verifyTopicCandidate({ url, quote, speaker }, media, { ...deps, read: async () => unlabeled });
+  assert.ok('evidence' in verified && verified.evidence.kind === 'media');
+  // Explicitly classified pages keep their meaning in both directions.
+  const transcript = { ...source, topicSourceKind: 'transcript' as const };
+  assert.deepEqual(await verifyTopicCandidate({ url, quote, speaker }, media, { ...deps, read: async () => transcript }),
+    { reason: 'wrong_source_kind', limited: false });
+  const social = await verifyTopicCandidate({ url, quote, speaker }, { ...media, kind: 'social' },
+    { ...deps, read: async () => ({ ...source, topicSourceKind: 'social' as const }) });
+  assert.ok('evidence' in social);
+});
+
+test('a visible article timestamp without schema.org markup still supplies the verified date', async t => {
+  // IT之家 / 量子位 style pages expose <span id="pubtime_baidu">2026/12/21 14:08:09</span>
+  // or <span class="date">2026-12-20</span> and carry no JSON-LD article record.
+  t.mock.method(Resolver.prototype, 'resolve4', async () => ['93.184.215.14']);
+  let body = '';
+  t.mock.method(https, 'get', (_url: URL, _options: object, receive: (response: EventEmitter) => void) => {
+    const response = Object.assign(new EventEmitter(), { statusCode: 200, headers: { 'content-type': 'text/html' } });
+    receive(response);
+    queueMicrotask(() => { response.emit('data', Buffer.from(body)); response.emit('end'); });
+    return new EventEmitter();
+  });
+  const worker = topicWorkerDependencies({} as TopicWatchRepository, async () => false);
+  const inScope = { ...media, gap: null };
+  body = `<html><head><title>市场观察</title></head><body><main><article><h1>市场观察</h1>
+    <span id="pubtime_baidu">2026/12/17 08:30:09</span><p>${speaker}表示：“${quote}。”</p></article></main></body></html>`;
+  const first = await worker.verify({ url, quote, speaker }, inScope);
+  assert.ok('evidence' in first && first.evidence.publishedDay === date);
+  body = `<html><head><title>市场观察</title></head><body><main><article><h1>市场观察</h1>
+    <span class="date">2026-12-10</span><p>${speaker}表示：“${quote}。”</p></article></main></body></html>`;
+  assert.deepEqual(await worker.verify({ url, quote, speaker }, inScope), { reason: 'outside_window', limited: false });
+});
+
 test('a media quote or a generic page author cannot pass as an official source', async () => {
   const official = { ...media, kind: 'official' as const };
   assert.deepEqual(await verifyTopicCandidate({ url, speaker, quote }, official, deps), { reason: 'wrong_source_kind', limited: false });
@@ -455,4 +493,26 @@ test('a temporary grounding redirect failure is not a normal zero-result search'
   const citation = 'https://vertexaisearch.cloud.google.com/grounding-api-redirect/search-proof';
   const verified = await worker.verify({ url: citation, quote, speaker }, { ...media, gap: null });
   assert.deepEqual(verified, { reason: 'source_unreadable', limited: true, readFailure: 'rate_limited' });
+});
+
+test('a publisher headline may name the speaker in short form when the page carries the full name', async t => {
+  // BlockBeats style: <h1>Vitalik：Anthropic应…</h1> plus the body opening with the full name.
+  t.mock.method(Resolver.prototype, 'resolve4', async () => ['93.184.215.14']);
+  let body = '';
+  t.mock.method(https, 'get', (_url: URL, _options: object, receive: (response: EventEmitter) => void) => {
+    const response = Object.assign(new EventEmitter(), { statusCode: 200, headers: { 'content-type': 'text/html' } });
+    receive(response);
+    queueMicrotask(() => { response.emit('data', Buffer.from(body)); response.emit('end'); });
+    return new EventEmitter();
+  });
+  const headline = 'Vitalik：Anthropic应对自身与外部用户实施同等AI研究限制';
+  body = `<html><head><title>快讯</title></head><body><article>
+    <h1>${headline}</h1><span class="pubtime">2026-12-17 08:30</span>
+    <p>BlockBeats 消息，Vitalik Buterin 发文评论 Anthropic 扩大研究限制一事。</p>
+    <p>Vitalik 表示，当一家营利性公司宣称可以信任自己时，实际上是在宣示支配地位。</p></article></body></html>`;
+  const worker = topicWorkerDependencies({} as TopicWatchRepository, async () => false);
+  const result = await worker.verify({ url, quote: headline.slice(headline.indexOf('：') + 1), speaker: 'Vitalik' }, { ...media, gap: null });
+  assert.ok('evidence' in result, JSON.stringify(result));
+  assert.equal(result.evidence.speaker, 'Vitalik');
+  assert.equal(result.evidence.publishedDay, date);
 });

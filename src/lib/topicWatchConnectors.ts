@@ -68,14 +68,43 @@ async function fetchJson(url: URL, init: RequestInit = {}, maxBytes = 4 * 1024 *
 }
 
 export function topicConnectorTerms(query: string, aliases: readonly string[]): string[] {
-  const stop = new Set(['the', 'and', 'for', 'with', 'about', 'from', 'into', 'that', 'this', 'will', '价格', '发展', '预测', '趋势', '分析']);
+  // Aspect words are dropped before matching so "比特币价格预测" still finds
+  // every "比特币" headline. The stored query itself is never rewritten.
+  const stop = new Set(['the', 'and', 'for', 'with', 'about', 'from', 'into', 'that', 'this', 'will']);
+  const aspects = ['价格', '预测', '趋势', '发展', '分析', '最新', '能力', '走势', '前景', '情况', '未来', '如何', '是否', '值得', '相关', '消息', '动态'];
   const terms = [query, ...aliases].flatMap(value => foldTopicText(value)
     .replace(/(?:的|与|和|及|以及|或者|关于|相关)/gu, ' ')
     .split(/[\s/|,，、。；;:：()（）【】\[\]“”"'!?？]+/u))
     .map(term => term.trim())
     .filter(term => (term.length >= 2 && /[\u3400-\u9fff]/u.test(term)) || term.length >= 3)
     .filter(term => !stop.has(term));
-  return [...new Set(terms)].slice(0, 16);
+  // A Chinese query is often one unspaced phrase; peel off aspect words so the
+  // subject ("比特币", "模型") remains matchable on its own.
+  const expanded = terms.flatMap(term => {
+    if (!/[\u3400-\u9fff]/u.test(term)) return [term];
+    const variants = new Set<string>([term]);
+    let current = term;
+    for (;;) {
+      const next = aspects.reduce((acc, word) => acc.split(word).join(''), current);
+      if (next === current || next.length < 2) break;
+      variants.add(next);
+      current = next;
+    }
+    return [...variants];
+  }).filter(term => term.length >= 2);
+  // A few market/AI subjects are written in either language across media. The
+  // table only widens matching; it never changes the stored query or summary.
+  const bilingual: Record<string, readonly string[]> = {
+    '比特币': ['bitcoin', 'btc'], '以太坊': ['ethereum', 'eth'], '加密': ['crypto', 'cryptocurrency'],
+    '人工智能': ['artificial intelligence', 'ai'], '大模型': ['large language model', 'llm'],
+    '英伟达': ['nvidia'], '特斯拉': ['tesla'], '苹果': ['apple'], '微软': ['microsoft'], '谷歌': ['google'],
+    '芯片': ['chip', 'semiconductor'], '机器人': ['robot', 'robotics'], '电动车': ['electric vehicle', 'ev'],
+  };
+  // Chinese variants keep the front of the list so dedicated sources (podcast
+  // search etc.) still query them first; English equivalents follow as extra reach.
+  const english = expanded.filter(term => /[\u3400-\u9fff]/u.test(term)).flatMap(term =>
+    Object.entries(bilingual).filter(([zh]) => term.includes(zh)).flatMap(([, values]) => values));
+  return [...new Set([...expanded, ...english])].slice(0, 24);
 }
 
 function hasTerm(text: string, terms: readonly string[]) {
@@ -125,6 +154,116 @@ function dedupeCandidates(candidates: TopicCandidate[], limit = 12) {
     if (out.length >= limit) break;
   }
   return out;
+}
+
+// Reviewed publisher feeds are used only to locate candidate articles. The
+// quote and speaker still come from the feed's own prose and are re-verified
+// against the article page before publication.
+export const TOPIC_FEEDS: Readonly<Record<string, readonly string[]>> = {
+  media: [
+    'https://www.ithome.com/rss/',
+    'https://www.qbitai.com/feed',
+    'https://www.36kr.com/feed',
+    'https://sspai.com/feed',
+    'https://www.solidot.org/index.rss',
+    'https://www.theverge.com/rss/index.xml',
+    'https://www.technologyreview.com/feed/',
+    'https://feeds.a.dj.com/rss/RSSMarketsMain.xml',
+    'https://cointelegraph.com/rss',
+    // RSSHub mirrors reachable from the production host (verified 200). They
+    // widen Chinese-language coverage without adding any model dependency.
+    'https://rsshub.rssforever.com/caixin/latest',
+    'https://rsshub.rssforever.com/theblockbeats/newsflash',
+    'https://rsshub.rssforever.com/36kr/newsflashes',
+  ],
+  official: [
+    'https://openai.com/news/rss.xml',
+  ],
+};
+
+const attributedQuote = /^(?<body>.+?)[,，]?\s*(?<speech>said|says|stated|wrote|told|added|said that)\s+(?<speaker>[A-Z][\p{L}.'’-]+(?:\s+[\p{L}.'’-]+){0,2}(?:,\s*[^.\n]{2,60})?)[.。]?$/u;
+const chineseAttributedQuote = /^(?<body>.+?)[,，]?\s*(?<speaker>[\p{Script=Han}·]{1,8})(?:在[^\n，。]{0,20})?(?:表示|指出|认为|称|强调|写道)[：:，,]?\s*[“「『]?(?<speech>.+?)[”」』]?[。]?$/u;
+
+/** Pull "X, said Y" / "Y表示：X" pairs from feed prose without inventing attribution. */
+export function attributedFeedStatement(raw: string): { speaker: string; quote: string } | null {
+  const text = raw.normalize('NFKC').replace(/\s+/gu, ' ').trim();
+  const statements = text.match(/[^.!?。！？]+[.!?。！？]?/gu) ?? [];
+  for (const statement of statements) {
+    const chinese = statement.trim().match(chineseAttributedQuote);
+    if (chinese?.groups?.speaker && chinese.groups.speech) {
+      const speaker = chinese.groups.speaker.trim();
+      const quote = chinese.groups.speech.trim().replace(/[“”「」『』]/gu, '');
+      if (speaker.length >= 2 && quote.length >= 10 && quote.length <= 500) return { speaker, quote };
+    }
+    const english = statement.trim().replace(/[。]$/u, '.').match(attributedQuote);
+    if (english?.groups?.speaker && english.groups.body) {
+      const speaker = english.groups.speaker.trim().replace(/[,，]$/u, '');
+      const body = english.groups.body.trim().replace(/^[“"「]|[”"」]$/gu, '');
+      if (speaker.length >= 2 && body.length >= 10 && body.length <= 500) return { speaker, quote: body };
+    }
+  }
+  return null;
+}
+
+/**
+ * Headline attribution such as "Vitalik：Anthropic 应…" is explicit publisher
+ * attribution. Only a short headline speaker label followed by a colon counts.
+ */
+export function colonAttributedStatement(title: string): { speaker: string; quote: string } | null {
+  const text = title.normalize('NFKC').trim();
+  const match = text.match(/^(?<speaker>[^：:]{2,40})[：:]\s*(?<quote>.{10,300})$/u);
+  let speaker = match?.groups?.speaker?.trim() ?? '';
+  let quote = match?.groups?.quote?.trim().replace(/[“”「」『』]/gu, '') ?? '';
+  if (!speaker || quote.length < 10) {
+    // English headlines state the same attribution without a colon:
+    // "Michael Saylor sees 'no case' for forcing Bitcoin holders to migrate".
+    const english = text.match(/^(?<speaker>[A-Z][\p{L}.'’-]+(?:\s+[\p{L}.'’-]+){1,2})\s+(?:sees|says|warns|expects|predicts|believes|argues|urges|calls)\b\s*(?<quote>.{10,300})$/u);
+    if (!english?.groups) return null;
+    speaker = english.groups.speaker.trim();
+    quote = english.groups.quote.trim().replace(/[“”「」『』"']/gu, '').replace(/^(?:that|for)\s+/iu, '');
+  }
+  if (!speaker || quote.length < 10) return null;
+  // A headline label is a person or a named body, never a whole clause.
+  if (speaker.length > 60 || /[，。；;]/u.test(speaker)) return null;
+  return { speaker, quote };
+}
+
+export async function discoverFeedTopicCandidates(
+  input: Pick<TopicInput, 'query' | 'aliases'> & { kind: TopicSourceKind; from: string; to: string },
+  deps: { fetch?: (url: URL) => Promise<{ body: string; mime: string }> } = {},
+): Promise<ConnectedDiscovery> {
+  const feeds = TOPIC_FEEDS[input.kind];
+  if (!feeds?.length) return { searched: false, candidates: [] };
+  const terms = topicConnectorTerms(input.query, input.aliases);
+  if (!terms.length) return { searched: true, candidates: [] };
+  const start = beijingDayBounds(input.from).start.getTime(), end = beijingDayBounds(input.to).end.getTime();
+  const fetcher = deps.fetch ?? (async (url: URL) => {
+    const feed = await readPublicText(url, 9_000);
+    return { body: feed.body, mime: feed.mime };
+  });
+  const settled = await Promise.allSettled(feeds.map(async feed => {
+    const { body, mime } = await fetcher(new URL(feed));
+    if (!/xml|rss|atom/iu.test(mime) && !body.includes('<item')) throw new ConnectorError('unsupported_format');
+    const $ = load(body, { xmlMode: true });
+    const channel = $('channel > title').first().text().trim() || new URL(feed).hostname;
+    return $('item').toArray().slice(0, 60).flatMap(node => {
+      const item = $(node);
+      const link = publicCrawlCitationUrl(item.find('link').first().text().trim());
+      const rawDate = item.find('pubDate').first().text().trim() || item.find('published').first().text().trim();
+      const date = new Date(rawDate);
+      if (!link || !Number.isFinite(date.getTime()) || date.getTime() < start || date.getTime() >= end) return [];
+      const title = item.find('title').first().text().trim();
+      const prose = htmlText(item.find('description').first().text() || item.find('content\\:encoded').first().text());
+      if (!hasTerm(`${title}\n${prose}`, terms)) return [];
+      const statement = attributedFeedStatement(prose) ?? colonAttributedStatement(title);
+      if (!statement || !hasTerm(statement.quote, terms)) return [];
+      return [{ url: link.href, speaker: statement.speaker, quote: statement.quote,
+        dateHint: publicationDate(date), sourceTitle: title || channel }];
+    });
+  }));
+  const successes = settled.filter(result => result.status === 'fulfilled');
+  const candidates = successes.flatMap(result => result.value).map(({ sourceTitle: _title, ...candidate }) => candidate);
+  return { searched: successes.length > 0, candidates: dedupeCandidates(candidates, 10) };
 }
 
 const xAuthor = z.object({ name: z.string(), screen_name: z.string(), username: z.string().optional() }).passthrough();
@@ -814,4 +953,72 @@ export async function readConnectedTopicSource(
   if (host === 'lemmy.world' && /^\/(?:comment|post)\/\d+\/?$/u.test(url.pathname)) return readLemmy(url);
   if (host === 'podcasts.apple.com' && appleIdentity(url)) return readAppleTranscript(url, candidate);
   return null;
+}
+
+const speechVerb = '(?:said|says|stated|wrote|told|added|表示|指出|认为|称|强调|写道)';
+
+/** Which of the tracked names this text actually mentions, surname included only after a full name. */
+function trackedMentions(text: string, names: readonly string[]): string[] {
+  const folded = foldTopicText(text);
+  return names.filter(name => {
+    const key = foldTopicText(name);
+    if (folded.includes(key)) return true;
+    const words = name.trim().split(/\s+/u);
+    return words.length >= 2 && folded.includes(foldTopicText(words.at(-1)!));
+  });
+}
+
+/**
+ * Locate statements attributed to a tracked person in a publisher feed's own
+ * prose. Neither the quote nor the attribution is inferred: the sentence must
+ * carry the person's name and an explicit speech verb.
+ */
+export async function discoverLeaderFeedCandidates(
+  input: { leaderName: string; leaderNameCn?: string | null; aliases?: readonly string[]; from: string; to: string },
+  deps: { fetch?: (url: URL) => Promise<{ body: string; mime: string }> } = {},
+): Promise<{ searched: boolean; candidates: TopicCandidate[] }> {
+  const names = [...new Set([input.leaderName, input.leaderNameCn, ...(input.aliases ?? [])]
+    .flatMap(name => name?.trim() ? [name.trim()] : []))].filter(name => name.length >= 2 && name.length <= 100);
+  if (!names.length) return { searched: false, candidates: [] };
+  const start = beijingDayBounds(input.from).start.getTime(), end = beijingDayBounds(input.to).end.getTime();
+  const fetcher = deps.fetch ?? (async (url: URL) => {
+    const feed = await readPublicText(url, 9_000);
+    return { body: feed.body, mime: feed.mime };
+  });
+  const settled = await Promise.allSettled(TOPIC_FEEDS.media.map(async feed => {
+    const { body, mime } = await fetcher(new URL(feed));
+    if (!/xml|rss|atom/iu.test(mime) && !body.includes('<item')) throw new ConnectorError('unsupported_format');
+    const $ = load(body, { xmlMode: true });
+    return $('item').toArray().slice(0, 60).flatMap(node => {
+      const item = $(node);
+      const link = publicCrawlCitationUrl(item.find('link').first().text().trim());
+      const rawDate = item.find('pubDate').first().text().trim() || item.find('published').first().text().trim();
+      const date = new Date(rawDate);
+      if (!link || !Number.isFinite(date.getTime()) || date.getTime() < start || date.getTime() >= end) return [];
+      const title = item.find('title').first().text().trim();
+      const prose = htmlText(item.find('description').first().text() || item.find('content\\:encoded').first().text())
+        .replace(/\s+/gu, ' ').trim();
+      if (!trackedMentions(`${title}\n${prose}`, names).length) return [];
+      const headline = colonAttributedStatement(title);
+      const headlineSpeaker = headline ? trackedMentions(headline.speaker, names)[0] : undefined;
+      if (headline && headlineSpeaker && headline.quote.length >= 10) {
+        return [{ url: link.href, speaker: headlineSpeaker, quote: headline.quote, dateHint: publicationDate(date) }];
+      }
+      const sentences = prose.match(/[^.!?。！？]+[.!?。！？]?/gu) ?? [];
+      const found: TopicCandidate[] = [];
+      for (const sentence of sentences) {
+        const speaker = trackedMentions(sentence, names)[0];
+        if (!speaker) continue;
+        // English: "Quote, said Name"  |  Chinese: "Name表示：“Quote”"
+        const english = sentence.match(new RegExp(`^(?<quote>[^,;]{12,500}?)[,;]\\s*${speechVerb}\\s+(?<speaker>[^,;]{2,60})$`, 'iu'));
+        const chinese = sentence.match(new RegExp(`^(?<speaker>[^,，。;；]{2,60}?)\\s*${speechVerb}\\s*[：:，,]?\\s*[“「『"]?(?<quote>.{12,500}?)[”」』"]?[。]?$`, 'u'));
+        const quote = (english?.groups?.quote ?? chinese?.groups?.quote ?? '').trim().replace(/^[“「『"]|[”」』"]$/gu, '');
+        if (!quote || !trackedMentions(`${english?.groups?.speaker ?? ''}${chinese?.groups?.speaker ?? ''}${sentence}`, [speaker]).length) continue;
+        found.push({ url: link.href, speaker, quote, dateHint: publicationDate(date) });
+      }
+      return found;
+    });
+  }));
+  const successes = settled.filter((result): result is PromiseFulfilledResult<TopicCandidate[]> => result.status === 'fulfilled');
+  return { searched: successes.length > 0, candidates: dedupeCandidates(successes.flatMap(result => result.value), 12) };
 }

@@ -3,11 +3,52 @@ import { test } from 'node:test';
 import { gzipSync } from 'node:zlib';
 import {
   discoverAgentReachSocialCandidates,
-  discoverConnectedTopicCandidates, extractOpinionQuote, parseLabeledTranscript, parseXConnectorPayload, readConnectedTopicSource,
+  discoverConnectedTopicCandidates, discoverFeedTopicCandidates, discoverLeaderFeedCandidates, extractOpinionQuote,
+  parseLabeledTranscript, parseXConnectorPayload, readConnectedTopicSource,
 } from '../src/lib/topicWatchConnectors.ts';
 import { AgentReachError, buildAgentReachArgs, parseAgentReachEnvelope, type AgentReachInvoke } from '../src/lib/agentReachBridge.ts';
 import { publicCrawlCitationUrl } from '../src/lib/sourceEvidence.ts';
 import { discoverTopicCandidatesFromAllSources } from '../src/lib/topicWatchDiscoveryRouter.ts';
+
+test('a leader feed scan only returns statements the feed itself attributes to that person', async () => {
+  const xml = `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Tech Daily</title>
+    <item><title>Shopify chief on AI agents</title><link>https://tech.example.com/shopify-ai</link>
+    <pubDate>2026-12-17 09:00:00 +0800</pubDate><description><![CDATA[
+      <p>Tobi Lütke said the dominance of doom framing has made founders too defensive about building.</p>
+      <p>Other founders attended, and Lütke was mentioned in passing.</p>]]></description></item>
+    <item><title>Older piece</title><link>https://tech.example.com/older</link>
+    <pubDate>2026-11-01 09:00:00 +0800</pubDate><description>Tobi Lütke said an old remark.</description></item>
+  </channel></rss>`;
+  const result = await discoverLeaderFeedCandidates(
+    { leaderName: 'Tobi Lütke', leaderNameCn: null, from: '2026-12-16', to: '2026-12-17' },
+    { fetch: async () => ({ body: xml, mime: 'application/rss+xml' }) },
+  );
+  assert.equal(result.searched, true);
+  assert.deepEqual(result.candidates.map(item => [item.url, item.speaker, item.dateHint]), [[
+    'https://tech.example.com/shopify-ai', 'Tobi Lütke', '2026-12-17',
+  ]]);
+});
+
+test('RSS feeds turn dated, on-topic items into publisher candidates without inventing speakers', async () => {
+  const xml = `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Bitcoin Desk</title>
+    <item><title>Bitcoin outlook: analysts debate the next range</title><link>https://feeds.example.com/bitcoin-outlook</link>
+    <pubDate>2026-12-17 09:00:00 +0800</pubDate><description><![CDATA[
+      <p>Bitcoin could hold above 100 while institutional demand grows, said Ari Vale, chief strategist at Northwind.</p>
+      <p>Other commentary follows without a named view.</p>]]></description></item>
+    <item><title>Unrelated chip news</title><link>https://feeds.example.com/chips</link>
+    <pubDate>2026-12-17 10:00:00 +0800</pubDate><description>Nothing about the tracked subject.</description></item>
+    <item><title>Old Bitcoin piece</title><link>https://feeds.example.com/old</link>
+    <pubDate>2026-11-02 10:00:00 +0800</pubDate><description>Bitcoin could hold above 100 while institutional demand grows.</description></item>
+  </channel></rss>`;
+  const candidates = await discoverFeedTopicCandidates(
+    { query: 'Bitcoin price', aliases: ['BTC'], kind: 'media', from: '2026-12-16', to: '2026-12-17' },
+    { fetch: async () => ({ body: xml, mime: 'application/rss+xml' }) },
+  );
+  assert.equal(candidates.searched, true);
+  assert.deepEqual(candidates.candidates.map(item => [item.url, item.speaker, item.dateHint]), [[
+    'https://feeds.example.com/bitcoin-outlook', 'Ari Vale, chief strategist at Northwind', '2026-12-17',
+  ]]);
+});
 
 test('official podcast transcripts with voice labels are parsed without inventing speakers', () => {
   const vtt = `WEBVTT
@@ -152,8 +193,20 @@ test('official discovery queues only registered publisher links for original-sou
   }, { ai: async () => ({ searched: true, candidates: [
     { url: 'https://www.imf.org/en/Publications/fixture', quote: 'Digital assets need a clear regulatory perimeter.', speaker: 'International Monetary Fund' },
     { url: 'https://publisher.org/rewrites/imf', quote: 'Digital assets need a clear regulatory perimeter.', speaker: 'International Monetary Fund' },
-  ] }) });
+  ] }), feeds: async () => ({ searched: true, candidates: [] }) });
   assert.deepEqual(result.candidates.map(candidate => candidate.url), ['https://www.imf.org/en/Publications/fixture']);
+});
+
+test('publisher feeds still supply media candidates when the model search is unavailable', async () => {
+  const result = await discoverTopicCandidatesFromAllSources({
+    query: 'Bitcoin price', aliases: ['BTC'], kind: 'media', from: '2026-12-16', to: '2026-12-17',
+  }, {
+    ai: async () => { throw new Error('search was rate limited'); },
+    feeds: async () => ({ searched: true, candidates: [
+      { url: 'https://www.ithome.com/0/000/000.htm', quote: 'Bitcoin could hold above 100 while institutional demand grows.', speaker: 'Ari Vale' },
+    ] }),
+  });
+  assert.deepEqual(result.candidates.map(candidate => candidate.url), ['https://www.ithome.com/0/000/000.htm']);
 });
 
 test('first forum hits do not prevent discovery from other supported public discussions', async () => {
@@ -328,4 +381,18 @@ test('Agent-Reach reads select the exact attributed V2EX reply and retain its ow
   assert.equal(read.topicSourceKind, 'social');
   assert.equal(read.sourcePublishedAt, '2026-12-17T06:00:00.000Z');
   assert.match(read.rawText, /^dave: Bitcoin may fall below 50,000 because the leverage trade is crowded\.$/u);
+});
+
+test('English headline attribution and unspaced Chinese topics are still matched', async () => {
+  const xml = `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Crypto Daily</title>
+    <item><title>Michael Saylor sees 'no case' for forcing Bitcoin holders to migrate</title>
+    <link>https://crypto.example.com/saylor</link><pubDate>2026-12-17 09:00:00 +0800</pubDate>
+    <description>Bitcoin treasury policy remains debated.</description></item>
+  </channel></rss>`;
+  const candidates = await discoverFeedTopicCandidates(
+    { query: '比特币趋势预测', aliases: [], kind: 'media', from: '2026-12-16', to: '2026-12-17' },
+    { fetch: async () => ({ body: xml, mime: 'application/rss+xml' }) },
+  );
+  assert.deepEqual(candidates.candidates.map(item => item.speaker), ['Michael Saylor'],
+    'the unspaced query is reduced to its subject and the headline attribution is kept');
 });

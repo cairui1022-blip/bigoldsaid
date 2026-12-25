@@ -53,6 +53,7 @@ export interface HarnessOptions {
   sources?: Record<string, { rawText: string; publishedAt?: string; sourceTitle?: string; author?: string }>;
   readSource?: (url: URL, options?: { topicWatch?: boolean }) => Promise<unknown>;
   readConnectedSource?: typeof import('../src/lib/topicWatchConnectors.ts').readConnectedTopicSource;
+  leaderFeed?: (input: { leaderName: string; leaderNameCn?: string | null; from: string; to: string }) => Promise<{ searched: boolean; candidates: Array<{ url: string; speaker: string; quote: string; dateHint?: string }> }>;
   redirects?: Record<string, string>;
 }
 
@@ -333,6 +334,12 @@ export function createHarness(options: HarnessOptions = {}) {
       return options.search(params);
     },
     readConnectedTopicSource: options.readConnectedSource ?? (async () => null),
+    discoverLeaderFeedCandidates: options.leaderFeed ?? (async () => ({ searched: false, candidates: [] })),
+    structureVerifiedPublicVoice: async (params: { leaderName: string; quote: string; sourceTitle: string; sourceUrl: string; publishedAt: string }) => ({
+      platform: 'news', sourceTitle: params.sourceTitle, sourceUrl: params.sourceUrl, publishedAt: params.publishedAt,
+      summary: `Feed-derived summary: ${params.quote.slice(0, 60)}`, evidenceQuote: params.quote, evidenceTranslation: null,
+      domainTag: 'AI与世界模型', viewpointType: 'judgment', timeHorizon: 'none', targetYear: null, reasoningPremise: 'feed',
+    }),
     readPublicSource: async (url: URL, readerOptions?: { topicWatch?: boolean }) => {
       state.readCalls.push(url.toString());
       if (options.readSource) return options.readSource(url, readerOptions);
