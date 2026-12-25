@@ -147,8 +147,8 @@ async function getPublicText(input: URL, signal: AbortSignal, allowRedirect?: (t
 // Source connectors sometimes need the complete public document before deciding
 // which verified excerpt to keep (for example a long podcast transcript). This
 // keeps the same DNS-pinned SSRF protections as the reader used for evidence.
-export async function readPublicText(url: URL, timeoutMs = 12_000) {
-  return getPublicText(url, AbortSignal.timeout(timeoutMs));
+export async function readPublicText(url: URL, timeoutMs = 12_000, allowRedirect?: (target: URL) => boolean) {
+  return getPublicText(url, AbortSignal.timeout(timeoutMs), allowRedirect);
 }
 
 export function youtubeVideoId(url: URL) {

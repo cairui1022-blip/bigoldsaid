@@ -1,7 +1,14 @@
 import { randomUUID } from 'node:crypto';
+import { drizzle } from 'drizzle-orm/node-postgres';
 import type { Pool, PoolClient } from 'pg';
-import type { CorePlatform, CoreSource, DiscoveredItem, DiscoveryLease, FailureCode } from '../types/coreSourceSync.ts';
+import type { CandidateState, CorePlatform, CoreSource, DiscoveredItem, DiscoveryLease, FailureCode, VerificationLease, VerificationResult } from '../types/coreSourceSync.ts';
+import { writePublishedCrawlViewpoint } from '../lib/crawlPublication.ts';
+import { nextTranscriptCheckAt } from '../lib/coreSourceVerification.ts';
+import { publicationDate } from '../lib/publicationWindow.ts';
+import { invalidatePublicReadCache } from '../lib/serverCache.ts';
 import { ensureCoreSourceSyncSchema } from './coreSourceSyncMigrations.ts';
+import { sourceIngestionLock } from './index.ts';
+import * as schema from './schema.ts';
 import { topicTransaction } from './topicWatchMigrations.ts';
 
 const ALL_PLATFORMS: CorePlatform[] = ['x', 'youtube'];
@@ -104,5 +111,69 @@ export class CoreSourceSyncRepository {
 
   markDiscoveryFailure(lease: DiscoveryLease, code: FailureCode, nextAt: Date | null) {
     return this.commitDiscovery(lease, [], null, false, code, nextAt);
+  }
+
+  async claimVerification(now: Date, platforms: CorePlatform[] = ALL_PLATFORMS): Promise<VerificationLease | null> {
+    return topicTransaction(this.pool, async client => {
+      type Due = CoreSource & { candidateId: string; runId: string; contentId: string; authorPlatformId: string; sourceUrl: string;
+        uploadedAt: Date; title: string; text: string; discoveredAt: Date; attempt: number; transcriptChecks: number; candidateState: CandidateState };
+      const { rows: [row] } = await client.query<Due>(`SELECT ${SOURCE_COLUMNS}, c.id AS "candidateId", c.run_id AS "runId", c.content_id AS "contentId",
+        c.author_platform_id AS "authorPlatformId", c.source_url AS "sourceUrl", c.uploaded_at AS "uploadedAt", c.title,c.body AS text,
+        c.discovered_at AS "discoveredAt",c.verification_attempt AS attempt,c.transcript_checks AS "transcriptChecks",c.state AS "candidateState"
+        FROM core_sync_candidates c JOIN core_sync_sources s ON s.id=c.source_id
+        WHERE s.state='enabled' AND c.platform=ANY($2::text[]) AND c.author_platform_id=s.platform_id
+          AND c.next_at<=$1 AND (c.lease_until IS NULL OR c.lease_until<=$1)
+        ORDER BY c.next_at,c.id LIMIT 1 FOR UPDATE OF c SKIP LOCKED`, [now, platforms]);
+      if (!row) return null;
+      const { candidateId, runId, contentId, authorPlatformId, sourceUrl, uploadedAt, title, text, discoveredAt, attempt, transcriptChecks, candidateState, ...source } = row;
+      const token = randomUUID();
+      await client.query('UPDATE core_sync_candidates SET lease_token=$2,lease_until=$3,verification_attempt=verification_attempt+1 WHERE id=$1',
+        [candidateId, token, new Date(now.getTime() + LEASE_MS)]);
+      return { id: candidateId, runId, token, source, item: { platform: source.platform, contentId, authorPlatformId, sourceUrl,
+        uploadedAt: uploadedAt.toISOString(), title, text }, discoveredAt, attempt: attempt + 1,
+        transcriptChecks: transcriptChecks + (candidateState === 'missing_evidence' ? 1 : 0) };
+    });
+  }
+
+  async finishVerification(lease: VerificationLease, result: VerificationResult, now: Date): Promise<boolean> {
+    let published = 0;
+    const applied = await topicTransaction(this.pool, async client => {
+      const { rows: [source] } = await client.query<CoreSource>(`SELECT ${SOURCE_COLUMNS} FROM core_sync_sources s WHERE s.id=$1 FOR UPDATE`, [lease.source.id]);
+      if (!source || source.state !== 'enabled' || source.platformId !== lease.source.platformId || source.leaderId !== lease.source.leaderId) return false;
+      const active = await client.query(`SELECT id FROM core_sync_candidates WHERE id=$1 AND source_id=$2 AND lease_token=$3 FOR UPDATE`, [lease.id, source.id, lease.token]);
+      if (!active.rowCount) return false;
+      const ids: string[] = [];
+      let state: CandidateState;
+      let next: Date | null = null;
+      let reason: string | null = null;
+      let evidenceUrl: string | null = null;
+      let sourceDay: string | null = null;
+      if (result.kind === 'verified') {
+        const transactionDb = drizzle(client, { schema });
+        await transactionDb.execute(sourceIngestionLock);
+        evidenceUrl = result.evidenceUrl;
+        for (const view of result.views) {
+          const publication = await writePublishedCrawlViewpoint(transactionDb, view, null, { now, exactContent: true });
+          ids.push(publication.viewpointId);
+          if (publication.status === 'published') published++;
+        }
+        state = published ? 'published' : 'duplicate';
+        sourceDay = result.views[0]?.publishedAt ?? null;
+      } else {
+        state = result.kind;
+        if ('reason' in result) reason = result.reason;
+        if (result.kind === 'retryable') next = result.nextAt ?? null;
+        if (result.kind === 'missing_evidence' && result.reason === 'missing_transcript' && source.platform === 'youtube' && lease.transcriptChecks < 3) {
+          next = nextTranscriptCheckAt(lease.discoveredAt, now);
+        }
+      }
+      await client.query(`UPDATE core_sync_candidates SET state=$2, reason=$3, next_at=$4, lease_token=NULL,lease_until=NULL,
+        viewpoint_ids=$5, published_count=$6, evidence_url=$7, source_day=$8, ingested_day=$9, transcript_checks=$10,
+        verification_attempt=CASE WHEN $2='retryable' THEN verification_attempt ELSE 0 END WHERE id=$1`,
+        [lease.id, state, reason, next, [...new Set(ids)], published, evidenceUrl, sourceDay, published ? publicationDate(now) : null, lease.transcriptChecks]);
+      return true;
+    });
+    if (applied && published) invalidatePublicReadCache();
+    return applied;
   }
 }

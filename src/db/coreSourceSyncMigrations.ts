@@ -41,6 +41,8 @@ export async function ensureCoreSourceSyncSchema(pool: Pool) {
         source_day date, ingested_day date, viewpoint_ids uuid[] NOT NULL DEFAULT '{}',
         UNIQUE(platform, content_id)
       );
+      ALTER TABLE core_sync_candidates ADD COLUMN IF NOT EXISTS evidence_url text;
+      ALTER TABLE core_sync_candidates ADD COLUMN IF NOT EXISTS published_count integer NOT NULL DEFAULT 0;
       CREATE INDEX IF NOT EXISTS core_sync_candidate_run ON core_sync_candidates(run_id);
       CREATE INDEX IF NOT EXISTS core_sync_candidate_due ON core_sync_candidates(next_at, discovered_at);
     `);

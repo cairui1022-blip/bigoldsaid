@@ -1,3 +1,5 @@
+import type { CandidateViewpointInput } from '../lib/crawlPublication.ts';
+
 export type CorePlatform = 'x' | 'youtube';
 export type SourceState = 'unconfigured' | 'enabled' | 'paused';
 export type RunStatus = 'pending' | 'running' | 'no_updates' | 'new_items' | 'partial' | 'failed';
@@ -34,3 +36,21 @@ export interface DiscoveryLease {
   initialSince: Date;
   attempt: number;
 }
+
+export interface VerificationLease {
+  id: string;
+  runId: string;
+  token: string;
+  source: CoreSource;
+  item: DiscoveredItem;
+  discoveredAt: Date;
+  attempt: number;
+  transcriptChecks: number;
+}
+
+export type EvidenceGap = 'missing_transcript' | 'source_unreadable' | 'speaker_unverified' | 'speaker_not_registered' | 'date_unverified' | 'quote_unverified';
+export type VerificationResult =
+  | { kind: 'verified'; evidenceUrl: string; views: CandidateViewpointInput[] }
+  | { kind: 'missing_evidence'; reason: EvidenceGap }
+  | { kind: 'out_of_scope' }
+  | { kind: 'retryable'; reason: FailureCode; nextAt?: Date | null };

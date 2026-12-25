@@ -355,6 +355,7 @@ export function createHarness(options: HarnessOptions = {}) {
     'lib/topicWatchText.ts',
     'lib/autoCrawlVerify.ts',
     'lib/autoCrawlPolicy.ts',
+    'lib/crawlPublication.ts',
     'lib/autoCrawler.ts',
   ]);
   const flush = () => new Promise((resolve) => setImmediate(resolve));
