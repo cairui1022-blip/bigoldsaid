@@ -15,6 +15,11 @@ export async function ensureCoreSourceSyncSchema(pool: Pool) {
         UNIQUE(platform, platform_id),
         CHECK (state <> 'enabled' OR (verified AND platform_id IS NOT NULL AND (platform<>'x' OR leader_id IS NOT NULL)))
       );
+      ALTER TABLE core_sync_sources ADD COLUMN IF NOT EXISTS backoff_until timestamptz;
+      CREATE TABLE IF NOT EXISTS core_sync_request_budgets (
+        platform text NOT NULL, budget_day date NOT NULL, used integer NOT NULL,
+        PRIMARY KEY(platform,budget_day)
+      );
       CREATE TABLE IF NOT EXISTS core_sync_runs (
         id uuid PRIMARY KEY DEFAULT gen_random_uuid(), source_id text NOT NULL REFERENCES core_sync_sources(id),
         scheduled_day date NOT NULL, status text NOT NULL DEFAULT 'pending',

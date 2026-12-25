@@ -77,3 +77,18 @@ test('stale lease cannot commit, and same-source next day cannot overtake an act
   const next = (await repo.claimDue(at(26), ['x']))!;
   assert.equal(next.cursor, '50');
 }));
+
+test('daily platform budget is atomic across workers and a provider hold applies across scheduled days', { skip: !url }, () => withRepo(async (pool, repo) => {
+  await enable(pool);
+  const other = new CoreSourceSyncRepository(pool);
+  const one = await Promise.all([repo.reserveRequest('x', '2026-12-25', 1, 1), other.reserveRequest('x', '2026-12-25', 1, 1)]);
+  assert.equal(one.filter(Boolean).length, 1);
+  assert.equal(await repo.reserveRequest('youtube', '2026-12-25', 1, 0), false);
+  assert.equal(await repo.reserveRequest('x', '2026-12-26', 1, 1), true);
+  await repo.enqueueDay('2026-12-25', ['x']);
+  const lease = (await repo.claimDue(at(25), ['x']))!;
+  await repo.commitDiscovery(lease, [], null, false, 'rate_limited', null, at(26, 30));
+  await repo.enqueueDay('2026-12-26', ['x']);
+  assert.equal(await repo.claimDue(at(26), ['x']), null);
+  assert.equal((await repo.claimDue(at(26, 31), ['x']))?.day, '2026-12-26');
+}));

@@ -27,6 +27,14 @@ export class CoreSourceSyncRepository {
     return rowCount ?? 0;
   }
 
+  async reserveRequest(platform: CorePlatform, day: string, cost: number, limit: number): Promise<boolean> {
+    if (!Number.isSafeInteger(cost) || !Number.isSafeInteger(limit) || cost <= 0 || limit < cost) return false;
+    const { rowCount } = await this.pool.query(`INSERT INTO core_sync_request_budgets(platform,budget_day,used) VALUES($1,$2,$3)
+      ON CONFLICT(platform,budget_day) DO UPDATE SET used=core_sync_request_budgets.used+EXCLUDED.used
+      WHERE core_sync_request_budgets.used <= $4 - EXCLUDED.used`, [platform, day, cost, limit]);
+    return rowCount === 1;
+  }
+
   async claimDue(now: Date, platforms: CorePlatform[] = ALL_PLATFORMS): Promise<DiscoveryLease | null> {
     return topicTransaction(this.pool, async client => {
       type Due = CoreSource & { runId: string; day: string; cursor: string | null; attempt: number; initialSince: Date | null };
@@ -38,7 +46,7 @@ export class CoreSourceSyncRepository {
           AND (r.status='pending' OR (r.status='running' AND r.lease_until<=$1) OR r.next_at<=$1)
           ORDER BY r.scheduled_day, r.id LIMIT 1
         ) r ON true
-        WHERE s.state='enabled' AND s.platform=ANY($2::text[]) AND NOT EXISTS (
+        WHERE s.state='enabled' AND s.platform=ANY($2::text[]) AND (s.backoff_until IS NULL OR s.backoff_until<=$1) AND NOT EXISTS (
           SELECT 1 FROM core_sync_runs busy WHERE busy.source_id=s.id AND busy.status='running' AND busy.lease_until>$1
         )
         ORDER BY r.scheduled_day, s.id LIMIT 1 FOR UPDATE OF s SKIP LOCKED`, [now, platforms]);
@@ -67,10 +75,11 @@ export class CoreSourceSyncRepository {
   }
 
   async commitDiscovery(lease: DiscoveryLease, items: DiscoveredItem[], nextCursor: string | null, complete: boolean,
-    failure: FailureCode = 'incomplete', nextAt: Date | null = null): Promise<boolean> {
+    failure: FailureCode = 'incomplete', nextAt: Date | null = null, holdUntil: Date | null = null): Promise<boolean> {
     return topicTransaction(this.pool, async client => {
       const locked = await this.lockRun(client, lease);
       if (!locked) return false;
+      if (holdUntil) await client.query('UPDATE core_sync_sources SET backoff_until=GREATEST(backoff_until,$2) WHERE id=$1', [locked.source.id, holdUntil]);
       let added = 0;
       let repeats = 0;
       for (const item of items) {
