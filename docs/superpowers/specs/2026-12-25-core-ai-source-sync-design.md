@@ -4,10 +4,10 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 / 状态 / 标签 | V0.1.0 / 评审中 / 产品需求文档（PRD）与功能设计 |
+| 版本 / 状态 / 标签 | V0.1.1 / 评审中 / 产品需求文档（PRD）与功能设计 |
 | 撰写人 / 日期 | Workspace Team 产品 Agent / 2026-12-25 |
 | 关联项目 | BigOld 公开「近期异动流」与后台「每日抓取同步日志」 |
-| 关联资料 | 本库 `README.md` 的「每日自动采集口径」；X 官方用户时间线、YouTube Data API 上传列表及字幕权限说明 |
+| 关联资料 | 本库 `README.md` 的「每日自动采集口径」；X 官方用户时间线、YouTube Data API 上传列表及字幕权限说明；[Google AI 领导调整公告](https://blog.google/company-news/inside-google/message-ceo/next-chapter-ai-momentum/) |
 
 ### 2. 产品 / 功能概述
 
@@ -26,10 +26,12 @@
 
 | 平台 | 首批候选 | 启用条件 |
 |---|---|---|
-| X | Sam Altman `@sama`、Dario Amodei `@DarioAmodei`、Demis Hassabis `@demishassabis`、Andrej Karpathy `@karpathy`、Elad Gil `@eladgil`、李飞飞 `@drfeifei`、杨立昆 `@ylecun`、Yoshua Bengio `@Yoshua_Bengio`、Satya Nadella `@satyanadella`、Sundar Pichai `@sundarpichai` | 当前站内配置只作为候选；逐个核实个人账号归属，绑定稳定用户 ID 并验证官方时间线读取权限；核实不了的保持未启用并注明原因。 |
-| YouTube | OpenAI、Anthropic、Google DeepMind、NVIDIA 的官方频道 | 通过组织官方入口或等效证据核实归属，绑定频道 ID，并确认可读取上传列表；机构频道只代表发布者，不代表发言人。 |
+| X（13 个） | Sam Altman `@sama`、Dario Amodei `@DarioAmodei`、Demis Hassabis `@demishassabis`、Andrej Karpathy `@karpathy`、Elad Gil `@eladgil`、李飞飞 `@drfeifei`、杨立昆 `@ylecun`、Yoshua Bengio `@Yoshua_Bengio`、Satya Nadella `@satyanadella`、Sundar Pichai `@sundarpichai`、Elon Musk `@elonmusk`、Mark Zuckerberg（候选 `@finkd`）、Koray Kavukcuoglu（账号待核实） | 所有条目都是候选；逐个核实个人账号归属，绑定稳定用户 ID 并验证官方时间线读取权限；核实不了的保持未启用并注明原因，不用机构账号替代。 |
+| YouTube（4 个） | OpenAI、Anthropic、Google DeepMind、NVIDIA 的官方频道 | 通过组织官方入口或等效证据核实归属，绑定频道 ID，并确认可读取上传列表；机构频道只代表发布者，不代表发言人。 |
 
-继续保留 08:00 人物轮询和原有个人话题追踪。本期不改历史档案、不新增登录方式、不扩大到其余账号、不追踪评论、不把转发当作本人原话、不通过登录态或非授权字幕接口绕过平台限制。未经明确预算授权不启用新增付费调用。
+Google AI 负责人的本期口径：按 Google 公告，新增现任 Google DeepMind CEO Koray Kavukcuoglu，继续保留已在清单中的 Demis Hassabis（Google DeepMind 总裁及 Google 首席科学官）。首批明确指定的个人如尚未建档，启用前由管理员确认并补齐最小人物资料，不由采集任务从候选内容自动建档。每天仍逐源读取；公开 AI 异动流仅发布可核验的 AI 观点，不把多话题账号的非 AI 内容自动发布。
+
+继续保留 08:00 人物轮询和原有个人话题追踪。本期不批量改动历史档案、不新增登录方式、不扩大到其余账号、不追踪评论、不把转发当作本人原话、不通过登录态或非授权字幕接口绕过平台限制。未经明确预算授权不启用新增付费调用。
 
 ### 3. 功能详细描述
 
@@ -68,7 +70,7 @@
 
 | 后台字段 | 类型 | 取值范围 / 枚举 | 必填与联动 |
 |---|---|---|---|
-| 候选结果 | 枚举 | 待核验 / 缺证据 / 核验失败待重试 / 重复 / 已发布 | 必填；缺证据时显示缺原文、缺发言人或缺日期；已发布时显示详情入口。 |
+| 候选结果 | 枚举 | 待核验 / 缺证据 / 核验失败待重试 / 非本期主题 / 重复 / 已发布 | 必填；缺证据时显示缺原文、缺发言人或缺日期；已发布时显示详情入口。 |
 | 来源日期 / 入库日期 | 日期 | YYYY-MM-DD，北京时间；明确区分来源与入库口径 | 已发布必填，待核验的来源日期允许为空。 |
 
 #### 验收检查清单
@@ -76,7 +78,7 @@
 - [ ] 已启用信源全部有当日独立日志；未核实账号、未授权接口和暂停信源不会假报成功；通用轮询仍独立触发。
 - [ ] 对无新增、有新增、限流、鉴权错误、断页重启、跨日补跑分别测试；成功状态、缺口与进度一致，重复执行不重复发布。
 - [ ] 给定一条可核验 X 新帖和一条有合规原文的 YouTube 新视频，公开异动流能各展示至少一条归属、日期和原话正确的观点。
-- [ ] 给定无公开逐字稿且无授权字幕的视频、转载旧内容和无法辨别发言人的视频，均不自动发布，日志有原因。
+- [ ] 给定无公开逐字稿且无授权字幕的视频、转载旧内容和无法辨别发言人的视频，均不自动发布，日志有原因；多话题账号的可核验非 AI 帖子不进入公开 AI 异动流。
 - [ ] 正式启用前在隔离环境使用获准凭据验证相应平台；正式启用后用首个真实定时轮次复核逐源日志和公开展示。真实轮次没有新增不算故障，但不能替代联调时的真实样本验证。
 
 #### 分平台上线口径
