@@ -446,7 +446,7 @@ export function AdminClipperView({
 
       {/* TAB: Daily Automated Web Crawl & Update */}
       {activeTab === 'autocrawl' && (
-        <AutoCrawlPanel leaders={leaders} onDataChanged={onDataChanged} />
+        <AutoCrawlPanel leaders={leaders} onDataChanged={onDataChanged} onSelectEvidence={onSelectEvidence} />
       )}
 
       {activeTab === 'ai-settings' && <AdminAiSettings />}

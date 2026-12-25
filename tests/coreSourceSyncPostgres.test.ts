@@ -93,6 +93,50 @@ test('daily platform budget is atomic across workers and a provider hold applies
   assert.equal((await repo.claimDue(at(26, 31), ['x']))?.day, '2026-12-26');
 }));
 
+test('admin binding, history and manual retries retain a single original Beijing day', { skip: !url }, () => withRepo(async (pool, repo) => {
+  const id = 'x-elon-musk';
+  const leaderId = randomUUID();
+  await pool.query('CREATE TABLE leaders(id uuid PRIMARY KEY)');
+  const binding = { platformId: '42', handle: '@elonmusk', leaderId, confirmed: true as const };
+  assert.deepEqual(await repo.updateSource(id, { state: 'enabled' }), { status: 'unverified' });
+  assert.deepEqual(await repo.updateSource(id, { state: 'enabled', binding }), { status: 'invalid_binding' });
+  await pool.query('INSERT INTO leaders VALUES($1)', [leaderId]);
+  assert.equal((await repo.updateSource(id, { state: 'enabled', binding })).status, 'updated');
+  assert.equal((await repo.updateSource('x-elad-gil', { binding })).status, 'binding_in_use');
+  await repo.enqueueDay('2026-12-25', ['x']);
+  const first = (await repo.claimDue(at(25), ['x']))!;
+  assert.equal((await repo.updateSource(id, { binding: { ...binding, platformId: '44' } })).status, 'binding_locked');
+  await repo.commitDiscovery(first, [item('50')], null, false, 'upstream');
+  assert.equal(await repo.scheduleRetry(first.runId, [], at(26)), 'platform_disabled');
+  const attempts = await Promise.all([repo.scheduleRetry(first.runId, ['x'], at(26)), repo.scheduleRetry(first.runId, ['x'], at(26))]);
+  assert.deepEqual(attempts.sort(), ['already_queued', 'queued']);
+  const retry = (await repo.claimDue(at(26)))!;
+  assert.equal(retry.runId, first.runId);
+  await repo.commitDiscovery(retry, [item('50')], '50', true);
+  const candidate = (await repo.claimVerification(at(26)))!;
+  assert.equal(await repo.finishVerification(candidate, { kind: 'missing_evidence', reason: 'source_unreadable' }, at(26)), true);
+  assert.equal(await repo.scheduleRecheck(candidate.id, [], at(26)), 'platform_disabled');
+  assert.equal(await repo.scheduleRecheck(candidate.id, ['x'], at(26)), 'queued');
+  assert.equal(await repo.scheduleRecheck(candidate.id, ['x'], at(26)), 'already_queued');
+  const recheck = (await repo.claimVerification(at(26)))!;
+  const logs = await repo.listRunLogs('2026-12-25', 1);
+  assert.equal(logs.total, 1);
+  const run = logs.items[0];
+  assert.equal(run.day, '2026-12-25');
+  assert.equal(run.status, 'new_items');
+  assert.equal(run.attempts.length, 2);
+  assert.equal(new Date(run.attempts[0].startedAt).toISOString(), at(26).toISOString());
+  assert.equal(run.candidates[0].uploadDay, '2026-12-25');
+  assert.equal(run.candidates[0].ingestedDay, null);
+  assert.equal(run.duplicates, 1);
+  assert.equal(run.missing, 1);
+  assert.equal((await repo.listRunLogs('2026-12-25', 2)).items.length, 0);
+  assert.equal((await repo.updateSource(id, { state: 'paused' })).status, 'updated');
+  assert.equal(await repo.finishVerification(recheck, { kind: 'out_of_scope' }, at(26)), false);
+  assert.equal(await repo.claimVerification(at(26)), null);
+  assert.equal((await repo.listRunLogs('2026-12-25', 1)).total, 1);
+}));
+
 async function fixturePublicationTables(pool: Pool) {
   await pool.query(`CREATE TABLE raw_contents(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),leader_id uuid, platform text,source_url text UNIQUE,title text,raw_text text,published_at timestamptz,status text,created_by_uid text,created_at timestamptz DEFAULT now());
     CREATE TABLE atomic_viewpoints(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),leader_id uuid,raw_content_id uuid,summary text,evidence_quote text CHECK(evidence_quote <> 'rollback'),

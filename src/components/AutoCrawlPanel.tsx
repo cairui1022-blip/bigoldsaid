@@ -28,11 +28,13 @@ import type {
   LeaderRecord,
   PlatformType,
   TimeHorizon,
+  ViewpointRecord,
   ViewpointType,
 } from '../types/research.ts';
 import { AutoCrawlRunLog, HOLD_REASON_LABELS, type AutoCrawlRunRecord } from './AutoCrawlRunLog.tsx';
 import { LeaderAvatar } from './LeaderAvatar.tsx';
 import { TopicWatchRunLog } from './TopicWatchRunLog.tsx';
+import { CoreSourceSyncRunLog } from './CoreSourceSyncRunLog.tsx';
 
 type PublishMode = 'auto_publish' | 'review_queue';
 
@@ -94,6 +96,7 @@ interface AutoCrawlDashboardState {
 interface AutoCrawlPanelProps {
   leaders: LeaderRecord[];
   onDataChanged: () => void;
+  onSelectEvidence: (view: ViewpointRecord) => void;
 }
 
 function holdReasonLabel(reason: string | null | undefined): string {
@@ -143,14 +146,14 @@ function TodayScheduleStatus({ schedule }: { schedule: ScheduleToday }) {
   );
 }
 
-export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) {
+export function AutoCrawlPanel({ leaders, onDataChanged, onSelectEvidence }: AutoCrawlPanelProps) {
   const [state, setState] = useState<AutoCrawlDashboardState | null>(null);
   const [loading, setLoading] = useState(true);
   const [statusError, setStatusError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [logRefreshVersion, setLogRefreshVersion] = useState(0);
-  const [logType, setLogType] = useState<'people' | 'topics'>('people');
+  const [logType, setLogType] = useState<'people' | 'topics' | 'core'>('people');
 
   // Config draft fields
   const [enabled, setEnabled] = useState(true);
@@ -420,14 +423,14 @@ export function AutoCrawlPanel({ leaders, onDataChanged }: AutoCrawlPanelProps) 
       {state?.scheduleToday && !statusError && <TodayScheduleStatus schedule={state.scheduleToday} />}
       <div className="space-y-2">
         <div role="group" aria-label="每日抓取同步日志类型" className="flex flex-wrap gap-2">
-          {(['people', 'topics'] as const).map(type => <button key={type} type="button" onClick={() => setLogType(type)} aria-pressed={type === logType}
+          {(['people', 'topics', 'core'] as const).map(type => <button key={type} type="button" onClick={() => setLogType(type)} aria-pressed={type === logType}
             className="rounded-md border border-slate-200 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 aria-pressed:border-sky-500 aria-pressed:bg-sky-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 dark:aria-pressed:border-sky-500 dark:aria-pressed:bg-slate-800">
-            {type === 'people' ? '人物任务' : '话题任务'}
+            {type === 'people' ? '人物任务' : type === 'topics' ? '话题任务' : '定向采集'}
           </button>)}
         </div>
         {logType === 'people'
           ? <AutoCrawlRunLog activeRunDate={activeRun ? publicationDate(new Date(activeRun.startedAt)) : null} refreshVersion={logRefreshVersion} />
-          : <TopicWatchRunLog />}
+          : logType === 'topics' ? <TopicWatchRunLog /> : <CoreSourceSyncRunLog leaders={leaders} onSelectEvidence={onSelectEvidence} />}
       </div>
       {statusError && (
         <div role="alert" className="p-3 rounded-lg border border-rose-200 dark:border-rose-900/60 text-xs text-rose-700 dark:text-rose-300 flex flex-wrap items-center gap-3">

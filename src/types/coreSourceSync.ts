@@ -3,7 +3,7 @@ import type { CandidateViewpointInput } from '../lib/crawlPublication.ts';
 export type CorePlatform = 'x' | 'youtube';
 export type SourceState = 'unconfigured' | 'enabled' | 'paused';
 export type RunStatus = 'pending' | 'running' | 'no_updates' | 'new_items' | 'partial' | 'failed';
-export type FailureCode = 'missing_credentials' | 'unauthorized' | 'rate_limited' | 'timeout' | 'upstream' | 'incomplete' | 'write_failed';
+export type FailureCode = 'missing_credentials' | 'unauthorized' | 'rate_limited' | 'timeout' | 'upstream' | 'incomplete' | 'write_failed' | 'paused' | 'interrupted';
 export type CandidateState = 'pending' | 'missing_evidence' | 'retryable' | 'out_of_scope' | 'duplicate' | 'published';
 
 export interface CoreSource {
@@ -16,6 +16,42 @@ export interface CoreSource {
   verified: boolean;
   state: SourceState;
 }
+
+export interface CoreSourceAvailability {
+  collect: CorePlatform[];
+  publish: CorePlatform[];
+}
+export interface CoreSourcePatch {
+  state?: 'enabled' | 'paused';
+  binding?: { platformId: string; handle: string | null; leaderId: string | null; confirmed: true };
+}
+export type CoreSourceChange = { status: 'updated'; source: CoreSource }
+  | { status: 'unverified' | 'not_found' | 'invalid_binding' | 'binding_locked' | 'binding_in_use' };
+export type CoreQueueStatus = 'queued' | 'already_queued' | 'not_found' | 'platform_disabled' | 'not_eligible';
+export const CORE_RUN_PAGE_SIZE = 20;
+export const CORE_RUN_CANDIDATE_PREVIEW = 25;
+
+export interface CoreRunLog {
+  id: string;
+  sourceId: string;
+  day: string;
+  status: RunStatus;
+  failure: FailureCode | null;
+  startedAt: string | null;
+  lastAttemptAt: string | null;
+  endedAt: string | null;
+  nextAt: string | null;
+  attempt: number;
+  discovered: number;
+  duplicates: number;
+  published: number;
+  missing: number;
+  manualDay: string | null;
+  attempts: { number: number; startedAt: string; endedAt: string | null; status: RunStatus; failure: FailureCode | null }[];
+  candidates: { id: string; title: string; sourceUrl: string; uploadDay: string; sourceDay: string | null; ingestedDay: string | null;
+    state: CandidateState; reason: EvidenceGap | FailureCode | null; nextAt: string | null; manualDay: string | null; viewpointIds: string[] }[];
+}
+export interface CoreRunLogPage { page: number; total: number; items: CoreRunLog[] }
 
 export interface DiscoveredItem {
   platform: CorePlatform;
