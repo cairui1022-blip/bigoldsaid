@@ -20,12 +20,14 @@ export interface CoreSourceTickDeps {
   enabled: CorePlatform[];
   discover(lease: DiscoveryLease, now: Date): Promise<DiscoveryResult>;
   clock?: () => Date;
+  prepare?: () => Promise<void>;
   afterDiscovery?: (now: Date) => Promise<void>;
   onError?: () => void;
 }
 
 export async function runCoreSourceTick(now: Date, deps: CoreSourceTickDeps): Promise<void> {
   if (!deps.enabled.length) return;
+  await deps.prepare?.();
   const day = publicationDate(now);
   if (now.getTime() - beijingDayBounds(day).start.getTime() >= SCHEDULE_MS) await deps.repo.enqueueDay(day, deps.enabled);
   for (let count = 0; count < BATCH_SIZE; count++) {
@@ -44,7 +46,7 @@ export async function runCoreSourceTick(now: Date, deps: CoreSourceTickDeps): Pr
     const hold = !result.complete && providerWait > 0 ? new Date(finished.getTime() + providerWait) : null;
     try {
       await deps.repo.commitDiscovery(lease, result.items, result.nextCursor, result.complete, code,
-        result.complete ? null : nextCoreRetryAt(finished, lease.attempt, code, providerWait), hold);
+        result.complete ? null : nextCoreRetryAt(finished, lease.attempt, code, providerWait), hold, result.checkpointRecovered);
     } catch {
       await deps.repo.markDiscoveryFailure(lease, 'write_failed', nextCoreRetryAt(finished, lease.attempt, 'write_failed')).catch(() => deps.onError?.());
     }

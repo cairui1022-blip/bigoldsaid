@@ -15,6 +15,7 @@ app.use(express.json());
 app.use(createCoreSourceSyncAdminRouter({
   async ensureReady() {},
   async listSources() { return []; },
+  async listCandidates(_id, page) { return { page, total: 0, items: [] }; },
   async updateSource() { return { status: 'unverified' }; },
   async listRunLogs(...args) { logsArgs = args; return { items: [], total: 0, page: args[1] }; },
   async scheduleRetry(_id, platforms) {

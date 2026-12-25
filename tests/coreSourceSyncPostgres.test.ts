@@ -137,6 +137,47 @@ test('admin binding, history and manual retries retain a single original Beijing
   assert.equal((await repo.listRunLogs('2026-12-25', 1)).total, 1);
 }));
 
+test('interrupted leases stop after four automatic attempts; manual verification cannot bypass a provider hold', { skip: !url }, () => withRepo(async (pool, repo) => {
+  await enable(pool);
+  await repo.enqueueDay('2026-12-25', ['x']);
+  let last = (await repo.claimDue(at(25)))!;
+  await repo.commitDiscovery(last, [item('80')], null, false, 'upstream', at(25, 21));
+  for (const minute of [21, 27, 33]) last = (await repo.claimDue(at(25, minute)))!;
+  assert.equal(last.attempt, 4);
+  assert.equal(await repo.claimDue(at(25, 39)), null);
+  let log = (await repo.listRunLogs('2026-12-25', 1)).items[0];
+  assert.equal(log.status, 'partial');
+  assert.equal(log.failure, 'interrupted');
+  assert.equal(await repo.commitDiscovery(last, [], '100', true), false);
+  assert.equal(await repo.claimDue(at(25, 45)), null);
+  const candidate = (await repo.claimVerification(at(25, 39)))!;
+  await repo.finishVerification(candidate, { kind: 'retryable', reason: 'rate_limited', nextAt: at(26), notBefore: at(26) }, at(25, 39));
+  assert.equal(await repo.scheduleRecheck(candidate.id, ['x'], at(25, 40)), 'queued');
+  assert.equal(await repo.claimVerification(at(25, 50)), null);
+  let recheck = (await repo.claimVerification(at(26)))!;
+  for (const minute of [21, 27, 33]) recheck = (await repo.claimVerification(at(26, minute)))!;
+  assert.equal(recheck.attempt, 4);
+  assert.equal(await repo.claimVerification(at(26, 39)), null);
+  assert.equal(await repo.finishVerification(recheck, { kind: 'out_of_scope' }, at(26, 40)), false);
+  log = (await repo.listRunLogs('2026-12-25', 1)).items[0];
+  assert.equal(log.candidates[0].state, 'retryable');
+  assert.equal(log.candidates[0].reason, 'interrupted');
+}));
+
+test('candidate details remain accessible beyond the first page, with a stable order', { skip: !url }, () => withRepo(async (pool, repo) => {
+  await enable(pool);
+  await repo.enqueueDay('2026-12-25', ['x']);
+  const lease = (await repo.claimDue(at(25)))!;
+  await repo.commitDiscovery(lease, Array.from({ length: 28 }, (_, i) => item(String(100 + i))), '127', true);
+  const [first, second] = await Promise.all([repo.listCandidates(lease.runId, 1), repo.listCandidates(lease.runId, 2)]);
+  const log = (await repo.listRunLogs('2026-12-25', 1)).items[0];
+  assert.equal(first?.total, 28);
+  assert.deepEqual(first?.items, log.candidates);
+  assert.equal(second?.items.length, 3);
+  assert.equal(new Set([...first!.items, ...second!.items].map(c => c.id)).size, 28);
+  assert.equal(await repo.listCandidates(randomUUID(), 1), null);
+}));
+
 async function fixturePublicationTables(pool: Pool) {
   await pool.query(`CREATE TABLE raw_contents(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),leader_id uuid, platform text,source_url text UNIQUE,title text,raw_text text,published_at timestamptz,status text,created_by_uid text,created_at timestamptz DEFAULT now());
     CREATE TABLE atomic_viewpoints(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),leader_id uuid,raw_content_id uuid,summary text,evidence_quote text CHECK(evidence_quote <> 'rollback'),

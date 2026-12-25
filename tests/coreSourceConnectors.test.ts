@@ -86,3 +86,44 @@ test('YouTube missing its earlier playlist checkpoint retains partial results bu
   assert.equal(result.nextCursor, null);
   assert.equal(result.failure?.code, 'incomplete');
 });
+
+test('YouTube overlap uses the frozen first-run window and only rebuilds a lost checkpoint after complete pagination', async () => {
+  const anchor = 'old12345678', recent = 'new12345678', ancient = 'anc12345678';
+  let ids = [anchor, ancient];
+  let nextPageToken: string | undefined;
+  const connector = createCoreSourceConnector('youtube', { credential: 'fixture', fetchImpl: async input => {
+    const endpoint = new URL(String(input)).pathname.split('/').at(-1);
+    if (endpoint === 'channels') return body({ items: [{ id: channel.platformId, contentDetails: { relatedPlaylists: { uploads: 'uploads' } } }] });
+    if (endpoint === 'playlistItems') return body({ items: ids.map(videoId => ({ contentDetails: { videoId } })), nextPageToken });
+    return body({ items: ids.map(id => ({ id, snippet: { channelId: channel.platformId, liveBroadcastContent: 'none', title: id,
+      publishedAt: id === ancient ? '2025-12-24T22:00:00Z' : '2026-12-24T22:00:00Z' }, status: { uploadStatus: 'processed', privacyStatus: 'public' } })) });
+  } });
+  const w = { ...window, cursor: anchor };
+  assert.deepEqual(await connector.discover(channel, w), { items: [], nextCursor: anchor, complete: true });
+  ids = [recent, ancient];
+  nextPageToken = 'more';
+  const partial = await connector.discover(channel, { ...w, maxPages: 1 });
+  assert.equal(partial.complete, false);
+  assert.deepEqual(partial.items.map(item => item.contentId), [recent]);
+  nextPageToken = undefined;
+  const rebuilt = await connector.discover(channel, w);
+  assert.equal(rebuilt.checkpointRecovered, true);
+  assert.equal(rebuilt.nextCursor, recent);
+  assert.deepEqual(rebuilt.items.map(item => item.contentId), [recent]);
+});
+
+test('YouTube verification checks the bound channel when it re-reads a public video description', async () => {
+  let authorized = true;
+  let budget = 0;
+  const connector = createCoreSourceConnector('youtube', { credential: 'fixture', reserveRequest: async () => { budget++; return true; }, fetchImpl: async input => {
+    const url = new URL(String(input));
+    assert.equal(url.pathname, '/youtube/v3/videos');
+    assert.equal(url.searchParams.get('id'), 'pub12345678');
+    return body({ items: [{ id: 'pub12345678', snippet: { channelId: authorized ? channel.platformId : 'other', liveBroadcastContent: 'none',
+      description: 'Updated https://openai.com/transcript' }, status: { uploadStatus: 'processed', privacyStatus: 'public' } }] });
+  } });
+  assert.equal(await connector.readVideoDescription(channel, 'pub12345678', now), 'Updated https://openai.com/transcript');
+  authorized = false;
+  assert.equal(await connector.readVideoDescription(channel, 'pub12345678', now), null);
+  assert.equal(budget, 2);
+});

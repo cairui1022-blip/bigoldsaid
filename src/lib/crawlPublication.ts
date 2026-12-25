@@ -38,9 +38,14 @@ export async function findPublishedStatement(database: CrawlPublicationDatabase,
     rawUrl: rawContents.sourceUrl, publishedAt: atomicViewpoints.publishedAt, viewpointType: atomicViewpoints.viewpointType })
     .from(atomicViewpoints).leftJoin(rawContents, eq(atomicViewpoints.rawContentId, rawContents.id))
     .where(and(eq(atomicViewpoints.leaderId, leaderId), eq(atomicViewpoints.sourceDateVerified, true)));
-  return records.find(record => exactContent ? !!record.rawUrl && canonicalContent(record.rawUrl) === canonicalContent(evidence.sourceUrl)
-    && topicStatementKey(record.evidenceQuote) === topicStatementKey(evidence.evidenceQuote)
-    : sameStatementEvidence({ ...record, sourceUrl: record.rawUrl }, evidence))?.id;
+  const identity = canonicalContent(evidence.sourceUrl);
+  const quote = topicStatementKey(evidence.evidenceQuote);
+  const stableId = /^(?:x|youtube):/.test(identity);
+  return records.find(record => {
+    if ((exactContent || stableId) && record.rawUrl && canonicalContent(record.rawUrl) === identity
+      && quote && topicStatementKey(record.evidenceQuote) === quote) return true;
+    return !exactContent && sameStatementEvidence({ ...record, sourceUrl: record.rawUrl }, evidence);
+  })?.id;
 }
 
 /** Both consumers hold the shared ingestion lock and write the candidate audit in this transaction. */

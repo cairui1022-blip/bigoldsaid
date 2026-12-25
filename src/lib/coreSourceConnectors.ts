@@ -6,6 +6,7 @@ export interface DiscoveryResult {
   nextCursor: string | null;
   complete: boolean;
   failure?: { code: FailureCode; retryAfterMs?: number };
+  checkpointRecovered?: boolean;
 }
 interface Options {
   credential?: string;
@@ -19,14 +20,15 @@ const channelId = /^UC[A-Za-z0-9_-]{22}$/;
 const isoSeconds = (date: Date) => date.toISOString().replace(/\.\d{3}Z$/, 'Z');
 const absoluteTimestamp = (value: unknown): value is string => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(value) && Number.isFinite(Date.parse(value));
 
-class DiscoveryError extends Error {
+export class CoreProviderError extends Error {
   readonly detail: Failure;
   constructor(code: FailureCode, retryAfterMs?: number) {
     super(code); this.detail = { code, ...(retryAfterMs === undefined ? {} : { retryAfterMs }) };
   }
 }
+const DiscoveryError = CoreProviderError;
 
-function retryDelay(headers: Headers, now: Date): number | undefined {
+export function coreProviderRetryDelay(headers: Headers, now: Date): number | undefined {
   const value = headers.get('retry-after')?.trim();
   const reset = headers.get('x-rate-limit-reset')?.trim();
   const dates = [value ? /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - now.getTime() : NaN,
@@ -47,7 +49,7 @@ function transport(platform: CorePlatform, options: Options, now: Date) {
     const signal = AbortSignal.timeout(12_000);
     try {
       const res = await (options.fetchImpl ?? fetch)(url, { headers, signal, redirect: 'error' });
-      if (res.status === 429) throw new DiscoveryError('rate_limited', retryDelay(res.headers, now));
+      if (res.status === 429) throw new DiscoveryError('rate_limited', coreProviderRetryDelay(res.headers, now));
       if (res.status === 401) throw new DiscoveryError('unauthorized');
       if (res.status === 403) {
         let limited = false;
@@ -55,9 +57,9 @@ function transport(platform: CorePlatform, options: Options, now: Date) {
           const body = await res.json().catch(() => null) as { error?: { errors?: { reason?: string }[] } } | null;
           limited = !!body?.error?.errors?.some(e => /^(quotaExceeded|dailyLimitExceeded|rateLimitExceeded|userRateLimitExceeded)$/.test(e.reason ?? ''));
         }
-        throw new DiscoveryError(limited ? 'rate_limited' : 'unauthorized', limited ? retryDelay(res.headers, now) : undefined);
+        throw new DiscoveryError(limited ? 'rate_limited' : 'unauthorized', limited ? coreProviderRetryDelay(res.headers, now) : undefined);
       }
-      if (!res.ok) throw new DiscoveryError('upstream');
+      if (!res.ok) throw new DiscoveryError('upstream', coreProviderRetryDelay(res.headers, now));
       return await res.json() as T;
     } catch (error) {
       if (error instanceof DiscoveryError) throw error;
@@ -107,7 +109,7 @@ async function readX(request: Request, source: CoreSource, w: DiscoveryWindow, i
 type UploadPage = { items?: { contentDetails?: { videoId?: string; videoPublishedAt?: string } }[]; nextPageToken?: string };
 type VideoPage = { items?: { id: string; snippet?: { channelId?: string; publishedAt?: string; title?: string; description?: string; liveBroadcastContent?: string }; status?: { privacyStatus?: string; uploadStatus?: string } }[] };
 
-async function readYouTube(request: Request, source: CoreSource, w: DiscoveryWindow, items: Map<string, DiscoveredItem>): Promise<string | null> {
+async function readYouTube(request: Request, source: CoreSource, w: DiscoveryWindow, items: Map<string, DiscoveredItem>): Promise<{ nextCursor: string | null; checkpointRecovered?: boolean }> {
   if (!source.platformId || !channelId.test(source.platformId) || (w.cursor && !videoId.test(w.cursor))) throw new DiscoveryError('incomplete');
   const channel = await request<{ items?: { id: string; contentDetails?: { relatedPlaylists?: { uploads?: string } } }[] }>('/youtube/v3/channels', {
     part: 'contentDetails', id: source.platformId,
@@ -142,10 +144,10 @@ async function readYouTube(request: Request, source: CoreSource, w: DiscoveryWin
         const sn = row?.snippet;
         if (row?.status?.privacyStatus !== 'public' || row.status.uploadStatus !== 'processed' || !sn || sn.channelId !== source.platformId || sn.liveBroadcastContent !== 'none') continue;
         if (!absoluteTimestamp(sn.publishedAt)) throw new DiscoveryError('incomplete');
-        if (Date.parse(sn.publishedAt) > w.now.getTime() || (!w.cursor && Date.parse(sn.publishedAt) < w.initialSince.getTime()) || id === w.cursor) continue;
+        if (Date.parse(sn.publishedAt) > w.now.getTime() || Date.parse(sn.publishedAt) < w.initialSince.getTime() || id === w.cursor) continue;
         if (!beyondAnchor && idsBeforeAnchor.has(id) && head === w.cursor) head = id;
         // Read one page past a stable anchor for reordered uploads; the DB discards duplicates.
-        if (!beyondAnchor || w.cursor) items.set(id, { platform: 'youtube', contentId: id, authorPlatformId: source.platformId,
+        items.set(id, { platform: 'youtube', contentId: id, authorPlatformId: source.platformId,
           sourceUrl: `https://www.youtube.com/watch?v=${id}`, uploadedAt: sn.publishedAt, title: (sn.title ?? '').slice(0, 500), text: (sn.description ?? '').slice(0, 5000) });
       }
     }
@@ -153,10 +155,14 @@ async function readYouTube(request: Request, source: CoreSource, w: DiscoveryWin
       absoluteTimestamp(r.contentDetails?.videoPublishedAt) && Date.parse(r.contentDetails.videoPublishedAt) < w.initialSince.getTime()) ? olderPages + 1 : 0;
     token = uploads.nextPageToken;
     if (!token) {
-      if (w.cursor && !encounteredAnchor) throw new DiscoveryError('incomplete');
-      return head;
+      if (w.cursor && !encounteredAnchor) {
+        // Rebuild only when we walked the entire public upload list to a new head.
+        if (head === w.cursor) throw new DiscoveryError('incomplete');
+        return { nextCursor: head, checkpointRecovered: true };
+      }
+      return { nextCursor: head };
     }
-    if ((w.cursor && beyondAnchor) || (!w.cursor && olderPages >= 2)) return head;
+    if ((w.cursor && beyondAnchor) || (!w.cursor && olderPages >= 2)) return { nextCursor: head };
     if (tokens.has(token)) break;
     tokens.add(token);
   }
@@ -165,12 +171,21 @@ async function readYouTube(request: Request, source: CoreSource, w: DiscoveryWin
 
 export function createCoreSourceConnector(platform: CorePlatform, options: Options) {
   return {
+    async readVideoDescription(source: CoreSource, id: string, now: Date): Promise<string | null> {
+      if (platform !== 'youtube' || source.platform !== 'youtube' || !source.platformId || !channelId.test(source.platformId) || !videoId.test(id)) return null;
+      const result = await transport(platform, options, now)<VideoPage>('/youtube/v3/videos', { part: 'snippet,status', id });
+      if (!Array.isArray(result?.items)) throw new DiscoveryError('incomplete');
+      const video = result.items.find(row => row.id === id);
+      return video?.status?.privacyStatus === 'public' && video.status.uploadStatus === 'processed'
+        && video.snippet?.channelId === source.platformId && video.snippet.liveBroadcastContent === 'none'
+        ? (video.snippet.description ?? '').slice(0, 5000) : null;
+    },
     async discover(source: CoreSource, w: DiscoveryWindow): Promise<DiscoveryResult> {
       const items = new Map<string, DiscoveredItem>();
       const request = transport(platform, options, w.now);
       try {
-        const nextCursor = await (platform === 'x' ? readX : readYouTube)(request, source, w, items);
-        return { items: [...items.values()], nextCursor, complete: true };
+        const progress = platform === 'x' ? { nextCursor: await readX(request, source, w, items) } : await readYouTube(request, source, w, items);
+        return { items: [...items.values()], ...progress, complete: true };
       } catch (error) {
         return { items: [...items.values()], nextCursor: null, complete: false,
           failure: error instanceof DiscoveryError ? error.detail : { code: 'incomplete' } };

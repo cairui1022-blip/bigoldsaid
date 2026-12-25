@@ -2,9 +2,10 @@ import { load } from 'cheerio';
 import type { CoreSourceSyncRepository } from '../db/coreSourceSyncRepository.ts';
 import type { CorePlatform, VerificationLease, VerificationResult } from '../types/coreSourceSync.ts';
 import type { CandidateViewpointInput } from './crawlPublication.ts';
+import { CoreProviderError, coreProviderRetryDelay } from './coreSourceConnectors.ts';
 import { nextCoreRetryAt } from './coreSourceSyncScheduler.ts';
 import { beijingDayBounds, publicationDate, validPublicationDay } from './publicationWindow.ts';
-import { readPublicText, youtubeVideoId } from './readPublicSource.ts';
+import { PublicTextResponseError, readPublicText, youtubeVideoId } from './readPublicSource.ts';
 import { publicEvidenceUrl, xPostId } from './sourceEvidence.ts';
 
 const dayMs = 86_400_000;
@@ -83,21 +84,24 @@ export function parsePublisherTranscript(html: string, expectedVideoId: string):
   $('script,style,nav,footer,aside,[hidden],[aria-hidden=true]').remove();
   const root = $('article').first().length ? $('article').first() : $('main').first();
   if (!root.length || /(?:purchase access|sign in to (?:read|view) (?:the |this )?transcript|subscribe to read|会员专享)/iu.test(root.text())) return null;
-  const linked = root.find('a[href],iframe[src]').toArray().some(node => {
+  const videos = new Set(root.find('a[href],iframe[src]').toArray().flatMap(node => {
     const url = publicEvidenceUrl($(node).attr('href') ?? $(node).attr('src'));
-    return !!url && youtubeVideoId(url) === expectedVideoId;
-  });
-  if (!linked) return null;
+    const id = url ? youtubeVideoId(url) ?? (/^(?:www\.)?youtube-nocookie\.com$/i.test(url.hostname)
+      ? url.pathname.match(/^\/embed\/([\w-]{11})\/?$/)?.[1] : null) : null;
+    return id ? [id] : [];
+  }));
+  if (videos.size !== 1 || !videos.has(expectedVideoId)) return null;
   const days = root.find('p,time,[data-recorded-date]').toArray().flatMap(node => {
     const value = $(node).attr('data-recorded-date') ?? $(node).text().trim().match(/^(?:recorded(?: on)?|event date|演讲日期|录制日期)\s*[:：]?\s*(\d{4}-\d{2}-\d{2})$/iu)?.[1];
     const day = value && validPublicationDay(value);
     return day ? [day] : [];
   });
   if (new Set(days).size !== 1) return null;
-  const region = root.find('[data-transcript],#transcript,[itemprop=transcript]').first();
-  const blocks = region.length ? region.find('p,li,pre').toArray() : (() => {
-    const heading = root.find('h2,h3,h4').filter((_, el) => /^(?:(?:full |video )?transcript|完整逐字稿|逐字稿)$/iu.test($(el).text().trim())).first();
-    return heading.nextUntil('h2,h3,h4').toArray();
+  const regions = root.find('[data-transcript],#transcript,[itemprop=transcript]');
+  if (regions.length > 1) return null;
+  const blocks = regions.length === 1 ? regions.find('p,li,pre').toArray() : (() => {
+    const headings = root.find('h2,h3,h4').filter((_, el) => /^(?:(?:full |video )?transcript|完整逐字稿|逐字稿)$/iu.test($(el).text().trim()));
+    return headings.length === 1 ? headings.nextUntil('h2,h3,h4').toArray() : [];
   })();
   const lines = blocks.flatMap(node => $(node).text().trim().split('\n').flatMap(text => {
     const match = text.trim().match(/^(?:\[(?:(\d{1,2}):)?(\d{1,2}):(\d{2})\]\s*)?([\p{L}\p{M} .’'-]{2,70})[:：]\s*(.{12,3000})$/u);
@@ -110,14 +114,14 @@ export function parsePublisherTranscript(html: string, expectedVideoId: string):
   return lines.length ? { recordedDay: days[0], lines: lines.slice(0, 100) } : null;
 }
 
-export async function readCoreXEmbed(lease: VerificationLease, fetchImpl: typeof fetch = fetch): Promise<XPublicProof | null> {
+export async function readCoreXEmbed(lease: VerificationLease, fetchImpl: typeof fetch = fetch, now = new Date()): Promise<XPublicProof | null> {
   const id = lease.item.contentId;
   const handle = lease.source.handle?.replace(/^@/, '').toLowerCase();
   if (!handle || !/^[a-z0-9_]{1,15}$/.test(handle) || !/^\d{1,20}$/.test(id)) return null;
   const url = new URL('https://publish.twitter.com/oembed');
   url.search = new URLSearchParams({ url: `https://twitter.com/${handle}/status/${id}`, omit_script: 'true', dnt: 'true' }).toString();
   const res = await fetchImpl(url, { redirect: 'error', signal: AbortSignal.timeout(10_000) });
-  if (res.status === 429 || res.status >= 500) throw new Error('temporary_source_error');
+  if (res.status === 429 || res.status >= 500) throw new CoreProviderError(res.status === 429 ? 'rate_limited' : 'upstream', coreProviderRetryDelay(res.headers, now));
   if (!res.ok) return null;
   const data = await res.json() as { html?: string; author_url?: string };
   if (typeof data.html !== 'string' || data.html.length > 50_000) return null;
@@ -129,7 +133,9 @@ export async function readCoreXEmbed(lease: VerificationLease, fetchImpl: typeof
   const dated = links.find(entry => entry.url && xPostId(entry.url) === id && entry.url.pathname.split('/')[1]?.toLowerCase() === handle
     && /^[A-Za-z]+ \d{1,2}, \d{4}$/.test(entry.label.trim()));
   const millis = dated ? Date.parse(`${dated.label.trim()} UTC`) : NaN;
-  const text = original.children('p').first().text().trim();
+  const paragraph = original.children('p').first();
+  paragraph.find('a').filter((_, node) => /^(?:https?:\/\/|pic\.(?:twitter|x)\.com\/|t\.co\/)/iu.test($(node).text().trim())).remove();
+  const text = paragraph.text().trim();
   return Number.isFinite(millis) && text ? { id, handle, utcDay: new Date(millis).toISOString().slice(0, 10), text } : null;
 }
 
@@ -148,7 +154,12 @@ export async function readCorePublisherTranscript(lease: VerificationLease, desc
       const transcript = parsePublisherTranscript(page.body, lease.item.contentId);
       if (transcript) return { ...transcript, url: page.finalUrl.origin + page.finalUrl.pathname };
     } catch (error) {
-      if (error instanceof Error && !/404|403|Unsupported source redirect/.test(error.message)) temporaryFailure = true;
+      if (error instanceof PublicTextResponseError) {
+        const wait = error.retryAfter && coreProviderRetryDelay(new Headers({ 'Retry-After': error.retryAfter }), new Date());
+        if (error.status === 429 || wait) throw new CoreProviderError(error.status === 429 ? 'rate_limited' : 'upstream', wait || undefined);
+        if (error.status === 200 || [401,403,404,410].includes(error.status)) continue;
+      }
+      if (!(error instanceof Error) || !/Unsupported source redirect/.test(error.message)) temporaryFailure = true;
     }
   }
   if (temporaryFailure) throw new Error('temporary_transcript_error');
@@ -159,19 +170,27 @@ export async function runCoreVerificationTick(now: Date, input: {
   repo: Pick<CoreSourceSyncRepository, 'claimVerification' | 'finishVerification'>;
   platforms: CorePlatform[];
   deps: VerificationDeps;
+  clock?: () => Date;
   onError?: () => void;
 }): Promise<void> {
   if (!input.platforms.length) return;
   for (let i = 0; i < 6; i++) {
-    const lease = await input.repo.claimVerification(now, input.platforms);
+    const started = input.clock?.() ?? now;
+    const lease = await input.repo.claimVerification(started, input.platforms);
     if (!lease) return;
-    const retry = { kind: 'retryable' as const, reason: 'upstream' as const, nextAt: nextCoreRetryAt(now, lease.attempt, 'upstream') };
     let result: VerificationResult;
-    try { result = await verifyCoreSourceCandidate(lease, now, input.deps); }
-    catch { result = retry; }
-    try { await input.repo.finishVerification(lease, result, now); }
+    try { result = await verifyCoreSourceCandidate(lease, started, input.deps); }
+    catch (error) {
+      const finished = input.clock?.() ?? now;
+      const { code, retryAfterMs = 0 } = error instanceof CoreProviderError ? error.detail : { code: 'upstream' as const };
+      result = { kind: 'retryable', reason: code, nextAt: nextCoreRetryAt(finished, lease.attempt, code, retryAfterMs),
+        notBefore: retryAfterMs ? new Date(finished.getTime() + retryAfterMs) : null };
+    }
+    const finished = input.clock?.() ?? now;
+    try { await input.repo.finishVerification(lease, result, finished); }
     catch {
-      await input.repo.finishVerification(lease, { ...retry, reason: 'write_failed' }, now).catch(() => input.onError?.());
+      await input.repo.finishVerification(lease, { kind: 'retryable', reason: 'write_failed',
+        nextAt: nextCoreRetryAt(finished, lease.attempt, 'write_failed') }, finished).catch(() => input.onError?.());
     }
   }
 }

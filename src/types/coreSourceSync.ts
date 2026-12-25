@@ -30,6 +30,7 @@ export type CoreSourceChange = { status: 'updated'; source: CoreSource }
 export type CoreQueueStatus = 'queued' | 'already_queued' | 'not_found' | 'platform_disabled' | 'not_eligible';
 export const CORE_RUN_PAGE_SIZE = 20;
 export const CORE_RUN_CANDIDATE_PREVIEW = 25;
+export const CORE_MAX_ATTEMPTS = 4; // Initial attempt plus three automatic retries.
 
 export interface CoreRunLog {
   id: string;
@@ -47,10 +48,15 @@ export interface CoreRunLog {
   published: number;
   missing: number;
   manualDay: string | null;
+  checkpointRecovered: boolean;
   attempts: { number: number; startedAt: string; endedAt: string | null; status: RunStatus; failure: FailureCode | null }[];
-  candidates: { id: string; title: string; sourceUrl: string; uploadDay: string; sourceDay: string | null; ingestedDay: string | null;
-    state: CandidateState; reason: EvidenceGap | FailureCode | null; nextAt: string | null; manualDay: string | null; viewpointIds: string[] }[];
+  candidates: CoreCandidateLog[];
 }
+export interface CoreCandidateLog {
+  id: string; title: string; sourceUrl: string; evidenceUrl: string | null; uploadDay: string; sourceDay: string | null; ingestedDay: string | null;
+  state: CandidateState; reason: EvidenceGap | FailureCode | null; nextAt: string | null; manualDay: string | null; viewpointIds: string[];
+}
+export interface CoreCandidatePage { page: number; total: number; items: CoreCandidateLog[] }
 export interface CoreRunLogPage { page: number; total: number; items: CoreRunLog[] }
 
 export interface DiscoveredItem {
@@ -89,4 +95,4 @@ export type VerificationResult =
   | { kind: 'verified'; evidenceUrl: string; views: CandidateViewpointInput[] }
   | { kind: 'missing_evidence'; reason: EvidenceGap }
   | { kind: 'out_of_scope' }
-  | { kind: 'retryable'; reason: FailureCode; nextAt?: Date | null };
+  | { kind: 'retryable'; reason: FailureCode; nextAt?: Date | null; notBefore?: Date | null };

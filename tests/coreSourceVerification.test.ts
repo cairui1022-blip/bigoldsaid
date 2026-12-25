@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { nextTranscriptCheckAt, parsePublisherTranscript, verifyCoreSourceCandidate } from '../src/lib/coreSourceVerification.ts';
+import { nextTranscriptCheckAt, parsePublisherTranscript, readCoreXEmbed, runCoreVerificationTick, verifyCoreSourceCandidate } from '../src/lib/coreSourceVerification.ts';
 import type { VerificationLease } from '../src/types/coreSourceSync.ts';
 
 const now = new Date('2026-12-25T00:20:00Z');
@@ -44,6 +44,9 @@ test('a verifiable X post without an AI viewpoint is not published', async () =>
 test('a publisher transcript must link to the exact video and give a recording date and named quoted speaker', async () => {
   assert.equal(parsePublisherTranscript(page('Sam Altman', '2026-12-20', 'oth12345678'), video), null);
   assert.equal(parsePublisherTranscript('<main><p>Uploaded: 2026-12-25</p><p>Sam Altman: summary</p></main>', video), null);
+  assert.equal(parsePublisherTranscript(page('Sam Altman', '2026-12-20', 'oth12345678')
+    .replace('</main>', `<a href="https://youtu.be/${video}">Related video</a></main>`), video), null);
+  assert.equal(parsePublisherTranscript(page('Sam Altman').replace('</main>', `<section data-transcript><p>Someone: ${quote}</p></section></main>`), video), null);
   const readTranscript = async () => ({ url: 'https://openai.com/example-transcript', ...parsePublisherTranscript(page('Sam Altman'), video)! });
   const result = await verifyCoreSourceCandidate(yt, now, { ...deps, readTranscript });
   assert.equal(result.kind, 'verified');
@@ -59,6 +62,28 @@ test('a description or unregistered guest stays a lead; it is never assigned to 
   assert.deepEqual(await verifyCoreSourceCandidate(yt, now, deps), { kind: 'missing_evidence', reason: 'missing_transcript' });
   const readTranscript = async () => ({ url: 'https://openai.com/example-transcript', ...parsePublisherTranscript(page('Unregistered Guest'), video)! });
   assert.deepEqual(await verifyCoreSourceCandidate(yt, now, { ...deps, readTranscript }), { kind: 'missing_evidence', reason: 'speaker_not_registered' });
+});
+
+test('X embed extracts the bound original paragraph without media links, never the quoted post', async () => {
+  const body = { author_url: 'https://twitter.com/elonmusk', html: `<blockquote class="twitter-tweet"><p>${quote}
+    <a href="https://t.co/image">pic.twitter.com/example</a></p><a href="https://twitter.com/elonmusk/status/500">December 24, 2026</a>
+    <blockquote><p>Other person's words</p></blockquote></blockquote>` };
+  const proof = await readCoreXEmbed(x, async () => Response.json(body), now);
+  assert.deepEqual(proof, { id: '500', handle: 'elonmusk', utcDay: '2026-12-24', text: quote });
+  assert.equal(await readCoreXEmbed(x, async () => Response.json({ ...body, author_url: 'https://twitter.com/another' }), now), null);
+  assert.equal(await readCoreXEmbed(x, async () => Response.json({ ...body, html: body.html.replace('/status/500', '/status/501') }), now), null);
+});
+
+test('the public X proof propagates longer provider waits to the verification queue', async () => {
+  let issued = false;
+  let result: unknown;
+  await runCoreVerificationTick(now, { platforms: ['x'], deps: { ...deps, readX: lease => readCoreXEmbed(lease,
+    async () => new Response(null, { status: 429, headers: { 'Retry-After': '21600' } }), now) }, repo: {
+    async claimVerification() { if (issued) return null; issued = true; return x; },
+    async finishVerification(_lease, value) { result = value; return true; },
+  } });
+  const expected = new Date(now.getTime() + 21_600_000);
+  assert.deepEqual(result, { kind: 'retryable', reason: 'rate_limited', nextAt: expected, notBefore: expected });
 });
 
 test('missing transcripts get only the next three Beijing natural-day checks', () => {

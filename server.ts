@@ -11,6 +11,9 @@ import { assertDeploymentConfig, allowAdminBootstrap } from './src/lib/deploymen
 import { createAiBudget, readAiBudgetConfig } from './src/lib/aiBudget.ts';
 import { mountProductionFrontend } from './src/lib/staticDelivery.ts';
 import { createPool, isAutoCrawlWorkerActive } from './src/db/index.ts';
+import { CoreSourceSyncRepository } from './src/db/coreSourceSyncRepository.ts';
+import { createCoreSourceRuntime } from './src/lib/coreSourceRuntime.ts';
+import { createCoreSourceSyncAdminRouter } from './src/routes/coreSourceSync.ts';
 import { TopicWatchRepository } from './src/db/topicWatchRepository.ts';
 import { createTopicWatchAdminRouter, createTopicWatchRouter } from './src/routes/topicWatch.ts';
 import { createTopicWatchScheduler, topicWatchAvailability, topicWorkerDependencies } from './src/lib/topicWatchScheduler.ts';
@@ -2271,6 +2274,23 @@ async function startServer() {
   app.use('/api/topics', createTopicWatchRouter(topicWatch, topicWatchAvailability, undefined, () => topicWatchScheduler.wake()));
   app.use('/api/admin/topic-watch', createTopicWatchAdminRouter(topicWatch));
 
+  const corePool = createPool();
+  const coreSources = new CoreSourceSyncRepository(corePool);
+  let lastCoreWarning = 0;
+  const coreRuntime = createCoreSourceRuntime({ repo: coreSources,
+    findLeader: async (name) => {
+      const { rows } = await corePool.query<{ id: string }>(`SELECT id FROM leaders
+        WHERE lower(btrim(name))=lower(btrim($1)) OR lower(btrim(name_cn))=lower(btrim($1)) LIMIT 2`, [name]);
+      return rows.length === 1 ? rows[0].id : null;
+    },
+    onError: () => {
+      if (Date.now() - lastCoreWarning < 300_000) return;
+      lastCoreWarning = Date.now();
+      console.warn('定向采集暂不可用，后台将自动重试。');
+    },
+  });
+  app.use('/api/admin/core-source-sync', createCoreSourceSyncAdminRouter(coreSources, coreRuntime.wake, () => coreRuntime.availability));
+
   // Return clean 404 JSON for unknown /api/* routes instead of falling through to SPA HTML
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API 接口不存在' });
@@ -2296,6 +2316,7 @@ async function startServer() {
     console.log(`Server listening on http://${host}:${PORT}`);
     startAutoCrawlScheduler();
     topicWatchScheduler.start();
+    coreRuntime.start();
     // Delay public cache warm-up and stagger its reads instead of flooding the pool at boot.
     setTimeout(() => {
       void (async () => {

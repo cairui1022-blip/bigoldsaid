@@ -2,7 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { apiGet, apiPatch, apiPost } from '../lib/api.ts';
 import { publicationDate, validPublicationDay } from '../lib/publicationWindow.ts';
 import { publicCrawlCitationUrl } from '../lib/sourceEvidence.ts';
-import { CORE_RUN_PAGE_SIZE, type CoreRunLog, type CoreRunLogPage, type CoreSource, type CoreSourceAvailability, type CoreSourcePatch } from '../types/coreSourceSync.ts';
+import { CORE_RUN_CANDIDATE_PREVIEW, CORE_RUN_PAGE_SIZE, type CoreCandidatePage, type CoreRunLog, type CoreRunLogPage, type CoreSource, type CoreSourceAvailability, type CoreSourcePatch } from '../types/coreSourceSync.ts';
 import type { LeaderRecord, ViewpointRecord } from '../types/research.ts';
 
 const base = '/api/admin/core-source-sync';
@@ -18,7 +18,7 @@ const reasons: Record<string, string> = {
   speaker_not_registered: '发言人未建档或姓名不唯一', date_unverified: '原发言日期未核实', quote_unverified: '原话未核实',
 };
 const platformName = { x: 'X', youtube: 'YouTube' };
-const clock = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'short' });
+const clock = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'medium' });
 const time = (value: string | null) => value ? clock.format(new Date(value)) : '—';
 type Roster = CoreSourceAvailability & { sources: CoreSource[] };
 type Loaded = { key: string; data?: CoreRunLogPage; error?: boolean };
@@ -49,26 +49,44 @@ function BindingForm({ source, leaders, busy, apply }: { source: CoreSource; lea
   </form>;
 }
 
-function RunDetail({ run, source, today, availability, busy, action, open }: { run: CoreRunLog; source: CoreSource; today: string;
-  availability: CoreSourceAvailability; busy: boolean; action: (path: string) => void; open: (id: string) => void }) {
+function RunDetail({ run, source, today, availability, busy, version, action, open }: { run: CoreRunLog; source: CoreSource; today: string;
+  availability: CoreSourceAvailability; busy: boolean; version: number; action: (path: string) => void; open: (id: string) => void }) {
+  const [page, setPage] = useState(1);
+  const [extra, setExtra] = useState<{ key: string; data?: CoreCandidatePage; error?: boolean }>();
+  const [retry, setRetry] = useState(0);
+  const key = `${run.id}/${page}/${version}/${retry}`;
+  useEffect(() => {
+    if (page <= 1) return;
+    const controller = new AbortController();
+    void apiGet<CoreCandidatePage>(`${base}/runs/${run.id}/candidates?page=${page}`, { noStore: true, signal: controller.signal })
+      .then(data => { if (!controller.signal.aborted) setExtra({ key, data }); })
+      .catch(() => { if (!controller.signal.aborted) setExtra({ key, error: true }); });
+    return () => controller.abort();
+  }, [page, run.id, key]);
+  const candidates = page === 1 ? run.candidates : extra?.key === key ? extra.data?.items : undefined;
   return <details className="mt-2 rounded-md border border-slate-200 p-2.5 dark:border-slate-800">
     <summary className="cursor-pointer text-xs font-medium">查看运行和候选明细</summary>
     <div className={`mt-2 space-y-2 ${muted}`}>
       <p>首次开始 {time(run.startedAt)} · 结束 {time(run.endedAt)}</p>
+      {run.checkpointRecovered && <p>旧断点已不可见；完整读完当前公开上传列表后重建断点。</p>}
       {run.nextAt && <p>计划重试 {time(run.nextAt)}（以上游冷却及可用额度为准）</p>}
       {run.attempts.length > 0 && <ol aria-label="执行尝试" className="list-inside list-decimal space-y-1">
         {run.attempts.map(a => <li key={a.number}>第 {a.number} 次 · {labels[a.status]} · {time(a.startedAt)} 至 {time(a.endedAt)}{a.failure && ` · ${reasons[a.failure] ?? '执行异常'}`}</li>)}
       </ol>}
       {source.state === 'enabled' && availability.collect.includes(source.platform) && (run.status === 'partial' || run.status === 'failed') &&
         <button type="button" className={control} disabled={busy || run.manualDay === today} onClick={() => action(`/runs/${run.id}/retry`)}>{run.manualDay === today ? '今日已安排补跑' : '补跑该日任务'}</button>}
-      {run.candidates.length > 0 && <ul aria-label="候选明细" className="space-y-2">
-        {run.candidates.map(c => {
+      {!candidates && (extra?.key === key && extra.error ? <p role="alert">候选加载失败。 <button className={link} type="button" onClick={() => setRetry(n => n + 1)}>重试加载候选</button></p>
+        : <p role="status">正在加载候选…</p>)}
+      {!!candidates?.length && <ul aria-label="候选明细" className="space-y-2">
+        {candidates.map(c => {
           const url = publicCrawlCitationUrl(c.sourceUrl);
+          const evidence = publicCrawlCitationUrl(c.evidenceUrl);
           return <li key={c.id} className="space-y-1 break-words border-t border-slate-200 pt-2 dark:border-slate-800">
             <p>{url ? <a href={url.toString()} target="_blank" rel="noopener noreferrer" className={link}>{c.title || '打开来源'}</a> : c.title} · {candidateLabels[c.state]}{c.reason ? ` · ${reasons[c.reason] ?? '读取异常'}` : ''}</p>
             <p>平台发布日期 {c.uploadDay} · 原发言日 {c.sourceDay ?? '—'} · 入库日 {c.ingestedDay ?? '—'}</p>
             {c.nextAt && <p>下次核验 {time(c.nextAt)}</p>}
             <div className="flex flex-wrap gap-2">
+              {evidence && source.platform === 'youtube' && <a className={link} href={evidence.href} target="_blank" rel="noopener noreferrer">发布方逐字稿</a>}
               {c.viewpointIds.map((id, i) => <button type="button" className={link} key={id} disabled={busy} onClick={() => open(id)}>查看观点{c.viewpointIds.length > 1 ? ` ${i + 1}` : ''}</button>)}
               {source.state === 'enabled' && availability.publish.includes(source.platform) && (c.state === 'missing_evidence' || c.state === 'retryable') &&
                 <button type="button" className={control} disabled={busy || c.manualDay === today} onClick={() => action(`/candidates/${c.id}/recheck`)}>{c.manualDay === today ? '今日已安排核验' : '重新核验'}</button>}
@@ -76,7 +94,11 @@ function RunDetail({ run, source, today, availability, busy, action, open }: { r
           </li>;
         })}
       </ul>}
-      {run.discovered > run.candidates.length && <p>此处预览最近 {run.candidates.length} 条，共发现 {run.discovered} 条。</p>}
+      {run.discovered > CORE_RUN_CANDIDATE_PREVIEW && <nav aria-label="定向候选分页" className="flex flex-wrap items-center gap-2">
+        <button type="button" className={control} onClick={() => setPage(p => p - 1)} disabled={page <= 1}>上一页候选</button>
+        <span>第 {page} 页 · 共 {run.discovered} 条</span>
+        <button type="button" className={control} onClick={() => setPage(p => p + 1)} disabled={page * CORE_RUN_CANDIDATE_PREVIEW >= run.discovered}>下一页候选</button>
+      </nav>}
     </div>
   </details>;
 }
@@ -168,8 +190,8 @@ export function CoreSourceSyncRunLog({ leaders, onSelectEvidence }: { leaders: L
           {source.platformId && <p className={`mt-1 break-all ${muted}`}>平台 ID：{source.platformId}</p>}
           {showPage && <div className={`mt-2 ${muted}`}><span className="font-semibold">{run ? labels[run.status] : '未执行'}</span> · 计划日 {date}
             {run && <><p className="mt-1">最后尝试 {time(run.lastAttemptAt)} · {run.attempt} 次{run.failure && ` · ${reasons[run.failure] ?? '执行异常'}`}</p>
-              <p className="mt-1">发现 {run.discovered} · 重复 {run.duplicates} · 已发 {run.published} · 待补证据 {run.missing}</p>
-              <RunDetail run={run} source={source} today={today} availability={roster!} busy={working}
+              <p className="mt-1">发现 {run.discovered} · 重复命中 {run.duplicates} 次 · 已发 {run.published} · 待补证据或重试 {run.missing}</p>
+              <RunDetail key={run.id} run={run} source={source} today={today} availability={roster!} busy={working} version={version}
                 action={path => { void change(async () => { const r = await apiPost<{ status: string }>(base + path, {}); return r.status === 'already_queued' ? '该记录今日已安排。' : '已加入队列，运行结果请看日志。'; }); }}
                 open={id => { void change(async () => { const r = await apiGet<{ viewpoint: ViewpointRecord }>(`/api/admin/viewpoints/${id}`, { noStore: true }); onSelectEvidence(r.viewpoint); return ''; }, false); }} />
             </>}

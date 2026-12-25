@@ -30,6 +30,7 @@ export async function ensureCoreSourceSyncSchema(pool: Pool) {
         UNIQUE(source_id, scheduled_day)
       );
       ALTER TABLE core_sync_runs ADD COLUMN IF NOT EXISTS manual_day date;
+      ALTER TABLE core_sync_runs ADD COLUMN IF NOT EXISTS checkpoint_recovered boolean NOT NULL DEFAULT false;
       CREATE TABLE IF NOT EXISTS core_sync_attempts (
         run_id uuid NOT NULL REFERENCES core_sync_runs(id), number integer NOT NULL,
         started_at timestamptz NOT NULL, ended_at timestamptz, status text NOT NULL DEFAULT 'running', failure text,
@@ -50,6 +51,7 @@ export async function ensureCoreSourceSyncSchema(pool: Pool) {
       ALTER TABLE core_sync_candidates ADD COLUMN IF NOT EXISTS evidence_url text;
       ALTER TABLE core_sync_candidates ADD COLUMN IF NOT EXISTS published_count integer NOT NULL DEFAULT 0;
       ALTER TABLE core_sync_candidates ADD COLUMN IF NOT EXISTS manual_day date;
+      ALTER TABLE core_sync_candidates ADD COLUMN IF NOT EXISTS hold_until timestamptz;
       CREATE INDEX IF NOT EXISTS core_sync_candidate_run ON core_sync_candidates(run_id);
       CREATE INDEX IF NOT EXISTS core_sync_candidate_due ON core_sync_candidates(next_at, discovered_at);
     `);

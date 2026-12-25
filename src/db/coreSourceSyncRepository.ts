@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import type { Pool, PoolClient } from 'pg';
-import { CORE_RUN_CANDIDATE_PREVIEW, CORE_RUN_PAGE_SIZE, type CandidateState, type CorePlatform, type CoreQueueStatus, type CoreRunLog, type CoreRunLogPage, type CoreSource, type CoreSourceChange, type CoreSourcePatch, type DiscoveredItem, type DiscoveryLease, type FailureCode, type VerificationLease, type VerificationResult } from '../types/coreSourceSync.ts';
+import { CORE_MAX_ATTEMPTS, CORE_RUN_CANDIDATE_PREVIEW, CORE_RUN_PAGE_SIZE, type CandidateState, type CoreCandidatePage, type CorePlatform, type CoreQueueStatus, type CoreRunLog, type CoreRunLogPage, type CoreSource, type CoreSourceChange, type CoreSourcePatch, type DiscoveredItem, type DiscoveryLease, type FailureCode, type VerificationLease, type VerificationResult } from '../types/coreSourceSync.ts';
 import { writePublishedCrawlViewpoint } from '../lib/crawlPublication.ts';
 import { nextTranscriptCheckAt } from '../lib/coreSourceVerification.ts';
 import { publicationDate } from '../lib/publicationWindow.ts';
@@ -15,6 +15,8 @@ const ALL_PLATFORMS: CorePlatform[] = ['x', 'youtube'];
 const LEASE_MS = 5 * 60_000;
 const INITIAL_MS = 72 * 60 * 60_000;
 const SOURCE_COLUMNS = 's.id,s.platform,s.name,s.handle,s.platform_id AS "platformId",s.leader_id AS "leaderId",s.verified,s.state';
+const CANDIDATE_COLUMNS = `c.id,c.title,c.source_url AS "sourceUrl",c.evidence_url AS "evidenceUrl",(c.uploaded_at AT TIME ZONE 'Asia/Shanghai')::date::text AS "uploadDay",
+  c.source_day::text AS "sourceDay",c.ingested_day::text AS "ingestedDay",c.state,c.reason,c.next_at AS "nextAt",c.manual_day::text AS "manualDay",c.viewpoint_ids AS "viewpointIds"`;
 type LockedRun = { source: CoreSource; attemptAt: Date };
 
 export class CoreSourceSyncRepository {
@@ -57,8 +59,8 @@ export class CoreSourceSyncRepository {
         if (state === 'paused' && source.state !== 'paused') {
           await client.query(`UPDATE core_sync_attempts a SET ended_at=now(),status='failed',failure='paused'
             FROM core_sync_runs r WHERE r.source_id=$1 AND r.id=a.run_id AND r.attempt=a.number AND r.status='running'`, [id]);
-          await client.query(`UPDATE core_sync_runs SET lease_token=NULL,lease_until=NULL,next_at=now(),ended_at=now(),
-            status=CASE WHEN discovered>0 THEN 'partial' ELSE 'failed' END,failure='paused' WHERE source_id=$1 AND status='running'`, [id]);
+          await client.query(`UPDATE core_sync_runs SET lease_token=NULL,lease_until=NULL,next_at=CASE WHEN attempt < $2 THEN now() ELSE NULL END,ended_at=now(),
+            status=CASE WHEN discovered>0 THEN 'partial' ELSE 'failed' END,failure='paused' WHERE source_id=$1 AND status='running'`, [id, CORE_MAX_ATTEMPTS]);
           await client.query('UPDATE core_sync_candidates SET lease_token=NULL,lease_until=NULL WHERE source_id=$1 AND lease_token IS NOT NULL', [id]);
         }
         return { status: 'updated', source: updated };
@@ -77,14 +79,13 @@ export class CoreSourceSyncRepository {
         SELECT r.id,r.source_id AS "sourceId",r.scheduled_day::text AS day,r.status,r.failure,r.started_at AS "startedAt",
           r.last_attempt_at AS "lastAttemptAt",r.ended_at AS "endedAt",r.next_at AS "nextAt",r.attempt,r.discovered,
           (r.duplicates + counts.duplicates)::int AS duplicates,counts.published,counts.missing,r.manual_day::text AS "manualDay",
+          r.checkpoint_recovered AS "checkpointRecovered",
           COALESCE((SELECT jsonb_agg(jsonb_build_object('number',a.number,'startedAt',a.started_at,'endedAt',a.ended_at,
             'status',a.status,'failure',a.failure) ORDER BY a.number DESC) FROM (SELECT * FROM core_sync_attempts a0
               WHERE a0.run_id=r.id ORDER BY a0.number DESC LIMIT 20) a),'[]'::jsonb) AS attempts,
-          COALESCE((SELECT jsonb_agg(jsonb_build_object('id',c.id,'title',c.title,'sourceUrl',c.source_url,
-            'uploadDay',(c.uploaded_at AT TIME ZONE 'Asia/Shanghai')::date,'sourceDay',c.source_day,'ingestedDay',c.ingested_day,
-            'state',c.state,'reason',c.reason,'nextAt',c.next_at,'manualDay',c.manual_day,'viewpointIds',c.viewpoint_ids)
-            ORDER BY c.uploaded_at DESC,c.id) FROM (SELECT * FROM core_sync_candidates c0 WHERE c0.run_id=r.id
-              ORDER BY c0.uploaded_at DESC,c0.id LIMIT $4) c),'[]'::jsonb) AS candidates
+          COALESCE((SELECT jsonb_agg(to_jsonb(entries) - 'sort_at' ORDER BY entries.sort_at DESC,entries.id)
+            FROM (SELECT ${CANDIDATE_COLUMNS}, c.uploaded_at AS sort_at FROM core_sync_candidates c
+              WHERE c.run_id=r.id ORDER BY c.uploaded_at DESC,c.id LIMIT $4) entries),'[]'::jsonb) AS candidates
         FROM selected r CROSS JOIN LATERAL (SELECT COALESCE(sum(published_count),0)::int AS published,
           count(*) FILTER (WHERE state IN ('missing_evidence','retryable'))::int AS missing,
           count(*) FILTER (WHERE state='duplicate')::int AS duplicates FROM core_sync_candidates WHERE run_id=r.id) counts
@@ -92,6 +93,16 @@ export class CoreSourceSyncRepository {
         (SELECT count(*)::int FROM core_sync_runs WHERE scheduled_day=$1::date) AS total`,
       [day, CORE_RUN_PAGE_SIZE, (page - 1) * CORE_RUN_PAGE_SIZE, CORE_RUN_CANDIDATE_PREVIEW]);
     return { ...result, page };
+  }
+
+  async listCandidates(runId: string, page: number): Promise<CoreCandidatePage | null> {
+    const { rows: [result] } = await this.pool.query<{ items: CoreCandidatePage['items']; total: number }>(`
+      SELECT COALESCE((SELECT jsonb_agg(to_jsonb(entries) - 'sort_at' ORDER BY entries.sort_at DESC,entries.id)
+        FROM (SELECT ${CANDIDATE_COLUMNS}, c.uploaded_at AS sort_at FROM core_sync_candidates c WHERE c.run_id=r.id
+          ORDER BY c.uploaded_at DESC,c.id LIMIT $2 OFFSET $3) entries),'[]'::jsonb) AS items,
+        (SELECT count(*)::int FROM core_sync_candidates WHERE run_id=r.id) AS total FROM core_sync_runs r WHERE r.id=$1`,
+      [runId, CORE_RUN_CANDIDATE_PREVIEW, (page - 1) * CORE_RUN_CANDIDATE_PREVIEW]);
+    return result ? { ...result, page } : null;
   }
 
   scheduleRetry(id: string, platforms: CorePlatform[], now = new Date()) { return this.scheduleManual('run', id, platforms, now); }
@@ -111,7 +122,7 @@ export class CoreSourceSyncRepository {
         FROM ${table} WHERE id=$1 FOR UPDATE`, [id]);
       if (row.manualDay === day) return 'already_queued';
       if (!['failed', 'partial', 'missing_evidence', 'retryable'].includes(row.status) || (row.lease && row.lease > now)) return 'not_eligible';
-      await client.query(`UPDATE ${table} SET manual_day=$2::date,next_at=LEAST(next_at,$3),lease_until=NULL,lease_token=NULL
+      await client.query(`UPDATE ${table} SET manual_day=$2::date,next_at=${kind === 'candidate' ? 'GREATEST(LEAST(next_at,$3),hold_until)' : 'LEAST(next_at,$3)'},lease_until=NULL,lease_token=NULL
         ${kind === 'candidate' ? ',verification_attempt=0' : ''} WHERE id=$1`, [id, day, now]);
       return 'queued';
     });
@@ -135,9 +146,9 @@ export class CoreSourceSyncRepository {
 
   async claimDue(now: Date, platforms: CorePlatform[] = ALL_PLATFORMS): Promise<DiscoveryLease | null> {
     return topicTransaction(this.pool, async client => {
-      type Due = CoreSource & { runId: string; day: string; cursor: string | null; attempt: number; initialSince: Date | null };
+      type Due = CoreSource & { runId: string; day: string; cursor: string | null; attempt: number; initialSince: Date | null; runStatus: string };
       const { rows: [selected] } = await client.query<Due>(`
-        SELECT ${SOURCE_COLUMNS}, s.cursor, s.initial_since AS "initialSince", r.id AS "runId", r.scheduled_day::text AS day, r.attempt
+        SELECT ${SOURCE_COLUMNS}, s.cursor, s.initial_since AS "initialSince", r.id AS "runId", r.scheduled_day::text AS day, r.attempt, r.status AS "runStatus"
         FROM core_sync_sources s JOIN LATERAL (
           SELECT * FROM core_sync_runs r WHERE r.source_id=s.id
           AND r.scheduled_day <= ($1::timestamptz AT TIME ZONE 'Asia/Shanghai')::date
@@ -149,7 +160,13 @@ export class CoreSourceSyncRepository {
         )
         ORDER BY r.scheduled_day, s.id LIMIT 1 FOR UPDATE OF s SKIP LOCKED`, [now, platforms]);
       if (!selected) return null;
-      const { runId, day, cursor, attempt, initialSince: frozen, ...source } = selected;
+      const { runId, day, cursor, attempt, initialSince: frozen, runStatus, ...source } = selected;
+      if (runStatus === 'running' && attempt >= CORE_MAX_ATTEMPTS) {
+        const expired = await client.query(`UPDATE core_sync_runs SET status=CASE WHEN discovered>0 THEN 'partial' ELSE 'failed' END,
+          failure='interrupted', lease_token=NULL,lease_until=NULL,next_at=NULL,ended_at=$2 WHERE id=$1 AND status='running' AND lease_until<=$2`, [runId, now]);
+        if (expired.rowCount) await client.query(`UPDATE core_sync_attempts SET status='failed',failure='interrupted',ended_at=$2 WHERE run_id=$1 AND status='running'`, [runId, now]);
+        return null;
+      }
       // Recheck after taking the source lock: a concurrent transaction may have committed after the SELECT snapshot.
       const { rowCount } = await client.query(`UPDATE core_sync_runs AS r SET status='running',lease_token=$2,
         lease_until=$3,next_at=NULL,started_at=COALESCE(r.started_at,$4),last_attempt_at=$4,ended_at=NULL,attempt=r.attempt+1
@@ -175,7 +192,7 @@ export class CoreSourceSyncRepository {
   }
 
   async commitDiscovery(lease: DiscoveryLease, items: DiscoveredItem[], nextCursor: string | null, complete: boolean,
-    failure: FailureCode = 'incomplete', nextAt: Date | null = null, holdUntil: Date | null = null): Promise<boolean> {
+    failure: FailureCode = 'incomplete', nextAt: Date | null = null, holdUntil: Date | null = null, checkpointRecovered = false): Promise<boolean> {
     return topicTransaction(this.pool, async client => {
       const locked = await this.lockRun(client, lease);
       if (!locked) return false;
@@ -194,10 +211,10 @@ export class CoreSourceSyncRepository {
         await client.query('UPDATE core_sync_sources SET cursor=$2 WHERE id=$1', [locked.source.id, nextCursor]);
       }
       await client.query(`UPDATE core_sync_runs SET lease_token=NULL,lease_until=NULL,ended_at=GREATEST(now(),last_attempt_at),next_at=$2,
-        failure=$3,discovered=discovered+$4,duplicates=duplicates+$5,
+        failure=$3,discovered=discovered+$4,duplicates=duplicates+$5,checkpoint_recovered=checkpoint_recovered OR ($6 AND $7),
         status=CASE WHEN $6 THEN CASE WHEN discovered+$4>0 THEN 'new_items' ELSE 'no_updates' END
           WHEN discovered+$4>0 THEN 'partial' ELSE 'failed' END WHERE id=$1`,
-        [lease.runId, complete ? null : nextAt, complete ? null : failure, added, repeats, complete]);
+        [lease.runId, complete ? null : nextAt, complete ? null : failure, added, repeats, complete, checkpointRecovered]);
       await client.query(`UPDATE core_sync_attempts a SET ended_at=r.ended_at,status=r.status,failure=r.failure
         FROM core_sync_runs r WHERE r.id=$1 AND a.run_id=r.id AND a.number=r.attempt`, [lease.runId]);
       return true;
@@ -215,15 +232,24 @@ export class CoreSourceSyncRepository {
       const { rows: [row] } = await client.query<Due>(`SELECT ${SOURCE_COLUMNS}, c.id AS "candidateId", c.run_id AS "runId", c.content_id AS "contentId",
         c.author_platform_id AS "authorPlatformId", c.source_url AS "sourceUrl", c.uploaded_at AS "uploadedAt", c.title,c.body AS text,
         c.discovered_at AS "discoveredAt",c.verification_attempt AS attempt,c.transcript_checks AS "transcriptChecks",c.state AS "candidateState"
-        FROM core_sync_candidates c JOIN core_sync_sources s ON s.id=c.source_id
-        WHERE s.state='enabled' AND c.platform=ANY($2::text[]) AND c.author_platform_id=s.platform_id
-          AND c.next_at<=$1 AND (c.lease_until IS NULL OR c.lease_until<=$1)
-        ORDER BY c.next_at,c.id LIMIT 1 FOR UPDATE OF c SKIP LOCKED`, [now, platforms]);
+        FROM core_sync_sources s JOIN LATERAL (
+          SELECT * FROM core_sync_candidates c0 WHERE c0.source_id=s.id AND c0.author_platform_id=s.platform_id
+          AND c0.platform=ANY($2::text[]) AND c0.next_at<=$1 AND (c0.hold_until IS NULL OR c0.hold_until<=$1)
+          AND (c0.lease_until IS NULL OR c0.lease_until<=$1) ORDER BY c0.next_at,c0.id LIMIT 1
+        ) c ON true WHERE s.state='enabled'
+        ORDER BY c.next_at,c.id LIMIT 1 FOR UPDATE OF s SKIP LOCKED`, [now, platforms]);
       if (!row) return null;
       const { candidateId, runId, contentId, authorPlatformId, sourceUrl, uploadedAt, title, text, discoveredAt, attempt, transcriptChecks, candidateState, ...source } = row;
+      if (attempt >= CORE_MAX_ATTEMPTS) {
+        await client.query(`UPDATE core_sync_candidates SET state='retryable',reason='interrupted',next_at=NULL,lease_token=NULL,lease_until=NULL
+          WHERE id=$1 AND verification_attempt >= $3 AND next_at<=$2 AND (lease_until IS NULL OR lease_until<=$2)`, [candidateId, now, CORE_MAX_ATTEMPTS]);
+        return null;
+      }
       const token = randomUUID();
-      await client.query('UPDATE core_sync_candidates SET lease_token=$2,lease_until=$3,verification_attempt=verification_attempt+1 WHERE id=$1',
-        [candidateId, token, new Date(now.getTime() + LEASE_MS)]);
+      const claimed = await client.query(`UPDATE core_sync_candidates SET lease_token=$2,lease_until=$3,verification_attempt=verification_attempt+1
+        WHERE id=$1 AND next_at<=$4 AND (hold_until IS NULL OR hold_until<=$4) AND (lease_until IS NULL OR lease_until<=$4)
+        AND state=$5 AND verification_attempt=$6`, [candidateId, token, new Date(now.getTime() + LEASE_MS), now, candidateState, attempt]);
+      if (!claimed.rowCount) return null;
       return { id: candidateId, runId, token, source, item: { platform: source.platform, contentId, authorPlatformId, sourceUrl,
         uploadedAt: uploadedAt.toISOString(), title, text }, discoveredAt, attempt: attempt + 1,
         transcriptChecks: transcriptChecks + (candidateState === 'missing_evidence' ? 1 : 0) };
@@ -263,9 +289,10 @@ export class CoreSourceSyncRepository {
         }
       }
       await client.query(`UPDATE core_sync_candidates SET state=$2, reason=$3, next_at=$4, lease_token=NULL,lease_until=NULL,
-        viewpoint_ids=$5, published_count=$6, evidence_url=$7, source_day=$8, ingested_day=$9, transcript_checks=$10,
+        viewpoint_ids=$5, published_count=$6, evidence_url=$7, source_day=$8, ingested_day=$9, transcript_checks=$10, hold_until=$11,
         verification_attempt=CASE WHEN $2='retryable' THEN verification_attempt ELSE 0 END WHERE id=$1`,
-        [lease.id, state, reason, next, [...new Set(ids)], published, evidenceUrl, sourceDay, published ? publicationDate(now) : null, lease.transcriptChecks]);
+        [lease.id, state, reason, next, [...new Set(ids)], published, evidenceUrl, sourceDay, published ? publicationDate(now) : null,
+          lease.transcriptChecks, result.kind === 'retryable' ? result.notBefore ?? null : null]);
       return true;
     });
     if (applied && published) invalidatePublicReadCache();

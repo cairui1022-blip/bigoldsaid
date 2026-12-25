@@ -19,6 +19,16 @@ for (const [network, prefix] of [
 type ReadResult = { redirect: string } | { body: string; mime: string };
 const maxBytes = 3 * 1024 * 1024;
 
+export class PublicTextResponseError extends Error {
+  readonly status: number;
+  readonly retryAfter?: string;
+  constructor(status: number, retryAfter?: string) {
+    super(`Source text unavailable (${status})`);
+    this.status = status;
+    this.retryAfter = retryAfter;
+  }
+}
+
 async function resolvePublicAddresses(host: string, signal: AbortSignal) {
   const local = await resolver.resolve4(host).catch(() => []);
   if (local.length && !local.some(address => blocked.check(address))) return local;
@@ -81,7 +91,7 @@ function readAt(url: URL, address: string, signal: AbortSignal): Promise<ReadRes
       if (status !== 200 || !/^(text\/|application\/(json|xhtml\+xml|x-subrip|rss\+xml|atom\+xml|xml))/.test(mime)
           || Number(response.headers['content-length']) > maxBytes) {
         response.destroy();
-        reject(new Error(`Source text unavailable (${status})`));
+        reject(new PublicTextResponseError(status, response.headers['retry-after']));
         return;
       }
       let bytes = 0;
@@ -132,6 +142,7 @@ async function getPublicText(input: URL, signal: AbortSignal, allowRedirect?: (t
         result = await readAt(url, address, AbortSignal.any([signal, AbortSignal.timeout(4800)]));
         break;
       } catch (error) {
+        if (error instanceof PublicTextResponseError && (error.status === 429 || error.retryAfter)) throw error;
         lastError = error;
       }
     }

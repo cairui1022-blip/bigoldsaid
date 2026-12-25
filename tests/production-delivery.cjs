@@ -60,6 +60,22 @@ async function authorization(role) {
   })}` };
 }
 
+test('fixed-source admin is wired before the SPA fallback and defaults to no active platforms', async (t) => {
+  const blocked = () => { throw new Error('No real database or provider allowed'); };
+  t.mock.method(globalThis, 'fetch', blocked);
+  t.mock.method(Pool.prototype, 'connect', async () => ({ query: async () => ({ rows: [] }), release() {} }));
+  t.mock.method(Pool.prototype, 'query', async (query) => {
+    assert.match(query, /FROM core_sync_sources/);
+    return { rows: [] };
+  });
+  const path = '/api/admin/core-source-sync/sources';
+  assert.equal((await get(path)).status, 401);
+  const response = await get(path, await authorization('admin'));
+  assert.equal(response.status, 200);
+  assert.equal(response.headers['cache-control'], 'private, no-store');
+  assert.deepEqual(JSON.parse(response.body), { sources: [], collect: [], publish: [] });
+});
+
 test('health responds without accessing the database', async (t) => {
   const blocked = () => { throw new Error('Database must not be used by the health probe'); };
   const query = t.mock.method(Pool.prototype, 'query', blocked);

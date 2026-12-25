@@ -20,7 +20,9 @@ test('admin distinguishes no run, zero, partial and failed; old date responses c
   const sources = [source('x-partial','Elon Musk'),source('x-zero','Sam Altman'),source('x-fail','Elad Gil'),source('x-not-started','Demis Hassabis')];
   const day = '2026-12-20', lateDay = '2026-12-19', newest = '2026-12-18';
   const makeRun = (sourceId, status) => ({ id: sourceId, sourceId, day, status, failure: null, startedAt: '2026-12-20T00:15:00Z', endedAt: null,
-    lastAttemptAt: '2026-12-21T01:15:00Z', nextAt: null, attempt: 2, discovered: 0, duplicates: 0, published: 0, missing: 0, manualDay: null, candidates: [], attempts: [] });
+    lastAttemptAt: '2026-12-21T01:15:00Z', nextAt: null, attempt: 2, discovered: status === 'partial' ? 26 : 0, duplicates: 0, published: 0, missing: 0, manualDay: null, candidates: [], attempts: [] });
+  const todayBeacon = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', dateStyle: 'short' }).format(new Date());
+  let rechecks = 0;
   const late = Promise.withResolvers();
   await page.route('**/*', async route => {
     const url = new URL(route.request().url());
@@ -34,6 +36,16 @@ test('admin distinguishes no run, zero, partial and failed; old date responses c
     if (url.pathname === '/api/admin/auth/login') return route.fulfill({ json: { user, token: 'fixture' } });
     if (url.pathname === '/api/leaders') return route.fulfill({ json: { leaders: [] } });
     if (url.pathname === '/api/admin/core-source-sync/sources') return route.fulfill({ json: { sources, collect: ['x'], publish: ['x'] } });
+    if (url.pathname === '/api/admin/core-source-sync/runs/x-partial/candidates') {
+      assert.equal(url.searchParams.get('page'), '2');
+      return route.fulfill({ json: { page: 2, total: 26, items: [{ id: 'older-candidate', title: '翻页才可见的候选', sourceUrl: 'https://x.com/fixture/status/50',
+        evidenceUrl: null, uploadDay: day, sourceDay: null, ingestedDay: null, state: 'missing_evidence', reason: 'source_unreadable', nextAt: null,
+        manualDay: rechecks ? todayBeacon : null, viewpointIds: [] }] } });
+    }
+    if (url.pathname === '/api/admin/core-source-sync/candidates/older-candidate/recheck' && route.request().method() === 'POST') {
+      rechecks++;
+      return route.fulfill({ json: { status: 'queued' } });
+    }
     if (url.pathname === '/api/admin/core-source-sync/logs') {
       const date = url.searchParams.get('date');
       if (date === lateDay) { await late.promise; return route.fulfill({ json: { page: 1, items: [makeRun('x-fail', 'failed')], total: 1 } }).catch(() => {}); }
@@ -52,6 +64,15 @@ test('admin distinguishes no run, zero, partial and failed; old date responses c
     for (const state of ['采集失败', '部分完成', '无更新', '未执行']) await page.getByText(state, { exact: true }).waitFor();
     await page.getByText('计划日 2026-12-20', { exact: false }).first().waitFor();
     assert.match(await page.locator('section').filter({ has: page.getByText('最后尝试', { exact: false }) }).first().innerText(), /2026-12-21/);
+    const run = page.locator('li').filter({ has: page.getByRole('heading', { name: /Elon Musk/ }) }).first();
+    await run.getByText('查看运行和候选明细').click();
+    await run.getByRole('button', { name: '下一页候选' }).click();
+    await run.getByRole('link', { name: '翻页才可见的候选' }).waitFor();
+    await run.getByRole('button', { name: '重新核验', exact: true }).click();
+    const queued = run.getByRole('button', { name: '今日已安排核验' });
+    await queued.waitFor();
+    assert.equal(await queued.isDisabled(), true);
+    assert.equal(rechecks, 1);
     const oldRequest = page.waitForRequest(req => req.url().includes(lateDay));
     await date.fill(lateDay);
     await oldRequest;

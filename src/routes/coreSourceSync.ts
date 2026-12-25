@@ -6,7 +6,7 @@ import { requireAdmin } from '../middleware/auth.ts';
 import type { CoreQueueStatus, CoreSourceAvailability } from '../types/coreSourceSync.ts';
 
 export type CoreSourceSyncAdminRepo = Pick<CoreSourceSyncRepository,
-  'ensureReady' | 'listSources' | 'updateSource' | 'listRunLogs' | 'scheduleRetry' | 'scheduleRecheck'>;
+  'ensureReady' | 'listSources' | 'updateSource' | 'listRunLogs' | 'listCandidates' | 'scheduleRetry' | 'scheduleRecheck'>;
 const sourceId = z.string().regex(/^(?:x|youtube)-[a-z0-9-]{1,60}$/);
 const rowId = z.uuid();
 const patch = z.strictObject({
@@ -14,8 +14,8 @@ const patch = z.strictObject({
   binding: z.strictObject({ platformId: z.string().min(1).max(24), handle: z.string().regex(/^@[A-Za-z0-9_]{1,15}$/).nullable(),
     leaderId: rowId.nullable(), confirmed: z.literal(true) }).optional(),
 }).refine(value => value.state !== undefined || value.binding !== undefined);
-const logs = z.strictObject({ date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine(value => !!validPublicationDay(value)),
-  page: z.string().regex(/^[1-9]\d{0,2}$/).transform(Number).optional() });
+const pageQuery = z.string().regex(/^[1-9]\d{0,2}$/).transform(Number).optional();
+const logs = z.strictObject({ date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine(value => !value.startsWith('0000') && !!validPublicationDay(value)), page: pageQuery });
 const unavailable = (res: express.Response) => res.status(503).json({ error: '定向采集暂不可用，请稍后重试。' });
 const conflicts = {
   unverified: '请先确认账号或频道归属、绑定信息及平台访问权限。',
@@ -39,6 +39,16 @@ export function createCoreSourceSyncAdminRouter(repo: CoreSourceSyncAdminRepo, w
     if (!parsed.success) return res.status(400).json({ error: '请输入有效的北京时间日期和页码。' });
     try { await repo.ensureReady(); return res.json(await repo.listRunLogs(parsed.data.date, parsed.data.page ?? 1)); }
     catch { return unavailable(res); }
+  });
+  router.get('/runs/:id/candidates', async (req, res) => {
+    const id = rowId.safeParse(req.params.id);
+    const query = z.strictObject({ page: pageQuery }).safeParse(req.query);
+    if (!id.success || !query.success) return res.status(400).json({ error: '候选列表参数无效。' });
+    try {
+      await repo.ensureReady();
+      const result = await repo.listCandidates(id.data, query.data.page ?? 1);
+      return result ? res.json(result) : res.status(404).json({ error: '未找到该记录。' });
+    } catch { return unavailable(res); }
   });
   router.patch('/sources/:id', async (req, res) => {
     const id = sourceId.safeParse(req.params.id);
