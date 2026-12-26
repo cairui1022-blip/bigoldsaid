@@ -1,16 +1,17 @@
 import { useEffect, useState } from 'react';
 import { Clock, RefreshCw } from 'lucide-react';
 import { apiGet } from '../lib/api.ts';
-import { publicationDate } from '../lib/publicationWindow.ts';
+import { summarizeCrawlLogDay, topicAttemptAnomaly } from '../lib/crawlLogDay.ts';
 import { topicCoverageLabel, topicFailureLabel, topicSourceLabel, topicSyncLabel, topicTime } from '../lib/topicWatchLabels.ts';
 import { TOPIC_OPS_PAGE_SIZE } from '../lib/topicWatchPolicy.ts';
 import type { TopicFailureReason, TopicOpsAttempt, TopicOpsPage, TopicOpsStats } from '../types/topicWatch.ts';
+import { CrawlLogOverview } from './CrawlLogOverview.tsx';
 
 const controls = 'h-9 rounded-md border border-slate-200 px-3 text-xs text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800';
 const brief = 'text-xs text-slate-600 dark:text-slate-400';
 
-function Attempt({ item }: { item: TopicOpsAttempt }) {
-  return <details className="px-4 py-3 sm:px-5">
+function Attempt({ item, id }: { item: TopicOpsAttempt; id: string }) {
+  return <details id={id} className="scroll-mt-20 px-4 py-3 sm:px-5">
     <summary className="cursor-pointer">
       <span className="text-sm font-medium">{topicSyncLabel[item.status]}</span>{' '}
       <time className={brief} dateTime={item.startedAt}>{topicTime(item.startedAt)} 开始</time>
@@ -72,31 +73,18 @@ function OpsStatsPanel({ item, liveDay }: { item: TopicOpsStats; liveDay: boolea
   </section>;
 }
 
-export function TopicWatchRunLog() {
-  const [today, setToday] = useState(() => publicationDate(new Date()));
-  const [picked, setPicked] = useState<string | null>(null);
+export function TopicWatchRunLog({ date, today }: { date: string; today: string }) {
   const [page, setPage] = useState(1);
   const [refresh, setRefresh] = useState(0);
   const [settledKey, setSettledKey] = useState<string>();
   const [loaded, setLoaded] = useState<{ key: string; data?: TopicOpsPage; error?: string }>();
   const [health, setHealth] = useState<{ key: string; data?: TopicOpsStats; error?: boolean }>();
-  const date = picked ?? today;
   const key = `${date}/${page}`;
   const requestKey = `${key}/${refresh}`;
   const healthKey = date;
   const current = loaded?.key === key ? loaded : undefined;
   const currentHealth = health?.key === healthKey ? health : undefined;
   const checking = settledKey !== requestKey;
-
-  useEffect(() => {
-    const updateDay = () => {
-      const actual = publicationDate(new Date());
-      if (today !== actual) { setToday(actual); if (!picked) setPage(1); }
-    };
-    const timer = window.setInterval(updateDay, 30_000);
-    document.addEventListener('visibilitychange', updateDay);
-    return () => { window.clearInterval(timer); document.removeEventListener('visibilitychange', updateDay); };
-  }, [picked, today]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -127,8 +115,11 @@ export function TopicWatchRunLog() {
     return () => { controller.abort(); window.clearInterval(timer); };
   }, [date, healthKey, key, page, requestKey, today]);
 
-  const selectDate = (value: string) => { setPicked(!value || value === today ? null : value); setPage(1); };
   const data = current?.data;
+  const items = data?.items ?? [];
+  const firstAnomaly = items.findIndex(topicAttemptAnomaly);
+  const pageOverview = summarizeCrawlLogDay(items, TOPIC_OPS_PAGE_SIZE,
+    item => ({ discovered: item.discovered, output: item.inserted, anomaly: topicAttemptAnomaly(item) }));
   const verificationAttempts = currentHealth?.error ? undefined : currentHealth?.data?.attempts;
   const emptyMessage = data?.total ? '当前页没有更多记录。'
     : data?.attempts ? '该日没有可展示的运行明细。'
@@ -136,27 +127,26 @@ export function TopicWatchRunLog() {
     : current?.error ? '上次成功加载时没有检索或总结记录。'
     : verificationAttempts === undefined ? '该日没有检索或总结记录，原文核验情况尚未确认。'
     : verificationAttempts > 0 ? '该日未启动检索或总结，原文核验记录见上方。' : '该日未运行话题采集。';
-  return <section aria-labelledby="daily-crawl-log-heading" className="overflow-hidden rounded-lg border border-slate-200 bg-white dark:border-slate-800 dark:bg-[#11141B]">
+  return <div className="overflow-hidden rounded-lg border border-slate-200 bg-white dark:border-slate-800 dark:bg-[#11141B]">
     <div className="flex flex-wrap items-end justify-between gap-3 border-b border-slate-200 px-4 py-4 sm:px-5 dark:border-slate-800">
       <div className="max-w-xl">
-        <h2 id="daily-crawl-log-heading" className="flex items-center gap-2 text-sm font-semibold"><Clock aria-hidden="true" className="size-4 text-slate-500" />每日抓取同步日志</h2>
+        <h3 className="flex items-center gap-2 text-sm font-semibold"><Clock aria-hidden="true" className="size-4 text-slate-500" />话题任务运行明细</h3>
         <p className={`mt-1 leading-relaxed ${brief}`}>检索与总结按实际开始日期（北京时间）归档，原文核验按实际尝试日期统计。日志不展示用户或话题内容。</p>
       </div>
       <div className="flex flex-wrap items-end gap-2">
-        <label className={`grid gap-1 ${brief}`}>日志日期（北京时间）
-          <input type="date" value={date} max={today} onChange={e => selectDate(e.target.value)} className={`${controls} bg-white font-mono dark:bg-[#11141B] dark:[color-scheme:dark]`} />
-        </label>
-        {picked && <button type="button" className={controls} onClick={() => selectDate(today)}>回到今天</button>}
         <button type="button" onClick={() => setRefresh(n => n + 1)} className={`${controls} inline-flex items-center gap-1.5`}><RefreshCw aria-hidden="true" className="size-3.5" />刷新日志</button>
       </div>
     </div>
+    <CrawlLogOverview overview={data?.overview} pageOverview={pageOverview} page={page} settled={!!current}
+      onPage={setPage} countLabel={count => data?.overview ? `有明细 ${count} 次` : `运行 ${count} 次`}
+      outputLabel="已入池" firstAnomalyId={firstAnomaly >= 0 ? `topic-attempt-${firstAnomaly}` : undefined} />
     {currentHealth?.error && <p role="status" className="border-b border-slate-100 px-5 py-2 text-xs text-amber-700 dark:border-slate-800 dark:text-amber-400">原文核验指标暂不可用。{currentHealth.data ? '下方保留上次成功加载的指标。' : '可点击「刷新日志」重试。'}</p>}
     {currentHealth?.data && <OpsStatsPanel item={currentHealth.data} liveDay={date === today} />}
     {!current && <p role="status" className={`px-5 py-7 text-center ${brief}`}>正在读取话题日志…</p>}
     {current?.error && <div role="alert" className="px-5 py-3 text-xs text-rose-700 dark:text-rose-400"><p>{current.error} {data ? '当前显示上次成功加载的记录。' : '请点击「刷新日志」重试。'}</p></div>}
     {!!data && <>
       {data.attempts > data.total && <p className={`border-b border-slate-100 px-5 py-3 dark:border-slate-800 ${brief}`}>该日共运行 {data.attempts} 次，其中 {data.attempts - data.total} 次仅保留匿名计数。</p>}
-      {data.items.length ? <div className="divide-y divide-slate-100 dark:divide-slate-800">{data.items.map((item, index) => <Attempt key={`${item.startedAt}/${index}`} item={item} />)}</div>
+      {items.length ? <div className="divide-y divide-slate-100 dark:divide-slate-800">{items.map((item, index) => <Attempt key={`${item.startedAt}/${index}`} id={`topic-attempt-${index}`} item={item} />)}</div>
         : <p role={checking && !data.total && !data.attempts ? 'status' : undefined} className={`px-5 py-7 text-center ${brief}`}>{emptyMessage}</p>}
     </>}
     {(page > 1 || (data?.total ?? 0) > TOPIC_OPS_PAGE_SIZE) && <nav aria-label="话题日志分页" className={`flex flex-wrap items-center justify-end gap-3 border-t border-slate-200 px-5 py-3 dark:border-slate-800 ${brief}`}>
@@ -164,5 +154,5 @@ export function TopicWatchRunLog() {
       <span>第 {page} 页</span>
       <button type="button" disabled={!data || page * TOPIC_OPS_PAGE_SIZE >= data.total} className={controls} onClick={() => setPage(n => n + 1)}>下一页</button>
     </nav>}
-  </section>;
+  </div>;
 }

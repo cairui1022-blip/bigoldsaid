@@ -206,6 +206,28 @@ test('admin binding, history and manual retries retain a single original Beijing
   assert.equal((await repo.listRunLogs('2026-12-25', 1)).total, 1);
 }));
 
+test('core run overview locates an off-page failure while counting publications independently', { skip: !url }, () => withRepo(async (pool, repo) => {
+  await pool.query(`INSERT INTO core_sync_sources(id,platform,name)
+    SELECT 'fixture-' || lpad(n::text,2,'0'),'x','Fixture' FROM generate_series(1,21) n`);
+  await pool.query(`INSERT INTO core_sync_runs(source_id,scheduled_day,status,discovered)
+    SELECT id,'2026-12-25',CASE WHEN id='fixture-21' THEN 'partial' ELSE 'no_updates' END,
+      CASE WHEN id='fixture-21' THEN 2 ELSE 0 END FROM core_sync_sources WHERE id LIKE 'fixture-%'`);
+  await pool.query(`INSERT INTO core_sync_candidates(source_id,run_id,platform,content_id,author_platform_id,source_url,
+    uploaded_at,title,body,discovered_at,state,published_count)
+    SELECT source_id,id,'x','50','42','https://x.com/i/status/50',now(),'Fixture','Fixture',now(),'published',1
+    FROM core_sync_runs WHERE source_id='fixture-21'`);
+  const [first, second, empty] = await Promise.all([
+    repo.listRunLogs('2026-12-25', 1), repo.listRunLogs('2026-12-25', 2), repo.listRunLogs('2026-12-26', 1),
+  ]);
+  assert.equal(first.items.length, 20);
+  assert.ok(first.items.every(run => run.status === 'no_updates'));
+  assert.equal(second.items[0].status, 'partial');
+  assert.equal(second.items[0].published, 1);
+  assert.deepEqual(first.overview, { count: 21, anomalies: 1, discovered: 2, output: 1, firstAnomalyPage: 2 });
+  assert.deepEqual(second.overview, first.overview);
+  assert.deepEqual(empty.overview, { count: 0, anomalies: 0, discovered: 0, output: 0, firstAnomalyPage: null });
+}));
+
 test('interrupted leases stop after four automatic attempts; manual verification cannot bypass a provider hold', { skip: !url }, () => withRepo(async (pool, repo) => {
   await enable(pool);
   await repo.enqueueDay('2026-12-25', ['x']);

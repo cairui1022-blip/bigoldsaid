@@ -364,6 +364,7 @@ export function createHarness(options: HarnessOptions = {}) {
     'lib/topicWatchText.ts',
     'lib/autoCrawlVerify.ts',
     'lib/autoCrawlPolicy.ts',
+    'lib/crawlLogDay.ts',
     'lib/crawlPublication.ts',
     'lib/autoCrawler.ts',
   ]);

@@ -25,7 +25,7 @@ import {
 import { matchesLeaderQuery } from '../lib/leaderSearch.ts';
 import { localizeDomain, useLanguage } from '../context/LanguageContext.tsx';
 import { useResearchWorkspace } from '../context/ResearchWorkspaceContext.tsx';
-import type { LeaderRecord, ViewpointRecord } from '../types/research.ts';
+import type { LeaderRecord, PlatformType, ViewpointRecord } from '../types/research.ts';
 import { LeaderAvatar } from './LeaderAvatar.tsx';
 import { ViewpointEvidenceStatus } from './ViewpointEvidenceStatus.tsx';
 import { publicationDate } from '../lib/publicationWindow.ts';
@@ -297,9 +297,8 @@ export function PulseFeedView({
   }, [viewpoints, dateBasis]);
 
   return (
-    <div className="space-y-5">
-      {/* Clean Single-Row Header */}
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-5 border-b border-slate-200 dark:border-slate-800">
+    <div className="space-y-3 sm:space-y-5">
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2 pb-2 sm:gap-4 sm:pb-5 border-b border-slate-200 dark:border-slate-800">
         <div className="space-y-1 max-w-2xl">
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
             <h1 className="text-xl font-semibold tracking-tight text-slate-900 dark:text-slate-50 [text-wrap:balance]">
@@ -319,7 +318,7 @@ export function PulseFeedView({
               {t('今日 3 分钟早报', 'Daily 3-Minute Briefing')}
             </button>
           </div>
-          <p className="text-sm text-slate-500 dark:text-slate-400">
+          <p className="hidden sm:block text-sm text-slate-500 dark:text-slate-400">
             {dateBasis === 'recorded'
               ? t(
                   '按入库时间查看最新补充的观点，原始发言与刊载日期保留在每条底部。',
@@ -330,7 +329,7 @@ export function PulseFeedView({
                   'Browse public statements, forecasts, and papers. Check each original source and track forecasts by deadline.'
                 )}
           </p>
-          <button type="button" onClick={onOpenForecastTimeline} className="text-xs font-medium text-blue-700 hover:underline dark:text-blue-400">
+          <button type="button" onClick={onOpenForecastTimeline} className="hidden sm:inline text-xs font-medium text-blue-700 hover:underline dark:text-blue-400">
             {t('查看预测时间线', 'View Forecast Timeline')}
           </button>
         </div>
@@ -372,7 +371,7 @@ export function PulseFeedView({
       </div>
 
       {/* Unified Compact Toolbar + Collapsible Advanced Filters */}
-      <div className="space-y-3">
+      <div className="space-y-2 sm:space-y-3">
         <div
           className="inline-flex items-center rounded-md border border-slate-200 bg-slate-100 p-0.5 dark:border-slate-800 dark:bg-slate-900"
           role="group"
@@ -397,9 +396,9 @@ export function PulseFeedView({
             </button>
           ))}
         </div>
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2 sm:gap-2.5">
           {/* Primary Search */}
-          <div className="relative flex-1 min-w-[220px]">
+          <div className="relative flex-1 min-w-0 sm:min-w-[220px]">
             <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               ref={searchInputRef}
@@ -431,7 +430,8 @@ export function PulseFeedView({
             )}
           </div>
 
-          {/* Domain Select (replaces noisy 12-button scrolling strip) */}
+          <div className={`${advancedOpen ? 'order-last flex w-full flex-wrap items-center gap-2' : 'hidden'} sm:contents`}>
+          {/* Additional quick filters live behind the filter control on narrow screens. */}
           <select
             value={domain}
             onChange={(e) => {
@@ -502,6 +502,7 @@ export function PulseFeedView({
               </span>
             )}
           </button>
+          </div>
 
           {/* Advanced Filter Drawer Toggle */}
           <button
@@ -683,13 +684,26 @@ export function PulseFeedView({
                 </button>
               )}
             </div>
+            <button type="button" className="text-sm font-medium text-blue-700 underline dark:text-blue-400" onClick={() => {
+              setAdvancedOpen(false);
+              setLeaderDropdownOpen(false);
+              window.requestAnimationFrame(() => {
+                resultStartRef.current?.focus({ preventScroll: true });
+                resultStartRef.current?.scrollIntoView({ block: 'start' });
+              });
+            }}>{t('查看结果', 'View results')}</button>
           </div>
         )}
 
-        {/* Quiet inline active-filter summary when advanced drawer is closed */}
-        {!advancedOpen && advancedFilterCount > 0 && (
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
+        {/* Keep the selected context next to the list, including collapsed mobile filters. */}
+        {!advancedOpen && hasAnyActiveFilter && (
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600 dark:text-slate-400 [overflow-wrap:anywhere]">
             <span>{t('已生效筛选：', 'Active filters:')}</span>
+            {dateBasis === 'recorded' && <span>{t('按入库日期', 'By recorded date')}</span>}
+            {platformFilter !== 'all' && <span>{PLATFORM_LABELS[platformFilter as PlatformType]}</span>}
+            {domain !== 'all' && <span>{localizeDomain(domain, lang)}</span>}
+            {watchlistOnly && <span>{t('仅看关注', 'Watchlist')}</span>}
+            {search.trim() && <span>{t('关键词：', 'Keyword: ')}{search.trim()}</span>}
             {day && <span className="font-mono">{t(`日期 ${day}`, `Date ${day}`)}</span>}
             {viewpointType !== 'all' && (
               <span>
@@ -833,7 +847,7 @@ export function PulseFeedView({
                     return (
                       <article
                         key={vp.id}
-                        className="px-5 py-4 hover:bg-slate-50/50 dark:hover:bg-slate-900/35 transition-colors space-y-2.5"
+                        className="px-3 py-3 sm:px-5 sm:py-4 hover:bg-slate-50/50 dark:hover:bg-slate-900/35 transition-colors space-y-2 sm:space-y-2.5"
                       >
                         {/* Tier 1: Strictly 4 high-signal essentials */}
                         <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-xs">
@@ -916,14 +930,7 @@ export function PulseFeedView({
                                 {ts ? ` ${ts}` : ''}
                               </span>
                             )}
-                            {dateBasis === 'recorded' && (
-                              <>
-                                <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">
-                                  ·
-                                </span>
-                                <ViewpointDates viewpoint={vp} showRecorded={false} />
-                              </>
-                            )}
+                            <ViewpointDates viewpoint={vp} showRecorded={dateBasis === 'recorded'} />
                             <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">
                               ·
                             </span>
@@ -939,6 +946,9 @@ export function PulseFeedView({
                               <FileSearch className="w-3.5 h-3.5" />
                               {t('原声溯源', 'Evidence')}
                             </button>
+                            <details className="text-slate-600 dark:text-slate-400">
+                              <summary className="cursor-pointer whitespace-nowrap rounded focus-visible:outline-2 focus-visible:outline-blue-600">{t('更多操作', 'More actions')}</summary>
+                              <div className="flex flex-wrap items-center gap-3 pt-2">
                             <button
                               type="button"
                               onClick={() =>
@@ -978,6 +988,8 @@ export function PulseFeedView({
                               <Scale className="w-3.5 h-3.5" />
                               PK
                             </button>
+                              </div>
+                            </details>
                           </div>
                         </div>
                       </article>

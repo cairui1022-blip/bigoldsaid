@@ -18,7 +18,7 @@ test('admin distinguishes no run, zero, partial and failed; old date responses c
   const user = { uid: 'fixture-admin', email: null, phone: null, name: '管理员', role: 'admin' };
   const source = (id, name) => ({ id, name, platform: 'x', platformId: '42', leaderId: null, handle: '@fixture', state: 'enabled', verified: true });
   const sources = [source('x-partial','Elon Musk'),source('x-zero','Sam Altman'),source('x-fail','Elad Gil'),source('x-not-started','Demis Hassabis')];
-  const day = '2026-12-20', lateDay = '2026-12-19', newest = '2026-12-18';
+  const day = '2026-12-20', lateDay = '2026-12-19', newest = '2026-12-18', crossDay = '2026-12-17';
   const makeRun = (sourceId, status) => ({ id: sourceId, sourceId, day, status, failure: null, startedAt: '2026-12-20T00:15:00Z', endedAt: null,
     lastAttemptAt: '2026-12-21T01:15:00Z', nextAt: null, attempt: 2, discovered: status === 'partial' ? 26 : 0, duplicates: 0, published: 0, missing: 0, manualDay: null, candidates: [], attempts: [] });
   const todayBeacon = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', dateStyle: 'short' }).format(new Date());
@@ -49,7 +49,11 @@ test('admin distinguishes no run, zero, partial and failed; old date responses c
       return route.fulfill({ json: { status: 'queued' } });
     }
     if (url.pathname === '/api/admin/core-source-sync/logs') {
-      const date = url.searchParams.get('date');
+      const date = url.searchParams.get('date'), page = Number(url.searchParams.get('page'));
+      if (date === crossDay) return route.fulfill({ json: { page, total: 21,
+        items: [page === 1 ? makeRun('x-zero', 'no_updates') : makeRun('x-fail', 'failed')],
+        overview: { count: 21, anomalies: 1, discovered: 2, output: 1, firstAnomalyPage: 2 },
+      } });
       if (date === lateDay) { await late.promise; return route.fulfill({ json: { page: 1, items: [makeRun('x-fail', 'failed')], total: 1 } }).catch(() => {}); }
       const items = date === day ? [makeRun('x-partial','partial'),makeRun('x-zero','no_updates'),makeRun('x-fail','failed')]
         : date === todayBeacon ? [{ ...makeRun('x-partial', 'partial'), day: todayBeacon, published: Number(published) }] : [];
@@ -69,7 +73,9 @@ test('admin distinguishes no run, zero, partial and failed; old date responses c
     await page.getByText('计划日 2026-12-20', { exact: false }).first().waitFor();
     assert.match(await page.locator('section').filter({ has: page.getByText('最后尝试', { exact: false }) }).first().innerText(), /2026-12-21/);
     const run = page.locator('li').filter({ has: page.getByRole('heading', { name: /Elon Musk/ }) }).first();
-    await run.getByText('查看运行和候选明细').click();
+    const overview = page.getByRole('group', { name: '当页运行概览' });
+    await overview.getByText('异常 2 次', { exact: true }).waitFor();
+    await overview.getByRole('button', { name: '查看首个异常' }).click();
     await run.getByRole('button', { name: '下一页候选' }).click();
     await run.getByRole('link', { name: '翻页才可见的候选' }).waitFor();
     await run.getByRole('button', { name: '重新核验', exact: true }).click();
@@ -93,6 +99,12 @@ test('admin distinguishes no run, zero, partial and failed; old date responses c
     await page.clock.runFor(15_000);
     await run.getByRole('button', { name: '查看观点', exact: true }).waitFor({ timeout: 2500 });
     assert.equal(await run.getByText('第 2 页 · 共 26 条', { exact: true }).count(), 1);
+    await date.fill(crossDay);
+    const daily = page.getByRole('group', { name: '当日运行概览' });
+    await daily.getByText('任务 21 条', { exact: true }).waitFor();
+    await daily.getByText('异常 1 次', { exact: true }).waitFor();
+    await daily.getByRole('button', { name: '查看首个异常' }).click();
+    await page.locator('details#core-run-x-fail[open]').waitFor({ state: 'visible' });
     assert.deepEqual(errors, []);
   } finally { late.resolve(); await page.close(); }
 });

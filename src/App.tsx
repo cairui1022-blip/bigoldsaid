@@ -577,7 +577,7 @@ function WorkspaceShell({
       {/* Main Content Area */}
       <div className="flex-1 min-w-0 flex flex-col">
         {/* Contextual 3-Zone Top Bar */}
-        <header className="h-14 px-4 sm:px-8 border-b border-slate-200 dark:border-slate-800 bg-white/90 dark:bg-[#0E1117]/90 backdrop-blur-xs sticky top-0 z-20 flex items-center justify-between gap-6">
+        <header className="h-14 px-4 sm:px-8 border-b border-slate-200 dark:border-slate-800 bg-white/90 dark:bg-[#0E1117]/90 backdrop-blur-xs sticky top-0 z-20 flex items-center justify-between gap-2 sm:gap-6">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -593,7 +593,7 @@ function WorkspaceShell({
               <Menu className="w-4 h-4" />
             </button>
 
-            <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 min-w-0">
+            <div className="hidden lg:flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 min-w-0">
               <span className="font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
                 {currentTabLabel}
               </span>
@@ -608,7 +608,17 @@ function WorkspaceShell({
             </div>
           </div>
 
-          <div className="hidden md:flex items-center gap-2 text-xs font-mono tabular-nums text-slate-400 dark:text-slate-500 whitespace-nowrap">
+          <nav aria-label={t('移动端主导航', 'Mobile workspace navigation')} className="mr-auto flex items-center gap-1 lg:hidden">
+            {(['pulse', 'topics'] as const).map(tab => (
+              <button key={tab} type="button" aria-current={activeTab === tab ? 'page' : undefined}
+                onClick={() => { navigateTab(tab); setSelectedLeaderId(null); }}
+                className="min-h-10 whitespace-nowrap rounded-md px-2.5 text-sm font-medium text-slate-600 aria-[current=page]:bg-slate-100 aria-[current=page]:text-slate-900 focus-visible:outline-2 focus-visible:outline-blue-600 dark:text-slate-300 dark:aria-[current=page]:bg-slate-800 dark:aria-[current=page]:text-white">
+                {tab === 'pulse' ? t('异动流', 'Pulse') : t('话题追踪', 'Topic Watch')}
+              </button>
+            ))}
+          </nav>
+
+          <div className="hidden lg:flex items-center gap-2 text-xs font-mono tabular-nums text-slate-400 dark:text-slate-500 whitespace-nowrap">
             <span>
               {leaders.length} {t('位大佬', 'Leaders')}
             </span>
@@ -629,7 +639,7 @@ function WorkspaceShell({
             </button>
             <button
               onClick={() => handleStartPk()}
-              className="px-3.5 py-1.5 text-xs font-medium rounded-md bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 hover:opacity-90 transition-opacity whitespace-nowrap shrink-0"
+              className="hidden lg:inline-flex px-3.5 py-1.5 text-xs font-medium rounded-md bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 hover:opacity-90 transition-opacity whitespace-nowrap shrink-0"
             >
               {t('双人 PK 对比', 'Dual PK')}
             </button>

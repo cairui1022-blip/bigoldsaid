@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import type { TopicAnalysisEvidence, TopicAnalysisInput, TopicCandidate, TopicCandidateCompletion, TopicCandidateState, TopicCandidateWork, TopicConfig, TopicCoverageStatus, TopicDailyAnalysis, TopicDayResponse, TopicEntryCard, TopicEntryRef, TopicEvidence, TopicFailureReason, TopicFeedPage, TopicFeedQuery, TopicInput, TopicOpsAttempt, TopicOpsPage, TopicOpsStats, TopicPatch, TopicPerspectivePlan, TopicPerspectiveRange, TopicQueuedCandidate, TopicSourceCheckpoint, TopicSourceKind, TopicSourceResult, TopicSubscription, TopicSyncRun, TopicSyncSummary, TopicTrigger, TopicWork } from '../types/topicWatch.ts';
+import { summarizeCrawlLogDay, topicAttemptAnomaly } from '../lib/crawlLogDay.ts';
 import { beijingDayBounds, publicationDate } from '../lib/publicationWindow.ts';
 import { activateUnavailableTopicSources, applyTopicCandidateOutcome, optionalTopicKinds, planTopicWindow, REQUIRED_TOPIC_KINDS, scheduledTopicDayReady, shiftTopicDay, summarizeTopicCoverage, TOPIC_ANALYSIS_ATTEMPTS, TOPIC_CANDIDATE_ATTEMPTS, TOPIC_CANDIDATE_RETRY_MS, TOPIC_DAILY_BUDGET, TOPIC_LEASE_MS, TOPIC_OPS_PAGE_SIZE, TOPIC_RETRY_MS, TOPIC_SOURCE_KINDS, topicSyncProgressState } from '../lib/topicWatchPolicy.ts';
 import { foldTopicText } from '../lib/topicWatchText.ts';
@@ -196,32 +197,34 @@ export class TopicWatchRepository {
     const { start, end } = beijingDayBounds(day);
     const { rows } = await this.pool.query<{
       started_at: Date | null; finished_at: Date | null; status: TopicOpsAttempt['status'];
-      coverage: TopicSourceCheckpoint[] | null; total: number; attempts: number;
+      coverage: TopicSourceCheckpoint[] | null; attempts: number;
     }>(`
       WITH daily AS (
         SELECT a.id, a.started_at, a.finished_at, a.status, a.coverage, r.lease_until
         FROM topic_watch_attempts a JOIN topic_watch_runs r ON r.id=a.run_id
         WHERE a.started_at >= $1 AND a.started_at < $2
-      ), selected AS (
-        SELECT * FROM daily ORDER BY started_at DESC, id DESC LIMIT $3 OFFSET $4
       )
-      SELECT s.started_at, s.coverage, counts.total, greatest(coalesce(u.attempts,0),counts.total) AS attempts,
+      SELECT s.started_at, s.coverage, coalesce(u.attempts,0) AS attempts,
         CASE WHEN s.status='running' AND s.lease_until<=statement_timestamp() THEN 'cancelled' ELSE s.status END AS status,
         CASE WHEN s.status='running' AND s.lease_until<=statement_timestamp() THEN s.lease_until ELSE s.finished_at END AS finished_at
-      FROM (SELECT count(*)::int AS total FROM daily) counts
-      LEFT JOIN topic_watch_daily_usage u ON u.day=$5
-      LEFT JOIN selected s ON true
+      FROM (SELECT $3::text AS day) d
+      LEFT JOIN topic_watch_daily_usage u ON u.day=d.day
+      LEFT JOIN daily s ON true
       ORDER BY s.started_at DESC, s.id DESC
-    `, [start, end, TOPIC_OPS_PAGE_SIZE, (page - 1) * TOPIC_OPS_PAGE_SIZE, day]);
-    const items: TopicOpsAttempt[] = [];
+    `, [start, end, day]);
+    const dailyItems: TopicOpsAttempt[] = [];
     for (const row of rows) {
       if (!row.started_at) continue;
-      items.push({ startedAt: row.started_at.toISOString(), finishedAt: row.finished_at?.toISOString() ?? null,
+      dailyItems.push({ startedAt: row.started_at.toISOString(), finishedAt: row.finished_at?.toISOString() ?? null,
         status: opsStatuses.has(row.status) ? row.status : 'cancelled',
         ...readOpsCoverage(Array.isArray(row.coverage) ? row.coverage : []),
       });
     }
-    return { day, page, total: rows[0].total, attempts: rows[0].attempts, items };
+    const total = dailyItems.length;
+    const offset = (page - 1) * TOPIC_OPS_PAGE_SIZE;
+    const overview = summarizeCrawlLogDay(dailyItems, TOPIC_OPS_PAGE_SIZE,
+      item => ({ discovered: item.discovered, output: item.inserted, anomaly: topicAttemptAnomaly(item) }));
+    return { day, page, total, attempts: Math.max(total, rows[0].attempts), overview, items: dailyItems.slice(offset, offset + TOPIC_OPS_PAGE_SIZE) };
   }
 
   async getTopicOpsStats(day: string): Promise<TopicOpsStats> {

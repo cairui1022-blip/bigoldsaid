@@ -1,4 +1,5 @@
 import { and, asc, desc, eq, gte, inArray, isNotNull, lt, or } from 'drizzle-orm';
+import { peopleRunAnomaly, summarizeCrawlLogDay } from './crawlLogDay.ts';
 import { autoCrawlConfigLock, db, sourceIngestionLock, tryAcquireAutoCrawlWorker } from '../db/index.ts';
 import {
   autoCrawlCandidates,
@@ -1098,11 +1099,18 @@ export async function getAutoCrawlRunLogs(date = publicationDate(new Date()), pa
   await ensureDatabaseSeeded();
   const { start, end } = beijingDayBounds(date);
   const pageSize = 15;
-  const rows = await db.select().from(autoCrawlRuns).where(and(
-    gte(autoCrawlRuns.startedAt, start), lt(autoCrawlRuns.startedAt, end),
-  )).orderBy(desc(autoCrawlRuns.startedAt), desc(autoCrawlRuns.id))
-    .limit(pageSize + 1).offset((page - 1) * pageSize);
-  const displayed = rows.slice(0, pageSize);
+  const todayRuns = and(gte(autoCrawlRuns.startedAt, start), lt(autoCrawlRuns.startedAt, end));
+  const ordering = [desc(autoCrawlRuns.startedAt), desc(autoCrawlRuns.id)];
+  const { displayed, overview } = await db.transaction(async tx => {
+    const metrics = await tx.select({ status: autoCrawlRuns.status, leadersFailed: autoCrawlRuns.leadersFailed,
+      errorMessage: autoCrawlRuns.errorMessage, itemsDiscovered: autoCrawlRuns.itemsDiscovered, itemsPublished: autoCrawlRuns.itemsPublished,
+    }).from(autoCrawlRuns).where(todayRuns).orderBy(...ordering);
+    const displayed = await tx.select().from(autoCrawlRuns).where(todayRuns).orderBy(...ordering)
+      .limit(pageSize).offset((page - 1) * pageSize);
+    const overview = summarizeCrawlLogDay(metrics, pageSize,
+      run => ({ discovered: run.itemsDiscovered, output: run.itemsPublished, anomaly: peopleRunAnomaly(run) }));
+    return { displayed, overview };
+  }, { isolationLevel: 'repeatable read', accessMode: 'read only' });
   const previousIds = [...new Set(displayed.flatMap(run => run.retryOfRunId ? [run.retryOfRunId] : []))];
   const [previousRuns, publicationAudit] = await Promise.all([
     previousIds.length ? db.select({ id: autoCrawlRuns.id, startedAt: autoCrawlRuns.startedAt })
@@ -1111,7 +1119,7 @@ export async function getAutoCrawlRunLogs(date = publicationDate(new Date()), pa
   ]);
   const previousDates = new Map(previousRuns.map(run => [run.id, publicationDate(run.startedAt)]));
   return {
-    date, page, hasNext: rows.length > pageSize,
+    date, page, hasNext: page * pageSize < overview.count, overview,
     runs: displayed.map(row => {
       const audit = publicationAudit.get(row.id);
       return {

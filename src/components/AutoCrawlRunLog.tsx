@@ -2,7 +2,9 @@ import React, { useEffect, useState } from 'react';
 import { ChevronDown, Clock, RefreshCw } from 'lucide-react';
 import type { AutoCrawlLeaderLog, AutoCrawlTarget } from '../db/schema.ts';
 import { apiGet } from '../lib/api.ts';
+import { peopleRunAnomaly, summarizeCrawlLogDay, type CrawlLogDayOverview } from '../lib/crawlLogDay.ts';
 import { publicationDate } from '../lib/publicationWindow.ts';
+import { CrawlLogOverview } from './CrawlLogOverview.tsx';
 
 export interface AutoCrawlRunRecord {
   id: string;
@@ -32,6 +34,7 @@ interface RunPage {
   page: number;
   hasNext: boolean;
   runs: AutoCrawlRunRecord[];
+  overview?: CrawlLogDayOverview;
 }
 
 export const HOLD_REASON_LABELS: Record<string, string> = {
@@ -82,7 +85,7 @@ function RunDetails({ run, onSelectDate }: { run: AutoCrawlRunRecord; onSelectDa
   const detailsById = new Map(run.details.map(detail => [detail.leaderId, detail]));
   const people = run.targets ?? run.details;
   return (
-    <details className="group">
+    <details id={`people-run-${run.id}`} className="group scroll-mt-20">
       <summary className="px-4 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-2 cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-900/40 list-none [&::-webkit-details-marker]:hidden">
         <span className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs">
           <ChevronDown aria-hidden="true" className="w-3.5 h-3.5 text-slate-400 transition-transform group-open:rotate-180" />
@@ -173,26 +176,14 @@ function RunDetails({ run, onSelectDate }: { run: AutoCrawlRunRecord; onSelectDa
   );
 }
 
-export function AutoCrawlRunLog({ activeRunDate, refreshVersion }: { activeRunDate: string | null; refreshVersion: number }) {
-  const [today, setToday] = useState(() => publicationDate(new Date()));
-  const [selectedDate, setSelectedDate] = useState<string | null>(null);
+export function AutoCrawlRunLog({ date, today, activeRunDate, refreshVersion, onSelectDate }: {
+  date: string; today: string; activeRunDate: string | null; refreshVersion: number; onSelectDate: (day: string) => void;
+}) {
   const [page, setPage] = useState(1);
   const [refresh, setRefresh] = useState(0);
   const [loaded, setLoaded] = useState<{ key: string; response?: RunPage; error?: string } | null>(null);
-  const date = selectedDate ?? today;
   const key = `${date}/${page}`;
   const current = loaded?.key === key ? loaded : null;
-
-  useEffect(() => {
-    const timer = window.setInterval(() => {
-      const actual = publicationDate(new Date());
-      if (actual !== today) {
-        setToday(actual);
-        if (!selectedDate) setPage(1);
-      }
-    }, 30_000);
-    return () => window.clearInterval(timer);
-  }, [selectedDate, today]);
 
   useEffect(() => {
     let currentRequest = true;
@@ -220,28 +211,23 @@ export function AutoCrawlRunLog({ activeRunDate, refreshVersion }: { activeRunDa
     };
   }, [activeRunDate, date, key, page, refresh, refreshVersion, today]);
 
-  const pickDate = (value: string) => {
-    setSelectedDate(!value || value === today ? null : value);
-    setPage(1);
-  };
+  const runs = current?.response?.runs ?? [];
+  const firstAnomaly = runs.find(peopleRunAnomaly);
+  const pageOverview = summarizeCrawlLogDay(runs, 15,
+    run => ({ discovered: run.itemsDiscovered, output: run.itemsPublished, anomaly: peopleRunAnomaly(run) }));
   const controls = 'h-9 px-3 rounded-md border border-slate-200 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50';
   return (
-    <section aria-labelledby="daily-crawl-log-heading" className="rounded-lg bg-white dark:bg-[#11141B] border border-slate-200 dark:border-slate-800 overflow-hidden">
+    <div className="rounded-lg bg-white dark:bg-[#11141B] border border-slate-200 dark:border-slate-800 overflow-hidden">
       <div className="px-4 sm:px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-end justify-between gap-3">
         <div className="max-w-xl">
-          <h2 id="daily-crawl-log-heading" className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
-            <Clock aria-hidden="true" className="w-4 h-4 text-slate-500" />每日抓取同步日志
-          </h2>
+          <h3 className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
+            <Clock aria-hidden="true" className="w-4 h-4 text-slate-500" />人物任务运行明细
+          </h3>
           <p className="mt-1 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
             按实际开始时间（北京时间）归档定时、手动与补跑记录。展开可查看人物和已尝试核验的信源；不代表逐平台巡检完成。
           </p>
         </div>
         <div className="flex flex-wrap items-end gap-2">
-          <label className="grid gap-1 text-xs text-slate-600 dark:text-slate-400">
-            日志日期（北京时间）
-            <input type="date" value={date} max={today} onChange={e => pickDate(e.target.value)} className={`${controls} bg-white dark:bg-[#11141B] font-mono`} />
-          </label>
-          {selectedDate && <button type="button" className={controls} onClick={() => pickDate(today)}>回到今天</button>}
           <button type="button" onClick={() => setRefresh(n => n + 1)} className={`${controls} inline-flex items-center gap-1.5`}>
             <RefreshCw aria-hidden="true" className="w-3.5 h-3.5" />刷新日志
           </button>
@@ -249,9 +235,11 @@ export function AutoCrawlRunLog({ activeRunDate, refreshVersion }: { activeRunDa
       </div>
       {!current && <p role="status" className="px-5 py-7 text-center text-xs text-slate-500">正在加载抓取日志…</p>}
       {current?.error && <p role="alert" className="px-5 py-3 text-xs text-rose-700 dark:text-rose-400">{current.error}{current.response ? ' 当前显示上次成功加载的记录。' : ' 请点击「刷新日志」重试。'}</p>}
-      {current?.response && (current.response.runs.length ? (
+      <CrawlLogOverview overview={current?.response?.overview} pageOverview={pageOverview} page={page} settled={!!current}
+        onPage={setPage} outputLabel="已发布" firstAnomalyId={firstAnomaly && `people-run-${firstAnomaly.id}`} />
+      {current?.response && (runs.length ? (
         <div className="divide-y divide-slate-100 dark:divide-slate-800">
-          {current.response.runs.map(run => <RunDetails key={run.id} run={run} onSelectDate={pickDate} />)}
+          {runs.map(run => <RunDetails key={run.id} run={run} onSelectDate={onSelectDate} />)}
         </div>
       ) : <p className="px-5 py-8 text-center text-xs text-slate-500 dark:text-slate-400">{page === 1 ? '该日没有抓取记录。' : '当前页没有更多记录。'}</p>)}
       {(page > 1 || current?.response?.hasNext) && (
@@ -261,6 +249,6 @@ export function AutoCrawlRunLog({ activeRunDate, refreshVersion }: { activeRunDa
           <button type="button" disabled={!current?.response?.hasNext} className={controls} onClick={() => setPage(n => n + 1)}>下一页</button>
         </nav>
       )}
-    </section>
+    </div>
   );
 }

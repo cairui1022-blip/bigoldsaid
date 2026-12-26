@@ -1,3 +1,4 @@
+import type { CrawlLogDayOverview } from '../lib/crawlLogDay.ts';
 import type { TopicHoldReason, TopicReadFailure } from '../lib/topicWatchEvidence.ts';
 
 export interface TopicInput {
@@ -132,6 +133,8 @@ export interface TopicOpsPage {
   total: number;
   /** Anonymous daily usage includes runs whose private details were erased. */
   attempts: number;
+  /** Only covers retained, anonymized detail rows; deleted attempts retain usage counts only. */
+  overview?: CrawlLogDayOverview;
   items: TopicOpsAttempt[];
 }
 

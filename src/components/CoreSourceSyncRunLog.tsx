@@ -1,9 +1,10 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { apiGet, apiPatch, apiPost } from '../lib/api.ts';
-import { publicationDate, validPublicationDay } from '../lib/publicationWindow.ts';
+import { summarizeCrawlLogDay } from '../lib/crawlLogDay.ts';
 import { publicCrawlCitationUrl } from '../lib/sourceEvidence.ts';
 import { CORE_RUN_CANDIDATE_PREVIEW, CORE_RUN_PAGE_SIZE, type CoreCandidatePage, type CoreRunLog, type CoreRunLogPage, type CoreSource, type CoreSourceAvailability, type CoreSourcePatch } from '../types/coreSourceSync.ts';
 import type { LeaderRecord, ViewpointRecord } from '../types/research.ts';
+import { CrawlLogOverview } from './CrawlLogOverview.tsx';
 
 const base = '/api/admin/core-source-sync';
 const control = 'rounded-md border border-slate-300 px-2.5 py-1.5 text-xs disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900';
@@ -49,6 +50,8 @@ function BindingForm({ source, leaders, busy, apply }: { source: CoreSource; lea
   </form>;
 }
 
+const runAnomaly = (run: CoreRunLog) => run.status === 'failed' || run.status === 'partial';
+
 function RunDetail({ run, source, today, availability, busy, version, action, open }: { run: CoreRunLog; source: CoreSource; today: string;
   availability: CoreSourceAvailability; busy: boolean; version: number; action: (path: string) => void; open: (id: string) => void }) {
   const [page, setPage] = useState(1);
@@ -65,7 +68,7 @@ function RunDetail({ run, source, today, availability, busy, version, action, op
     // A fresh summary snapshot also invalidates later candidate pages without resetting pagination.
   }, [page, run, key]);
   const candidates = page === 1 ? run.candidates : extra?.key === key ? extra.data?.items : undefined;
-  return <details className="mt-2 rounded-md border border-slate-200 p-2.5 dark:border-slate-800">
+  return <details id={`core-run-${run.id}`} className="mt-2 scroll-mt-20 rounded-md border border-slate-200 p-2.5 dark:border-slate-800">
     <summary className="cursor-pointer text-xs font-medium">查看运行和候选明细</summary>
     <div className={`mt-2 space-y-2 ${muted}`}>
       <p>首次开始 {time(run.startedAt)} · 结束 {time(run.endedAt)}</p>
@@ -104,9 +107,9 @@ function RunDetail({ run, source, today, availability, busy, version, action, op
   </details>;
 }
 
-export function CoreSourceSyncRunLog({ leaders, onSelectEvidence }: { leaders: LeaderRecord[]; onSelectEvidence: (view: ViewpointRecord) => void }) {
-  const [today, setToday] = useState(() => publicationDate(new Date()));
-  const [picked, setPicked] = useState<string | null>(null);
+export function CoreSourceSyncRunLog({ date, today, leaders, onSelectEvidence }: {
+  date: string; today: string; leaders: LeaderRecord[]; onSelectEvidence: (view: ViewpointRecord) => void;
+}) {
   const [page, setPage] = useState(1);
   const [version, setVersion] = useState(0);
   const [roster, setRoster] = useState<Roster>();
@@ -114,16 +117,8 @@ export function CoreSourceSyncRunLog({ leaders, onSelectEvidence }: { leaders: L
   const [logs, setLogs] = useState<Loaded>();
   const [working, setWorking] = useState(false);
   const [feedback, setFeedback] = useState<{ text: string; error?: boolean }>();
-  const date = picked ?? today;
   const key = `${date}/${page}`;
   const active = logs?.key === key ? logs : undefined;
-
-  useEffect(() => {
-    const check = () => { const day = publicationDate(new Date()); if (day !== today) { setToday(day); if (!picked) setPage(1); } };
-    const timer = window.setInterval(check, 30_000);
-    document.addEventListener('visibilitychange', check);
-    return () => { window.clearInterval(timer); document.removeEventListener('visibilitychange', check); };
-  }, [today, picked]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -154,16 +149,17 @@ export function CoreSourceSyncRunLog({ leaders, onSelectEvidence }: { leaders: L
     finally { setWorking(false); if (refresh) setVersion(n => n + 1); }
   }
   const showPage = active?.data;
-  const rows = new Map(showPage?.items.map(run => [run.sourceId, run]));
+  const pageRuns = showPage?.items ?? [];
+  const rows = new Map(pageRuns.map(run => [run.sourceId, run]));
   const sources = (roster?.sources ?? []).filter(s => rows.has(s.id) || (page === 1 && (showPage?.total ?? Infinity) <= CORE_RUN_PAGE_SIZE));
+  const firstAnomaly = pageRuns.find(runAnomaly);
+  const pageOverview = summarizeCrawlLogDay(pageRuns, CORE_RUN_PAGE_SIZE,
+    run => ({ discovered: run.discovered, output: run.published, anomaly: runAnomaly(run) }));
   return <section aria-labelledby="core-sync-heading" className="space-y-3 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#11141B]">
     <div className="flex flex-wrap items-end justify-between gap-3">
-      <div><h2 id="core-sync-heading" className="text-sm font-semibold">定向采集 · 每日抓取同步日志</h2>
+      <div><h3 id="core-sync-heading" className="text-sm font-semibold">X 与 YouTube 定向采集明细</h3>
         <p className={`mt-1 ${muted}`}>每天 08:15（北京时间）为开启的账号和频道建任务。新增内容与实际发布分别计数。</p></div>
       <div className="flex flex-wrap items-end gap-2">
-        <label className={`grid gap-1 ${muted}`}>定向采集日期（北京时间）<input type="date" className={control} value={date} max={today}
-          onChange={e => { const value = validPublicationDay(e.target.value); if (value && value <= today) { setPicked(value === today ? null : value); setPage(1); } }} /></label>
-        {picked && <button className={control} type="button" onClick={() => { setPicked(null); setPage(1); }}>回到今天</button>}
         <button type="button" className={control} onClick={() => setVersion(n => n + 1)}>刷新定向日志</button>
       </div>
     </div>
@@ -171,6 +167,9 @@ export function CoreSourceSyncRunLog({ leaders, onSelectEvidence }: { leaders: L
     {!active && <p role="status" className={muted}>正在读取定向采集日志…</p>}
     {(active?.error || rosterError) && <p role="alert" className="text-xs text-rose-700 dark:text-rose-400">{rosterError ? '名册暂不可用。' : ''}{active?.error ? '日志加载失败。' : ''}可点击「刷新定向日志」重试。</p>}
     {feedback && <p className={`text-xs ${feedback.error ? 'text-rose-700 dark:text-rose-400' : 'text-emerald-700 dark:text-emerald-400'}`} role={feedback.error ? 'alert' : 'status'}>{feedback.text}</p>}
+    <CrawlLogOverview overview={showPage?.overview} pageOverview={pageOverview} page={page} settled={!!active}
+      onPage={setPage} countLabel={count => `任务 ${count} 条`} outputLabel="已发布"
+      firstAnomalyId={firstAnomaly && `core-run-${firstAnomaly.id}`} />
     {showPage?.total === 0 && <p className={muted}>该计划日没有定向采集记录。</p>}
     <ul className="space-y-2">
       {sources.map(source => {

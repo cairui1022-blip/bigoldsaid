@@ -154,6 +154,20 @@ export function AutoCrawlPanel({ leaders, onDataChanged, onSelectEvidence }: Aut
   const [notice, setNotice] = useState<string | null>(null);
   const [logRefreshVersion, setLogRefreshVersion] = useState(0);
   const [logType, setLogType] = useState<'people' | 'topics' | 'core'>('people');
+  const [logToday, setLogToday] = useState(() => publicationDate(new Date()));
+  const [logDay, setLogDay] = useState<string | null>(null);
+  const logDate = logDay ?? logToday;
+  const selectLogDate = (value: string) => {
+    const day = validPublicationDay(value);
+    if (day && day <= logToday) setLogDay(day === logToday ? null : day);
+  };
+
+  useEffect(() => {
+    const updateDay = () => setLogToday(publicationDate(new Date()));
+    const timer = window.setInterval(updateDay, 30_000);
+    document.addEventListener('visibilitychange', updateDay);
+    return () => { window.clearInterval(timer); document.removeEventListener('visibilitychange', updateDay); };
+  }, []);
 
   // Config draft fields
   const [enabled, setEnabled] = useState(true);
@@ -420,8 +434,22 @@ export function AutoCrawlPanel({ leaders, onDataChanged, onSelectEvidence }: Aut
 
   return (
     <div className="space-y-6">
-      {state?.scheduleToday && !statusError && <TodayScheduleStatus schedule={state.scheduleToday} />}
-      <div className="space-y-2">
+      {state?.scheduleToday && !statusError && logDate === logToday && <TodayScheduleStatus schedule={state.scheduleToday} />}
+      <section aria-labelledby="daily-crawl-log-title" className="space-y-3">
+        <div className="flex flex-wrap items-end justify-between gap-3">
+          <div>
+            <h2 id="daily-crawl-log-title" className="text-base font-semibold">每日抓取同步日志</h2>
+            <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">切换任务类型会保留所选日期。定向采集按计划日，其余按实际执行日期展示。</p>
+          </div>
+          <div className="flex flex-wrap items-end gap-2">
+            <label className="grid gap-1 text-xs text-slate-600 dark:text-slate-400">
+              {logType === 'core' ? '定向采集日期（北京时间）' : '日志日期（北京时间）'}
+              <input type="date" value={logDate} max={logToday} onChange={event => selectLogDate(event.target.value)}
+                className="h-9 rounded-md border border-slate-200 bg-white px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-900 dark:[color-scheme:dark]" />
+            </label>
+            {logDay && <button type="button" className="h-9 rounded-md border border-slate-200 px-3 text-xs dark:border-slate-700" onClick={() => setLogDay(null)}>回到今天</button>}
+          </div>
+        </div>
         <div role="group" aria-label="每日抓取同步日志类型" className="flex flex-wrap gap-2">
           {(['people', 'topics', 'core'] as const).map(type => <button key={type} type="button" onClick={() => setLogType(type)} aria-pressed={type === logType}
             className="rounded-md border border-slate-200 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 aria-pressed:border-sky-500 aria-pressed:bg-sky-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 dark:aria-pressed:border-sky-500 dark:aria-pressed:bg-slate-800">
@@ -429,9 +457,9 @@ export function AutoCrawlPanel({ leaders, onDataChanged, onSelectEvidence }: Aut
           </button>)}
         </div>
         {logType === 'people'
-          ? <AutoCrawlRunLog activeRunDate={activeRun ? publicationDate(new Date(activeRun.startedAt)) : null} refreshVersion={logRefreshVersion} />
-          : logType === 'topics' ? <TopicWatchRunLog /> : <CoreSourceSyncRunLog leaders={leaders} onSelectEvidence={onSelectEvidence} />}
-      </div>
+          ? <AutoCrawlRunLog key={logDate} date={logDate} today={logToday} onSelectDate={selectLogDate} activeRunDate={activeRun ? publicationDate(new Date(activeRun.startedAt)) : null} refreshVersion={logRefreshVersion} />
+          : logType === 'topics' ? <TopicWatchRunLog key={logDate} date={logDate} today={logToday} /> : <CoreSourceSyncRunLog key={logDate} date={logDate} today={logToday} leaders={leaders} onSelectEvidence={onSelectEvidence} />}
+      </section>
       {statusError && (
         <div role="alert" className="p-3 rounded-lg border border-rose-200 dark:border-rose-900/60 text-xs text-rose-700 dark:text-rose-300 flex flex-wrap items-center gap-3">
           <span>{statusError}</span>

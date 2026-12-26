@@ -5,6 +5,7 @@ import { CORE_MAX_ATTEMPTS, CORE_RUN_CANDIDATE_PREVIEW, CORE_RUN_PAGE_SIZE, type
 import { writePublishedCrawlViewpoint } from '../lib/crawlPublication.ts';
 import { nextTranscriptCheckAt, transcriptRecheckDeadline } from '../lib/coreSourceVerification.ts';
 import { publicationDate } from '../lib/publicationWindow.ts';
+import type { CrawlLogDayOverview } from '../lib/crawlLogDay.ts';
 import { invalidatePublicReadCache } from '../lib/serverCache.ts';
 import { ensureCoreSourceSyncSchema } from './coreSourceSyncMigrations.ts';
 import { sourceIngestionLock } from './index.ts';
@@ -73,13 +74,17 @@ export class CoreSourceSyncRepository {
   }
 
   async listRunLogs(day: string, page: number): Promise<CoreRunLogPage> {
-    const { rows: [result] } = await this.pool.query<{ items: CoreRunLog[]; total: number }>(`
-      WITH selected AS (
-        SELECT * FROM core_sync_runs WHERE scheduled_day=$1::date ORDER BY source_id LIMIT $2 OFFSET $3
+    const { rows: [result] } = await this.pool.query<{ items: CoreRunLog[]; total: number; overview: CrawlLogDayOverview }>(`
+      WITH daily AS (
+        SELECT r.*, row_number() OVER (ORDER BY r.source_id) AS ordinal, r.status IN ('failed','partial') AS is_anomaly,
+          COALESCE((SELECT sum(c.published_count) FROM core_sync_candidates c WHERE c.run_id=r.id),0)::int AS published
+        FROM core_sync_runs r WHERE r.scheduled_day=$1::date
+      ), selected AS (
+        SELECT * FROM daily ORDER BY source_id LIMIT $2 OFFSET $3
       ), logs AS (
         SELECT r.id,r.source_id AS "sourceId",r.scheduled_day::text AS day,r.status,r.failure,r.started_at AS "startedAt",
           r.last_attempt_at AS "lastAttemptAt",r.ended_at AS "endedAt",r.next_at AS "nextAt",r.attempt,r.discovered,
-          (r.duplicates + counts.duplicates)::int AS duplicates,counts.published,counts.missing,r.manual_day::text AS "manualDay",
+          (r.duplicates + counts.duplicates)::int AS duplicates,r.published,counts.missing,r.manual_day::text AS "manualDay",
           r.checkpoint_recovered AS "checkpointRecovered",
           COALESCE((SELECT jsonb_agg(jsonb_build_object('number',a.number,'startedAt',a.started_at,'endedAt',a.ended_at,
             'status',a.status,'failure',a.failure) ORDER BY a.number DESC) FROM (SELECT * FROM core_sync_attempts a0
@@ -87,11 +92,15 @@ export class CoreSourceSyncRepository {
           COALESCE((SELECT jsonb_agg(to_jsonb(entries) - 'sort_at' ORDER BY entries.sort_at DESC,entries.id)
             FROM (SELECT ${CANDIDATE_COLUMNS}, c.uploaded_at AS sort_at FROM core_sync_candidates c
               WHERE c.run_id=r.id ORDER BY c.uploaded_at DESC,c.id LIMIT $4) entries),'[]'::jsonb) AS candidates
-        FROM selected r CROSS JOIN LATERAL (SELECT COALESCE(sum(published_count),0)::int AS published,
+        FROM selected r CROSS JOIN LATERAL (SELECT
           count(*) FILTER (WHERE state IN ('missing_evidence','retryable'))::int AS missing,
           count(*) FILTER (WHERE state='duplicate')::int AS duplicates FROM core_sync_candidates WHERE run_id=r.id) counts
       ) SELECT COALESCE((SELECT jsonb_agg(to_jsonb(logs) ORDER BY "sourceId") FROM logs),'[]'::jsonb) AS items,
-        (SELECT count(*)::int FROM core_sync_runs WHERE scheduled_day=$1::date) AS total`,
+        count(*)::int AS total,
+        jsonb_build_object('count',count(*),'anomalies',count(*) FILTER (WHERE is_anomaly),
+          'discovered',COALESCE(sum(discovered),0),'output',COALESCE(sum(published),0),
+          'firstAnomalyPage',((min(ordinal) FILTER (WHERE is_anomaly) - 1) / $2::int + 1)::int) AS overview
+      FROM daily`,
       [day, CORE_RUN_PAGE_SIZE, (page - 1) * CORE_RUN_PAGE_SIZE, CORE_RUN_CANDIDATE_PREVIEW]);
     return { ...result, page };
   }

@@ -1059,11 +1059,12 @@ test('missing bulk selection changes nothing, even with 101 pending candidates',
   assert.equal(harness.state.candidates.filter(c => c.status === 'approved').map(c => c.id).join(), 'candidate-100');
 });
 
-test('daily log pages use Beijing midnight and keep deterministic ordering', async () => {
-  const run = (id: string, date: string) => ({ id, startedAt: new Date(date), trigger: 'manual', status: 'completed', details: [] });
+test('daily log pages use Beijing midnight, keep deterministic ordering and report off-page anomalies', async () => {
+  const run = (id: string, date: string) => ({ id, startedAt: new Date(date), trigger: 'manual', status: 'completed',
+    details: [], itemsDiscovered: 0, itemsPublished: 0, leadersFailed: 0, errorMessage: null });
   const harness = createHarness({ existingRuns: [
     run('outside-earlier', '2026-12-06T15:59:59.999Z'),
-    run('first-in-day', '2026-12-06T16:00:00Z'),
+    { ...run('first-in-day', '2026-12-06T16:00:00Z'), status: 'failed', itemsDiscovered: 2, itemsPublished: 1 },
     ...Array.from({ length: 15 }, (_, index) => run(`tied-${String(index).padStart(2, '0')}`, '2026-12-07T03:00:00Z')),
     run('outside-later', '2026-12-07T16:00:00Z'),
   ] });
@@ -1071,9 +1072,11 @@ test('daily log pages use Beijing midnight and keep deterministic ordering', asy
   assert.equal(first.runs.length, 15);
   assert.equal(first.runs[0].id, 'tied-14');
   assert.equal(first.hasNext, true);
+  assert.deepEqual({ ...first.overview }, { count: 16, anomalies: 1, discovered: 2, output: 1, firstAnomalyPage: 2 });
   const second = await harness.readLogs('2026-12-07', 2);
   assert.equal(second.runs.map((item: any) => item.id).join(), 'first-in-day');
   assert.equal(second.hasNext, false);
+  assert.deepEqual({ ...second.overview }, { ...first.overview });
 });
 
 test('logs show only the hostname and auto-publication uses a rechecked public link without credentials', async () => {

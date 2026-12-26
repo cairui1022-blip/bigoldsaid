@@ -1,4 +1,5 @@
 import type { CandidateViewpointInput } from '../lib/crawlPublication.ts';
+import type { CrawlLogDayOverview } from '../lib/crawlLogDay.ts';
 
 export type CorePlatform = 'x' | 'youtube';
 export type SourceState = 'unconfigured' | 'enabled' | 'paused';
@@ -58,7 +59,7 @@ export interface CoreCandidateLog {
   state: CandidateState; reason: EvidenceGap | FailureCode | null; nextAt: string | null; manualDay: string | null; viewpointIds: string[];
 }
 export interface CoreCandidatePage { page: number; total: number; items: CoreCandidateLog[] }
-export interface CoreRunLogPage { page: number; total: number; items: CoreRunLog[] }
+export interface CoreRunLogPage { page: number; total: number; items: CoreRunLog[]; overview?: CrawlLogDayOverview }
 
 export interface DiscoveredItem {
   platform: CorePlatform;

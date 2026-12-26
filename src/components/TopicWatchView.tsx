@@ -36,7 +36,7 @@ const topicPollMs = 30_000;
 const activeFeedPollMs = 5_000;
 
 function usePrivateRead<T>(url: string | null, revision: number | string) {
-  const [result, setResult] = useState<{ url: string; data?: T; error?: string }>();
+  const [result, setResult] = useState<{ url: string; data?: T; error?: string; receivedAt?: string }>();
   const current = useRef<AbortController | null>(null);
   const loadCurrent = useRef<(() => void) | null>(null);
   useEffect(() => {
@@ -47,9 +47,9 @@ function usePrivateRead<T>(url: string | null, revision: number | string) {
       const controller = new AbortController();
       current.current = controller;
       void apiGet<T>(url, { noStore: true, signal: controller.signal }).then(data => {
-        if (!controller.signal.aborted) setResult({ url, data });
+        if (!controller.signal.aborted) setResult({ url, data, receivedAt: new Date().toISOString() });
       }, error => {
-        if (!controller.signal.aborted) setResult(old => ({ url, data: old?.url === url ? old.data : undefined,
+        if (!controller.signal.aborted) setResult(old => ({ ...(old?.url === url ? old : undefined), url,
           error: error instanceof Error ? error.message : '连接异常，请重试。' }));
       }).finally(() => { if (current.current === controller) current.current = null; });
     };
@@ -107,26 +107,42 @@ function TopicSyncOverviewRow({ topic, today, available, revision, onSelect }: {
   const sync = read?.error ? undefined : read?.data?.sync;
   const pending = sync?.pendingCandidates ?? 0;
   const latest = sync?.latest;
+  const coverage = latest?.day === today ? coverageNotice(latest) : undefined;
   const status = !sync ? read ? '状态暂不可用' : '正在读取状态…'
     : !topic.enabled ? topicSyncLabel.paused
     : topicSyncUnavailable(sync, true, available) ? '自动采集不可用'
     : sync.state === 'failed' ? '检索失败'
     : sync.state === 'partial' ? '检索部分完成'
     : sync.state === 'completed' && latest?.day === today && pending === 0 && latest.inserted === 0
-      ? latest.coverage.some(source => source.status === 'read_limited') ? '原文读取或核验受限' : '本轮无已核验新增'
+      ? coverage ?? '本轮无已核验新增'
       : topicSyncLabel[sync.state];
   return <li className="flex flex-wrap items-baseline gap-x-3 gap-y-1 py-2">
     <button type="button" className="min-w-0 text-left text-sm font-medium text-sky-700 underline underline-offset-2 [overflow-wrap:anywhere] focus-visible:outline-2 dark:text-sky-300" onClick={() => onSelect(topic.id)}>{topic.query}</button>
     <span className={quiet}>{status}</span>
+    {coverage && status !== coverage && <span className={quiet}>{coverage}</span>}
     {pending > 0 && <span className={quiet}>{pending} 个候选待核验</span>}
     {sync?.waitReason && available && <span className={quiet}>{topicFailureLabel[sync.waitReason]}</span>}
   </li>;
 }
 
-function TopicSync({ sync, liveDay, active, refreshMs, todayCount, onToday }: {
-  sync: TopicSyncSummary; liveDay: boolean; active: boolean; refreshMs?: number; todayCount?: number; onToday?(): void;
+function coverageNotice(run: TopicSyncSummary['latest']) {
+  if (!run) return undefined;
+  const notices: string[] = [];
+  if (run.coverage.some(source => source.status === 'read_limited')) notices.push('部分来源读取或核验受限');
+  else if (run.blocked > 0) notices.push('有候选未通过或无法核验');
+  if (run.coverage.some(source => source.status !== 'unavailable' && source.gap)) notices.push('存在未补采时段');
+  if (run.coverage.some(source => ['pending', 'search_failed', 'deferred'].includes(source.status))) notices.push('部分来源尚未完成');
+  if (run.coverage.some(source => source.status === 'unavailable')) notices.push('部分来源未接入');
+  return notices.length ? notices.join('；') : undefined;
+}
+
+function TopicSync({ sync, day, liveDay, active, refreshMs, todayCount, receivedAt, stale, onToday }: {
+  sync: TopicSyncSummary; day: string; liveDay: boolean; active: boolean; refreshMs?: number; todayCount?: number;
+  receivedAt?: string; stale?: boolean; onToday?(): void;
 }) {
   const latest = sync.latest;
+  const currentRun = latest?.day === day ? latest : null;
+  const coverage = coverageNotice(currentRun);
   const pending = liveDay ? sync.pendingCandidates ?? 0 : 0;
   const activeSources = latest?.coverage.filter(source => source.status !== 'unavailable').length ?? 0;
   const checkedSources = latest?.coverage.filter(source => source.status !== 'pending' && source.status !== 'unavailable').length ?? 0;
@@ -135,24 +151,32 @@ function TopicSync({ sync, liveDay, active, refreshMs, todayCount, onToday }: {
     <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         <h2 className="text-sm font-semibold">同步状态</h2>
-        <span role="status" className={quiet}>{unavailable ? '自动采集不可用' : topicSyncLabel[sync.state]}</span>
-        {refreshMs && <span className={quiet}>每 {refreshMs / 1_000} 秒自动更新</span>}
+        <span role="status" className={quiet}>{stale ? '状态刷新失败，显示上一次结果' : unavailable ? '自动采集不可用' : topicSyncLabel[sync.state]}</span>
+        {refreshMs && !stale && <span className={quiet}>每 {refreshMs / 1_000} 秒自动更新</span>}
       </div>
       {onToday && <button type="button" className="text-sm font-medium text-sky-700 underline underline-offset-2 focus-visible:outline-2 dark:text-sky-300" onClick={onToday}>查看今日新增</button>}
     </div>
     {active && liveDay && sync.waitReason && <p className={quiet}>{topicFailureLabel[sync.waitReason]}</p>}
+    {!stale && active && sync.state === 'waiting_first' && <p className={quiet}>已安排首轮检索，后台开始后会显示进度。</p>}
+    {coverage && <p className="text-sm text-amber-800 dark:text-amber-300">{coverage}。不能据此判断来源没有更新。</p>}
+    {currentRun && sync.state !== 'waiting_first' && sync.state !== 'waiting_daily' && (
+      <dl className={`flex flex-wrap gap-x-4 gap-y-1 ${quiet} tabular-nums`}>
+        <div className="flex gap-1"><dt>本轮发现候选</dt><dd className="font-semibold">{currentRun.discovered}</dd></div>
+        <div className="flex gap-1"><dt>已核验入池</dt><dd className="font-semibold">{currentRun.inserted}</dd></div>
+      </dl>
+    )}
     <p className={quiet}>
-      {todayCount !== undefined && `今日新增 ${todayCount} 条 · `}
+      {todayCount !== undefined && (todayCount > 0 || (!stale && active && currentRun && sync.state === 'completed' && !coverage && pending === 0)) && `今日新增 ${todayCount} 条 · `}
       {pending > 0
         ? active ? `有 ${pending} 个候选待核验，通过后自动入池。` : `保留 ${pending} 个待核验候选，恢复采集后再处理。`
         : `上次检索完成：${sync.lastCompletedAt ? `${topicTime(sync.lastCompletedAt)}（北京时间）` : '尚无'}`}
     </p>
+    {receivedAt && <p className={`${quiet} !text-xs`}>状态更新于 <time dateTime={receivedAt}>{topicTime(receivedAt)}</time>（北京时间）</p>}
     {latest && <details key={latest.day} className="text-sm">
       <summary className="cursor-pointer">{latest.day} · 查看信源明细</summary>
       <dl className={`mt-2 flex flex-wrap gap-x-4 gap-y-1 ${quiet}`}>
-        <div className="flex gap-1"><dt>本轮发现候选</dt><dd>{latest.discovered}</dd></div>
-        <div className="flex gap-1"><dt>已核验入池</dt><dd>{latest.inserted}</dd></div>
-        <div className="flex gap-1"><dt>信源已检查</dt><dd>{checkedSources}/{activeSources}</dd></div>
+        {!currentRun && <div className="flex gap-1"><dt>该轮发现 / 入池</dt><dd>{latest.discovered} / {latest.inserted}</dd></div>}
+        {activeSources > 0 && <div className="flex gap-1"><dt>已返回检查状态</dt><dd>{checkedSources}/{activeSources}</dd></div>}
       </dl>
       {(latest.duplicates > 0 || latest.blocked > 0) && <p className={`mt-2 ${quiet}`}>
         {latest.duplicates > 0 && `重复未再次入池 ${latest.duplicates} 条`}
@@ -374,10 +398,16 @@ function TopicFollow({ navigation, setNavigation }: {
   const formTopic = form && 'topic' in form ? form.topic : undefined;
   const firstAdd = !topics.length && !!config?.data;
   const todayCount = section === 'pool' && scope === 'today' && !keyword ? feed?.data?.total : undefined;
+  const currentCoverage = sync?.latest?.day === dayQuery ? coverageNotice(sync.latest) : undefined;
+  const confirmedNoUpdates = availability === 'ready' && !daily?.error && sync?.state === 'completed'
+    && sync.latest?.day === dayQuery && sync.latest.inserted === 0 && (sync.pendingCandidates ?? 0) === 0 && !currentCoverage;
   const noResults = keyword ? '当前范围内没有匹配的已入池观点。' : scope === 'unread' ? '没有未读观点。'
-    : availability === 'ready' && scope === 'today' && sync?.state === 'completed' && (sync.pendingCandidates ?? 0) === 0
-      ? '本轮无已核验新增。' : scope === 'today' ? currentTopic ? '今天尚未收到已核验观点。核验通过后会自动入池。'
-        : '今天尚未收到已核验观点。可选择话题查看同步状态。' : '暂无已核验的历史观点。';
+    : scope !== 'today' ? '暂无已核验的历史观点。'
+    : currentCoverage ? `${currentCoverage}。今天尚未收到已核验观点，可查看历史。`
+    : confirmedNoUpdates ? '本轮无已核验新增。'
+    : sync?.state === 'failed' && !daily?.error ? '本轮检索失败，无法确认是否有新增；仍可查看历史观点。'
+    : currentTopic ? '今天尚未收到已核验观点。核验通过后会自动入池。'
+    : '今天尚未收到已核验观点。可选择话题查看同步状态。';
   const analysisDeferred = liveDay && canUpdate && analysis?.waitReason === 'budget';
   const analysisWaitingText = !liveDay
     ? analysis?.lastGood ? '所选日期的总结未更新，以下为该日上一次成功结果。' : '所选日期暂无已保存的总结。'
@@ -392,7 +422,7 @@ function TopicFollow({ navigation, setNavigation }: {
         : sync?.state === 'verifying'
           ? '公开搜源已完成，正在后台读取原文并核验观点；逐条核验结果会自动进入关注池并更新本页。'
           : sync?.state === 'completed'
-            ? analysis?.retryPending ? '搜源已完成，正在整理总结结论。' : '搜源已完成；本轮总结暂未生成。'
+            ? currentCoverage ? '本轮覆盖不完整；总结仅依据已核验观点。' : analysis?.retryPending ? '搜源已完成，正在整理总结结论。' : '搜源已完成；本轮总结暂未生成。'
             : sync && ['partial', 'failed'].includes(sync.state)
               ? analysis?.retryPending ? '本轮搜源尚未完成，系统会自动补采并继续生成总结。' : '本轮搜源尚未完成，已核验观点仍可在关注池阅读。'
               : sync?.state === 'waiting_daily'
@@ -422,8 +452,9 @@ function TopicFollow({ navigation, setNavigation }: {
           <button className={button} disabled={busy} onClick={() => openForm({ kind: 'delete', topic: item })}>删除</button></div>
       </article>)}</section> : <>
         <ErrorLine>{daily?.error}</ErrorLine>
-        {sync && <TopicSync sync={sync} liveDay={liveDay} active={canUpdate}
-          refreshMs={activePoolPolling ? activeFeedPollMs : shouldPoll ? topicPollMs : undefined} todayCount={todayCount}
+        {sync && <TopicSync sync={sync} day={dayQuery} liveDay={liveDay} active={canUpdate}
+          receivedAt={daily?.receivedAt} stale={!!daily?.error}
+          refreshMs={activePoolPolling ? activeFeedPollMs : shouldPoll ? topicPollMs : undefined} todayCount={feed?.error ? undefined : todayCount}
           onToday={section === 'analysis' || scope !== 'today' ? showToday : undefined} />}
         {allTopics && <section aria-label="全部话题同步状态" className={`${surface} px-3 py-2.5 sm:px-4`}>
           <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
@@ -460,9 +491,13 @@ function TopicFollow({ navigation, setNavigation }: {
             <p id="topic-pool-search-help" className={`w-full ${quiet}`}>只检索当前筛选范围内已核验入池的观点，不会触发联网抓取。</p>
           </div>
           <ErrorLine>{feed?.error}</ErrorLine>
+          {feed?.error && feed.receivedAt && <p className={quiet}>暂显示上次成功结果 · <time dateTime={feed.receivedAt}>{topicTime(feed.receivedAt)}</time>（北京时间）</p>}
           {!feed && <p role="status" className={quiet}>{keyword ? '正在检索已入池观点…' : '正在读取关注池…'}</p>}
           {keyword && !!feed?.data?.total && <p role="status" className={quiet}>匹配 {feed.data.total} 条观点</p>}
-          {feed?.data?.total === 0 && !feed.error && <p className={`${surface} ${quiet} p-4`}>{noResults}</p>}
+          {feed?.data?.total === 0 && !feed.error && <div className={`${surface} ${quiet} space-y-2 p-4`}>
+            <p>{noResults}</p>
+            {scope !== 'history' && <button type="button" className={button} onClick={() => changeNavigation({ scope: 'history', page: 1 })}>查看历史观点</button>}
+          </div>}
           {feed?.data?.items.map(item => <article key={item.evidenceKey} className={`${surface} space-y-2 p-4`}>
             <EvidenceContent item={item} />
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -486,8 +521,9 @@ function TopicFollow({ navigation, setNavigation }: {
             : availability !== 'ready' && liveDay ? '自动总结当前不可用，已核验观点仍可在关注池阅读。'
               : analysis.retryPending && canUpdate && liveDay ? '总结暂未生成，系统会自动重试；已核验观点仍可在关注池阅读。' : '本轮总结暂未生成，已核验观点仍可在关注池阅读。'}</p>}
           {!analysisDeferred && analysis?.state === 'waiting' && <p role="status" className={quiet}>{analysisWaitingText}</p>}
-          {analysis?.state === 'empty' && <p role="status" className={quiet}>{liveDay
-            ? '本轮已完成抓取，但没有新增可核验观点，因此不生成无证据结论。' : '所选日期没有可归纳的新增观点。'}</p>}
+          {analysis?.state === 'empty' && <p role="status" className={quiet}>{currentCoverage
+            ? `${currentCoverage}，暂无足够的已核验观点生成总结。`
+            : liveDay && confirmedNoUpdates ? '本轮没有新增可核验观点，因此不生成无证据结论。' : '所选日期暂无可归纳的已核验观点。'}</p>}
           {analysis?.lastGood && <>
             <p className={quiet}>生成于 {topicTime(analysis.lastGood.generatedAt)}（北京时间）{analysis.lastGood.truncated && ' · 仅基于近期可用样本'}</p>
             <ol className="divide-y divide-slate-200 dark:divide-slate-800">{analysis.lastGood.highlights.map((item, index) => <li key={index} className="space-y-2 py-3">

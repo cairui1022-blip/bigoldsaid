@@ -132,7 +132,9 @@ test('operations distinguish no runs from a loading error without returning raw 
   const empty = await logs(`date=${zeroDay}`);
   assert.equal(empty.status, 200);
   assert.equal(empty.headers.get('cache-control'), 'private, no-store');
-  assert.deepEqual(await empty.json(), { day: zeroDay, page: 1, total: 0, attempts: 0, items: [] });
+  assert.deepEqual(await empty.json(), { day: zeroDay, page: 1, total: 0, attempts: 0, items: [],
+    ...(dbUrl ? { overview: { count: 0, anomalies: 0, discovered: 0, output: 0, firstAnomalyPage: null } } : {}),
+  });
   const broken = await logs(`date=${failureDay}`);
   assert.equal(broken.status, 503);
   const serialized = await broken.text();
@@ -234,7 +236,8 @@ test('logs use actual Beijing start dates, project anonymous counters, page resu
   for (const secret of [member, privateTitle, topic.id, first.runId, first.attemptId, 'secret-keyword', evidence.quote, evidence.speaker, evidence.canonicalUrl, rawUpstreamError]) {
     assert.ok(!serialized.includes(secret), `leaked a field outside the admin contract: ${secret}`);
   }
-  assert.deepEqual(JSON.parse(serialized), { day: firstDay, page: 1, total: 1, attempts: 1, items: [{
+  assert.deepEqual(JSON.parse(serialized), { day: firstDay, page: 1, total: 1, attempts: 1,
+    overview: { count: 1, anomalies: 1, discovered: 2, output: 1, firstAnomalyPage: 1 }, items: [{
     startedAt: '2026-06-26T15:59:59.000Z', finishedAt: '2026-06-26T16:00:01.000Z', status: 'partial',
     discovered: 2, inserted: 1, duplicates: 0, blocked: 1,
     coverage: [{ kind: 'official', status: 'searched', reasons: {} }, { kind: 'media', status: 'searched', reasons: {} }, { kind: 'x', status: 'read_limited', reasons: { timeout: 1 } }],
@@ -248,16 +251,23 @@ test('logs use actual Beijing start dates, project anonymous counters, page resu
   assert.equal(afterMidnight.items[2].coverage.every((source: { status: string }) => source.status === 'search_failed'), true);
 
   await db.query(`INSERT INTO topic_watch_attempts(id,run_id,started_at,status)
-    SELECT gen_random_uuid(),$1,$2::timestamptz + number * interval '1 minute','failed' FROM generate_series(1,26) number`, [failing.runId, `${bulkDay}T10:00:00+08:00`]);
+    SELECT gen_random_uuid(),$1,$2::timestamptz + number * interval '1 minute',CASE WHEN number=1 THEN 'failed' ELSE 'completed' END
+    FROM generate_series(1,26) number`, [failing.runId, `${bulkDay}T10:00:00+08:00`]);
   const bulk = await (await logs(`date=${bulkDay}&page=1`)).json();
   const last = await (await logs(`date=${bulkDay}&page=2`)).json();
   assert.equal(bulk.total, 26);
   assert.equal(bulk.items.length, 25);
+  assert.ok(bulk.items.every((item: { status: string }) => item.status === 'completed'));
   assert.equal(last.total, 26);
   assert.equal(last.items.length, 1);
+  assert.equal(last.items[0].status, 'failed');
+  assert.deepEqual(bulk.overview, { count: 26, anomalies: 1, discovered: 0, output: 0, firstAnomalyPage: 2 });
+  assert.deepEqual(last.overview, bulk.overview);
 
   assert.equal(await repository.deleteTopic(member, topic.id), true);
-  assert.deepEqual(await (await logs(`date=${firstDay}&page=1`)).json(), { day: firstDay, page: 1, total: 0, attempts: 1, items: [] });
+  assert.deepEqual(await (await logs(`date=${firstDay}&page=1`)).json(), { day: firstDay, page: 1, total: 0, attempts: 1, items: [],
+    overview: { count: 0, anomalies: 0, discovered: 0, output: 0, firstAnomalyPage: null },
+  });
   const remaining = await (await logs(`date=${secondDay}&page=1`)).json();
   assert.equal(remaining.total, 2);
   assert.equal(remaining.attempts, 3);

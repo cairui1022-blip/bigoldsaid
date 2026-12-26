@@ -151,6 +151,35 @@ journey('source and date-basis changes keep the selected time range', async page
     ? ok(route, { viewpoints: [xViewpoint], total: 1 }) : ok(route, { viewpoints: [vp], total: 21 });
 } });
 
+journey('mobile brings reading and topic navigation above low-frequency filters', async page => {
+  await home(page);
+  const results = page.getByRole('region', { name: '观点列表' });
+  const summary = button(results, vp.summary);
+  await summary.waitFor();
+  await painted(page);
+  assert.ok((await summary.boundingBox()).y < 470, 'first summary should begin above 470px at 390×844');
+  assert.equal(await page.getByLabel('按赛道筛选').isVisible(), false);
+  await button(page, '高级筛选').click();
+  await page.getByLabel('按赛道筛选').waitFor();
+  await page.getByLabel('按信源类型筛选').selectOption('x');
+  await button(page, '查看结果').click();
+  await results.getByText('共 1 条', { exact: true }).waitFor();
+  await results.and(page.locator(':focus')).waitFor();
+  await button(results, xViewpoint.summary).waitFor();
+  await page.getByText('X 帖子', { exact: true }).filter({ visible: true }).first().waitFor();
+  const card = results.locator('article').first();
+  assert.equal(await button(card, '收藏').isVisible(), false);
+  await card.getByText('更多操作', { exact: true }).click();
+  await button(card, '收藏').waitFor();
+  const mobileNav = page.getByRole('navigation', { name: '移动端主导航' });
+  await button(mobileNav, '话题追踪').click();
+  await page.getByRole('heading', { name: '话题追踪', exact: true }).waitFor();
+  await button(mobileNav, '异动流').click();
+  await results.getByText('共 1 条', { exact: true }).waitFor();
+  assert.equal(await page.getByLabel('按信源类型筛选').inputValue(), 'x');
+}, { '/api/viewpoints': (route, url) => url.searchParams.get('platform') === 'x'
+  ? ok(route, { viewpoints: [xViewpoint], total: 1 }) : ok(route, { viewpoints: [vp], total: 21 }) }, { width: 390, height: 844 });
+
 journey('on mobile, the briefing is separate and today updates open the exact recorded day', async page => {
   const requestPaths = [];
   page.on('request', req => requestPaths.push(new URL(req.url()).pathname));
@@ -876,11 +905,15 @@ journey('admin switches between people and anonymous topic logs without mistakin
   await button(page, '话题任务').click();
   const health = logs.getByRole('region', { name: '原文读取与信源健康' });
   await health.getByText('通过核验候选', { exact: true }).locator('..').getByText('1 个', { exact: true }).waitFor();
-  const pendingRead = logs.locator('details').filter({ hasText: '已完成' });
+  const pendingRead = logs.locator('details').filter({ hasText: '已完成' }).first();
   await pendingRead.locator('summary').click();
   await pendingRead.getByText('发现候选 1 个', { exact: true }).waitFor();
   assert.equal(await pendingRead.getByText('无已核验新增', { exact: false }).count(), 0);
-  await logs.getByText('部分完成', { exact: true }).click();
+  const overview = logs.getByRole('group', { name: '当日运行概览' });
+  await overview.getByText('有明细 26 次', { exact: true }).waitFor();
+  await overview.getByText('异常 1 次', { exact: true }).waitFor();
+  await button(overview, '查看首个异常').click();
+  await logs.getByText('第 2 页', { exact: true }).waitFor();
   await logs.getByText('X 原帖：原文读取或核验受限', { exact: true }).waitFor();
   const picker = logs.getByLabel('日志日期（北京时间）');
   await picker.fill(dates[1]);
@@ -890,8 +923,14 @@ journey('admin switches between people and anonymous topic logs without mistakin
   await logs.getByText('该日未运行话题采集。', { exact: true }).waitFor();
   await picker.fill(verificationOnlyDay);
   await logs.getByText('该日未启动检索或总结，原文核验记录见上方。', { exact: true }).waitFor();
+  const sameDay = page.waitForRequest(req => {
+    const url = new URL(req.url());
+    return url.pathname === '/api/admin/auto-crawl/logs' && url.searchParams.get('date') === verificationOnlyDay;
+  }, { timeout: 3200 });
   await button(page, '人物任务').click();
   await logs.getByText('该日没有抓取记录。', { exact: true }).waitFor();
+  await sameDay;
+  assert.equal(await picker.inputValue(), verificationOnlyDay);
 }, {
   ...adminAuth,
   '/api/admin/auto-crawl/status': route => ok(route, adminState),
@@ -900,11 +939,15 @@ journey('admin switches between people and anonymous topic logs without mistakin
     const day = url.searchParams.get('date');
     if (day === dates[1]) return fail(route, '加载话题日志失败');
     const record = { startedAt: now, finishedAt: now, discovered: 0, inserted: 0, duplicates: 0, blocked: 0, coverage: [] };
-    const items = day === dates[0] ? [{ ...record, status: 'completed', discovered: 1,
-      coverage: [{ kind: 'media', status: 'searched', reasons: {} }] },
-    { ...record, status: 'partial', discovered: 1, blocked: 1,
-      coverage: [{ kind: 'x', status: 'read_limited', reasons: { timeout: 1 } }] }] : [];
-    return ok(route, { day, page: 1, total: items.length, attempts: items.length, items });
+    const page = Number(url.searchParams.get('page'));
+    if (day !== dates[0]) return ok(route, { day, page, total: 0, attempts: 0, items: [] });
+    const normal = { ...record, status: 'completed', discovered: 1,
+      coverage: [{ kind: 'media', status: 'searched', reasons: {} }] };
+    const restricted = { ...record, status: 'partial', discovered: 1, blocked: 1,
+      coverage: [{ kind: 'x', status: 'read_limited', reasons: { timeout: 1 } }] };
+    return ok(route, { day, page, total: 26, attempts: 27,
+      overview: { count: 26, anomalies: 1, discovered: 26, output: 0, firstAnomalyPage: 2 },
+      items: page === 1 ? Array.from({ length: 25 }, () => normal) : [restricted] });
   },
   '/api/admin/topic-watch/stats': (route, url) => {
     const day = url.searchParams.get('date');
@@ -1010,6 +1053,30 @@ journey('P1 admin sees mixed batch results and must enter a confirmed original d
     return ok(route, { status: 'published', viewpointId: vp.id });
   },
 });
+
+journey('daily people overview finds an anomaly on page two from a healthy first page', async page => {
+  await openAdminCrawl(page);
+  const logs = page.getByRole('region', { name: '每日抓取同步日志' });
+  const overview = logs.getByRole('group', { name: '当日运行概览' });
+  await overview.getByText('运行 16 次', { exact: true }).waitFor();
+  await overview.getByText('异常 1 次', { exact: true }).waitFor();
+  assert.equal(await logs.getByText('已中断', { exact: true }).count(), 0);
+  await button(overview, '查看首个异常').click();
+  await logs.getByText('第 2 页', { exact: true }).waitFor();
+  const detail = logs.locator('details[open]').filter({ hasText: '已中断' });
+  await detail.waitFor();
+  assert.equal(await detail.locator('summary').evaluate(el => el === document.activeElement), true);
+}, {
+  ...adminAuth,
+  '/api/admin/auto-crawl/status': route => ok(route, adminState),
+  '/api/admin/auto-crawl/logs': (route, url) => {
+    const page = Number(url.searchParams.get('page'));
+    const runs = page === 1 ? Array.from({ length: 15 }, (_, index) => adminRun({ id: `healthy-${index}`, status: 'completed', leadersFailed: 0, errorMessage: null }))
+      : [adminRun({ id: 'later-anomaly', status: 'interrupted' })];
+    return ok(route, { date: dates[0], page, hasNext: page === 1, runs,
+      overview: { count: 16, anomalies: 1, discovered: 20, output: 4, firstAnomalyPage: 2 } });
+  },
+}, { width: 390, height: 740 });
 
 const pastLogs = hold();
 journey('daily logs expose actual checks, pagination and retry details, and ignore older date responses', async page => {

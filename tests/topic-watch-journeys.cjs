@@ -128,6 +128,53 @@ async function signIn(page, isB = false) {
   await button(page, '新增话题').waitFor();
 }
 
+journey('live progress exposes actual counters and never calls restricted coverage zero updates', async (page, state) => {
+  state.topics = [topic];
+  await signIn(page);
+  await page.getByLabel('筛选话题').selectOption(topic.id);
+  const progress = page.getByRole('region', { name: '话题同步状态' });
+  await progress.getByText('本轮发现候选').waitFor();
+  await progress.getByText('本轮发现候选').locator('..').getByText('12', { exact: true }).waitFor();
+  await progress.getByText('已核验入池', { exact: true }).locator('..').getByText('0', { exact: true }).waitFor();
+  const pool = page.getByRole('region', { name: '关注池观点' });
+  await pool.getByText(/部分来源读取或核验受限/).waitFor();
+  assert.equal(await pool.getByText('本轮无已核验新增。', { exact: true }).count(), 0);
+  await pool.getByRole('button', { name: '查看历史观点' }).click();
+  assert.equal(await button(page, '历史').getAttribute('aria-pressed'), 'true');
+}, { override: async (route, url) => {
+  if (!url.pathname.endsWith('/day')) return false;
+  await api(route, { sync: { ...sync, latest: { ...sync.latest, discovered: 12, inserted: 0, coverage: [
+    { ...sync.latest.coverage[0], status: 'read_limited' },
+  ] } }, analysis: { day, state: 'empty', lastGood: null, retryPending: false } });
+  return true;
+} });
+
+for (const [caseName, coverage, blocked, notice] of [
+  ['searched with unverified candidates', sync.latest.coverage, 2, '有候选未通过或无法核验'],
+  ['searched with a historical gap', [{ ...sync.latest.coverage[0], gap: { from: '2026-12-01', to: '2026-12-15' } }], 0, '存在未补采时段'],
+]) {
+  journey(`${caseName} is not mistaken for full coverage in overview, pool or summary`, async (page, state) => {
+    state.topics = [topic];
+    await signIn(page);
+    const overview = page.getByRole('region', { name: '全部话题同步状态' });
+    await text(overview, notice).waitFor();
+    await button(overview, title).click();
+    const pool = page.getByRole('region', { name: '关注池观点' });
+    const progress = page.getByRole('region', { name: '话题同步状态' });
+    await pool.getByText(new RegExp(notice)).waitFor();
+    await progress.getByText(new RegExp(notice)).waitFor();
+    await button(page, '总结结论').click();
+    const summary = page.getByRole('region', { name: '话题总结结论' });
+    await summary.getByText(new RegExp(notice)).waitFor();
+    assert.equal(await summary.getByText(/本轮已完成抓取/).count(), 0);
+  }, { override: async (route, url) => {
+    if (!url.pathname.endsWith('/day')) return false;
+    await api(route, { sync: { ...sync, latest: { ...sync.latest, discovered: blocked, inserted: 0, blocked, coverage } },
+      analysis: { day, state: 'empty', lastGood: null, retryPending: false } });
+    return true;
+  } });
+}
+
 journey('guest sees an explanation but no private requests', async (page, state) => {
   await button(page, '登录后开始追踪').waitFor();
   assert.equal(state.privateCalls, 0);
@@ -150,9 +197,9 @@ journey('create, follow a daily update, inspect an earlier citation, mark read, 
   const progress = page.getByRole('region', { name: '话题同步状态' });
   const details = progress.getByText('查看信源明细', { exact: false });
   await details.waitFor();
-  assert.equal(await text(progress, '本轮发现候选').isVisible(), false);
-  await details.click();
   await text(progress, '本轮发现候选').locator('..').getByText('2', { exact: true }).waitFor();
+  await details.click();
+  await progress.getByText('已返回检查状态', { exact: true }).waitFor();
   await text(page, '本轮总结暂未生成，以下为上一次成功结果；系统会自动重试。').waitFor();
   await text(page, entry.quote).waitFor();
   await button(page, '查看证据 1').click();
