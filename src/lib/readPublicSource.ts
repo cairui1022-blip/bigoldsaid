@@ -410,7 +410,13 @@ export async function readPublicSource(url: URL, options: { topicWatch?: boolean
   const metaValues = (key: string) => $(`meta[property="${key}"], meta[name="${key}"], meta[itemprop="${key}"]`)
     .map((_, node) => $(node).attr('content')?.trim() || undefined).get();
   const meta = (key: string) => metaValues(key)[0] ?? '';
-  const sourceTitle = meta('og:title') || $('h1').first().text().trim() || $('title').first().text().trim();
+  const documentTitle = $('title').first().text().trim();
+  // Some publishers return HTTP 200 for a missing article. Do not treat a
+  // dedicated error page as readable evidence or retry it as an unknown date.
+  if (topicWatch && /^(?:404\s*[,，:：–—-]?\s*)?(?:您访问的页面已经不存在|page not found|404 not found)[!！。.]?$/iu.test(documentTitle)) {
+    throw new PublicTextResponseError(404);
+  }
+  const sourceTitle = meta('og:title') || $('h1').first().text().trim() || documentTitle;
   const records = pagePublicationRecords($, finalUrl);
   const topicKinds = new Set(topicWatch ? records.map(record => topicShape(record.types)).filter(Boolean) : []);
   const topicSourceKind = topicKinds.size === 1 ? [...topicKinds][0] : undefined;

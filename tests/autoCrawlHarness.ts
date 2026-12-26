@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 import { runInNewContext } from 'node:vm';
 import { AiServiceError } from '../src/lib/aiServiceError.ts';
+import { PublicTextResponseError } from '../src/lib/readPublicSource.ts';
 import { TIME_HORIZONS } from '../src/lib/constants.ts';
 import { normalizeHorizonAndYear } from '../src/lib/prompts.ts';
 
@@ -334,6 +335,7 @@ export function createHarness(options: HarnessOptions = {}) {
       return options.search(params);
     },
     readConnectedTopicSource: options.readConnectedSource ?? (async () => null),
+    PublicTextResponseError,
     discoverLeaderFeedCandidates: options.leaderFeed ?? (async () => ({ searched: false, candidates: [] })),
     structureVerifiedPublicVoice: async (params: { leaderName: string; quote: string; sourceTitle: string; sourceUrl: string; publishedAt: string }) => ({
       platform: 'news', sourceTitle: params.sourceTitle, sourceUrl: params.sourceUrl, publishedAt: params.publishedAt,

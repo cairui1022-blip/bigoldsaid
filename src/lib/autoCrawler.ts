@@ -19,7 +19,7 @@ import { discoverLeaderPublicVoicesWithSearch,
 } from './gemini.ts';
 import { AiServiceError } from './aiServiceError.ts';
 import { canReadCrawlRedirect, crawlPublisherKey, effectiveSourcePlatform, isSearchOrMarketPage, isXPostUrl, isXSiteUrl, manualPublicSourceUrl, publicCrawlCitationUrl, sourceKey, xPostId } from './sourceEvidence.ts';
-import { readPublicSource } from './readPublicSource.ts';
+import { PublicTextResponseError, readPublicSource } from './readPublicSource.ts';
 import { discoverLeaderFeedCandidates, readConnectedTopicSource } from './topicWatchConnectors.ts';
 import {
   AUTO_CRAWL_DEFAULTS_VERSION,
@@ -181,6 +181,7 @@ interface VerifiedSource {
   quoteVerified: boolean;
   publishedAt: string | null;
   holdReason: AutoCrawlHoldReason | null;
+  notFound?: boolean;
 }
 
 /**
@@ -215,7 +216,10 @@ async function verifyCandidateSource(params: {
     const connected = await readConnectedTopicSource(parsed, speaker ? { url: parsed.href, quote: params.evidenceQuote, speaker } : undefined);
     if (postId && !connected?.finalUrl) return base;
     page = connected ?? await readPublicSource(parsed, { topicWatch: true, allowRedirect: target => canReadCrawlRedirect(parsed, target) });
-  } catch {
+  } catch (error) {
+    if (error instanceof PublicTextResponseError && (error.status === 404 || error.status === 410)) {
+      return { ...base, notFound: true };
+    }
     return base;
   }
   const finalUrl = publicCrawlCitationUrl(page.finalUrl ?? parsed.href);
@@ -716,10 +720,15 @@ async function executeAutoCrawlRun(params: {
             from: shiftDateDays(today, -Math.max(1, params.lookbackDays)), to: today,
           });
           if (feedHits.searched) searched = true;
-          const seen = new Set(pendingVoices.map(entry => entry.item.sourceUrl).filter(Boolean).map(url => sourceKey(url!)));
+          const seenFeedStatements = new Set<string>();
           for (const hit of feedHits.candidates.slice(0, 6)) {
             const hitKey = sourceKey(hit.url);
-            if (seen.has(hitKey)) continue;
+            // Fuzzy deduplication removes punctuation, including minus signs
+            // and decimal points. It must not transfer verification.
+            const quoteKey = hit.quote.trim();
+            const statementKey = `${hitKey}\n${quoteKey}`;
+            if (seenFeedStatements.has(statementKey)) continue;
+            seenFeedStatements.add(statementKey);
             // The feed hit carries the publisher's own speaker label ("Vitalik" for
             // "Vitalik Buterin"); it was matched against the tracked name before
             // arriving here, so it is a valid attribution form for this person.
@@ -728,13 +737,20 @@ async function executeAutoCrawlRun(params: {
             log.sourceChecks!.push({ host: new URL(check.url).hostname, outcome: check.holdReason ?? 'verified',
               checkedAt: new Date().toISOString(), xPost: isXPostUrl(check.url) });
             if (!check.quoteVerified || !check.publishedAt) { log.rejected += 1; continue; }
+            // A draft that merely names the same URL is not proof of the same
+            // statement. Reuse it only after the feed's exact quote verifies.
+            const matchingDraft = pendingVoices.find(({ item }) => item.sourceUrl &&
+              sourceKey(item.sourceUrl) === hitKey && item.evidenceQuote.trim() === quoteKey);
+            if (matchingDraft) {
+              matchingDraft.preverified = check;
+              continue;
+            }
             const voice = await structureVerifiedPublicVoice({
               leaderName: leader.name, leaderNameCn: leader.nameCn, quote: hit.quote,
               sourceTitle: `${new URL(check.url).hostname} · ${leader.name}`, sourceUrl: check.url,
               publishedAt: check.publishedAt, domainTags: DOMAIN_TAGS,
             }).catch(() => null);
             if (!voice) continue;
-            seen.add(hitKey);
             pendingVoices.push({ item: voice, preverified: check });
           }
         } catch {
@@ -775,7 +791,9 @@ async function executeAutoCrawlRun(params: {
             return result;
           };
           let verified = preverified ?? await check(selectedUrl);
-          if (!verified.readable && hasDirectLink && !isXSiteUrl(claimed.href)) {
+          // Readability only describes the transport. A readable page still
+          // must prove the quote; a known out-of-window original stays out.
+          if (!verified.quoteVerified && verified.holdReason !== 'date_mismatch' && hasDirectLink && !isXSiteUrl(claimed.href)) {
             const samePublisher = resolvedChunks.filter(chunk => !sameSource(chunk.url, claimed.href) &&
               crawlPublisherKey(new URL(chunk.url)) === crawlPublisherKey(claimed));
             const alternate = matchGroundingChunk({ sourceTitle: item.sourceTitle, sourceUrl: null }, samePublisher);
@@ -783,6 +801,12 @@ async function executeAutoCrawlRun(params: {
               const fallback = await check(alternate.url);
               if (fallback.quoteVerified && crawlPublisherKey(new URL(fallback.url)) === crawlPublisherKey(claimed)) verified = fallback;
             }
+          }
+          // A definite 404/410 is not a candidate for later date/quote review.
+          // Leave transient failures in the queue, and allow the grounded fallback above.
+          if (verified.notFound) {
+            log.rejected += 1;
+            continue;
           }
           const candidateUrl = verified.url;
           const publishedAt = verified.publishedAt ?? '';

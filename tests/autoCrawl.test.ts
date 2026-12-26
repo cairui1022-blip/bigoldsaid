@@ -311,6 +311,40 @@ test('an unresolvable path can recover only to a unique same-publisher grounded 
   assert.equal(harness.state.raws[0].sourceUrl, original);
 });
 
+test('a readable but unverified model link can recover to a unique same-publisher grounded original', async () => {
+  const wrong = 'https://publisher.org/news/unrelated';
+  const original = 'https://publisher.org/interview/capacity';
+  const h = createHarness({
+    search: () => ({ items: [item({ sourceUrl: wrong })], groundingSources: [{ title: item().sourceTitle, uri: original }] }),
+    sources: {
+      [wrong]: { rawText: 'An unrelated article without the original date.' },
+      [original]: readableSource,
+    },
+  });
+  await h.tick();
+  assert.equal(h.run().itemsPublished, 1);
+  assert.equal(h.state.raws[0].sourceUrl, original);
+});
+
+test('a publisher soft 404 does not enter the pending queue as an undated article', async t => {
+  const url = 'https://www.sohu.com/404.html';
+  const html = '<html><head><title>404,您访问的页面已经不存在!</title></head><body><main><p>您访问的页面已经不存在。</p></main></body></html>';
+  t.mock.method(Resolver.prototype, 'resolve4', async () => ['93.184.215.14']);
+  t.mock.method(https, 'get', (_url: URL, _options: object, receive: (response: EventEmitter) => void) => {
+    const response = Object.assign(new EventEmitter(), { statusCode: 200, headers: { 'content-type': 'text/html' } });
+    receive(response);
+    queueMicrotask(() => { response.emit('data', Buffer.from(html)); response.emit('end'); });
+    return new EventEmitter();
+  });
+  const h = createHarness({
+    search: () => ({ items: [item({ sourceUrl: url })], groundingSources: [] }),
+    readSource: readPublicSource,
+  });
+  await h.tick();
+  assert.equal(h.run().itemsRejected, 1);
+  assert.equal(h.state.candidates.length, 0);
+});
+
 test('ambiguous grounded titles cannot substitute for a missing original', async () => {
   const first = 'https://publisher.org/interview/capacity';
   const second = 'https://publisher.org/news/other-interview';
@@ -1070,6 +1104,35 @@ test('a quote reachable only via a credentialed URL is not verified at its publi
   assert.equal(harness.state.viewpoints.length, 0);
   assert.equal(harness.state.candidates[0].sourceUrl, 'https://example.com/interview');
   assert.equal(harness.state.candidates[0].holdReason, 'source_unreadable');
+});
+
+test('an unverified model draft cannot suppress a verified publisher-feed quote at the same URL', async () => {
+  const url = 'https://feed.example.com/leader-1';
+  const h = createHarness({
+    search: () => ({ items: [item({ sourceUrl: url, evidenceQuote: 'This invented statement never appeared on the source page.' })], groundingSources: [] }),
+    leaderFeed: async () => ({ searched: true, candidates: [{
+      url, speaker: 'Leader 1', quote: item().evidenceQuote, dateHint: '2026-12-07',
+    }] }),
+    sources: { [url]: readableSource },
+  });
+  await h.tick();
+  assert.equal(h.run().itemsPublished, 1);
+  assert.equal(h.state.viewpoints[0].evidenceQuote, item().evidenceQuote);
+});
+
+test('a model quote with a different numeric sign cannot inherit publisher-feed verification', async () => {
+  const url = 'https://feed.example.com/leader-1';
+  const quote = 'We expect capacity growth to be -10% before the end of next year.';
+  const h = createHarness({
+    search: () => ({ items: [item({ sourceUrl: url, evidenceQuote: quote.replace('-10%', '10%') })], groundingSources: [] }),
+    leaderFeed: async () => ({ searched: true, candidates: [{
+      url, speaker: 'Leader 1', quote, dateHint: '2026-12-07',
+    }] }),
+    sources: { [url]: { ...readableSource, rawText: `Leader 1: ${quote}` } },
+  });
+  await h.tick();
+  assert.equal(h.run().itemsPublished, 1);
+  assert.equal(h.state.viewpoints[0].evidenceQuote, quote);
 });
 
 test('a failed model search does not discard verified publisher-feed statements', async () => {
