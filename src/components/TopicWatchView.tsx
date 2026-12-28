@@ -334,10 +334,18 @@ function TopicFollow({ navigation, setNavigation }: {
     return () => window.clearInterval(timer);
   }, [activePoolPolling, reloadDaily, reloadFeed, topicId]);
   useEffect(() => {
+    let lastVisibleRefreshAt = 0;
     const checkDay = () => {
       if (!document.hidden) setToday(publicationDate(new Date()));
     };
-    const whenVisible = () => { if (!document.hidden) { checkDay(); refresh(); } };
+    const whenVisible = () => {
+      if (document.hidden) return;
+      checkDay();
+      const now = Date.now();
+      if (now - lastVisibleRefreshAt < 15_000) return;
+      lastVisibleRefreshAt = now;
+      refresh();
+    };
     document.addEventListener('visibilitychange', whenVisible);
     const timer = shouldPoll || monitorAvailability ? window.setInterval(() => {
       if (document.hidden) return;

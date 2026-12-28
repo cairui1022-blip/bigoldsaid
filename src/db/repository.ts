@@ -1045,7 +1045,7 @@ export async function saveIngestedContent(params: {
   try {
     await ensureDatabaseSeeded();
 
-    return await db.transaction(async tx => {
+    const saved = await db.transaction(async tx => {
       await tx.execute(sourceIngestionLock);
       const [raw] = await tx
         .insert(rawContents)
@@ -1119,12 +1119,13 @@ export async function saveIngestedContent(params: {
         .leftJoin(rawContents, eq(atomicViewpoints.rawContentId, rawContents.id))
         .where(inArray(atomicViewpoints.id, insertedIds));
 
-      invalidatePublicReadCache();
       return {
         rawContentId: raw.id,
         viewpoints: rows.map(toViewpointRecord),
       };
     });
+    invalidatePublicReadCache();
+    return saved;
   } catch (error) {
     console.error('saveIngestedContent failed:', error);
     throw new Error('入库保存失败，请检查链接是否重复或稍后重试。', { cause: error });
@@ -1688,12 +1689,21 @@ export async function importGuestWorkspace(userUid: string, deviceId: string, bo
       const sourceIds = book.items.flatMap(item => item.viewpointId ? [item.viewpointId] : []);
       const valid = new Set(sourceIds.length ? (await tx.select({id:atomicViewpoints.id}).from(atomicViewpoints)
         .where(inArray(atomicViewpoints.id,sourceIds))).map(v=>v.id) : []);
-      for (const item of book.items) {
-        await tx.insert(notebookItems).values({
-          notebookId:notebook.id, userUid, guestImportKey:JSON.stringify([userUid,deviceId,book.id,item.id]),
-          itemType:item.itemType, title:item.title, excerpt:item.excerpt, personalNote:item.personalNote,
-          viewpointId:item.viewpointId && valid.has(item.viewpointId) ? item.viewpointId : null, metadata:item.metadata,
-        }).onConflictDoNothing({target:notebookItems.guestImportKey});
+      if (book.items.length) {
+        const rows = book.items.map(item => ({
+          notebookId: notebook.id,
+          userUid,
+          guestImportKey: JSON.stringify([userUid, deviceId, book.id, item.id]),
+          itemType: item.itemType,
+          title: item.title,
+          excerpt: item.excerpt,
+          personalNote: item.personalNote,
+          viewpointId: item.viewpointId && valid.has(item.viewpointId) ? item.viewpointId : null,
+          metadata: item.metadata,
+        }));
+        for (let i = 0; i < rows.length; i += 250) {
+          await tx.insert(notebookItems).values(rows.slice(i, i + 250)).onConflictDoNothing({ target: notebookItems.guestImportKey });
+        }
       }
     }
     await tx.insert(userWatchlists).values({userUid, ...watchlist}).onConflictDoUpdate({
@@ -1787,31 +1797,36 @@ export async function addNotebookItem(
   }
 ): Promise<NotebookItemRecord | null> {
   try {
-    const [nb] = await db
-      .select({ id: researchNotebooks.id })
-      .from(researchNotebooks)
-      .where(and(eq(researchNotebooks.id, notebookId), eq(researchNotebooks.userUid, userUid)))
-      .limit(1);
-    if (!nb) return null;
+    const inserted = await db.transaction(async tx => {
+      const [nb] = await tx
+        .select({ id: researchNotebooks.id })
+        .from(researchNotebooks)
+        .where(and(eq(researchNotebooks.id, notebookId), eq(researchNotebooks.userUid, userUid)))
+        .limit(1);
+      if (!nb) return null;
 
-    const [inserted] = await db
-      .insert(notebookItems)
-      .values({
-        notebookId,
-        userUid,
-        itemType: input.itemType,
-        viewpointId: input.viewpointId ?? null,
-        title: input.title.trim(),
-        excerpt: input.excerpt.trim(),
-        personalNote: input.personalNote?.trim() || null,
-        metadata: input.metadata ?? {},
-      })
-      .returning();
+      const [row] = await tx
+        .insert(notebookItems)
+        .values({
+          notebookId,
+          userUid,
+          itemType: input.itemType,
+          viewpointId: input.viewpointId ?? null,
+          title: input.title.trim(),
+          excerpt: input.excerpt.trim(),
+          personalNote: input.personalNote?.trim() || null,
+          metadata: input.metadata ?? {},
+        })
+        .returning();
 
-    await db
-      .update(researchNotebooks)
-      .set({ updatedAt: new Date() })
-      .where(eq(researchNotebooks.id, notebookId));
+      await tx
+        .update(researchNotebooks)
+        .set({ updatedAt: new Date() })
+        .where(eq(researchNotebooks.id, notebookId));
+
+      return row;
+    });
+    if (!inserted) return null;
 
     let viewpoint: ViewpointRecord | null = null;
     if (inserted.viewpointId) {

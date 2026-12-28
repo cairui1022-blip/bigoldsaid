@@ -245,7 +245,7 @@ export function CredibilityLeaderboardView({
         </select>
 
         <div
-          className="inline-flex items-center rounded-md border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 p-0.5 shrink-0"
+          className="inline-flex max-w-full overflow-x-auto items-center rounded-md border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 p-0.5 shrink-0"
           role="group"
           aria-label={t('复盘范围筛选', 'Filter coverage')}
         >
@@ -273,7 +273,7 @@ export function CredibilityLeaderboardView({
         </div>
 
         <div
-          className="inline-flex items-center rounded-md border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 p-0.5 shrink-0"
+          className="inline-flex max-w-full overflow-x-auto items-center rounded-md border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 p-0.5 shrink-0"
           role="group"
           aria-label={t('排序方式', 'Sort leaderboard')}
         >

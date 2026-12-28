@@ -57,7 +57,7 @@ function RunDetail({ run, source, today, availability, busy, version, action, op
   const [page, setPage] = useState(1);
   const [extra, setExtra] = useState<{ key: string; data?: CoreCandidatePage; error?: boolean }>();
   const [retry, setRetry] = useState(0);
-  const key = `${run.id}/${page}/${version}/${retry}`;
+  const key = `${run.id}/${page}/${version}/${retry}/${run.lastAttemptAt ?? ''}/${run.discovered}`;
   useEffect(() => {
     if (page <= 1) return;
     const controller = new AbortController();
@@ -66,7 +66,7 @@ function RunDetail({ run, source, today, availability, busy, version, action, op
       .catch(() => { if (!controller.signal.aborted) setExtra({ key, error: true }); });
     return () => controller.abort();
     // A fresh summary snapshot also invalidates later candidate pages without resetting pagination.
-  }, [page, run, key]);
+  }, [page, run.id, key]);
   const candidates = page === 1 ? run.candidates : extra?.key === key ? extra.data?.items : undefined;
   return <details id={`core-run-${run.id}`} className="mt-2 scroll-mt-20 rounded-md border border-slate-200 p-2.5 dark:border-slate-800">
     <summary className="cursor-pointer text-xs font-medium">查看运行和候选明细</summary>
@@ -121,21 +121,38 @@ export function CoreSourceSyncRunLog({ date, today, leaders, onSelectEvidence }:
   const active = logs?.key === key ? logs : undefined;
 
   useEffect(() => {
+    setPage(1);
+  }, [date]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void apiGet<Roster>(`${base}/sources`, { noStore: true, signal: controller.signal })
+      .then(data => {
+        if (controller.signal.aborted) return;
+        setRoster(data);
+        setRosterError(false);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setRosterError(true);
+      });
+    return () => controller.abort();
+  }, [version]);
+
+  useEffect(() => {
     const controller = new AbortController();
     const opts = { noStore: true, signal: controller.signal };
     let pending = false;
     const load = async () => {
       if (pending) return;
       pending = true;
-      const [a, b] = await Promise.allSettled([
-        apiGet<Roster>(`${base}/sources`, opts), apiGet<CoreRunLogPage>(`${base}/logs?date=${date}&page=${page}`, opts),
-      ]);
-      pending = false;
-      if (controller.signal.aborted) return;
-      setRosterError(a.status === 'rejected');
-      if (a.status === 'fulfilled') setRoster(a.value);
-      if (b.status === 'fulfilled') setLogs({ key, data: b.value });
-      else setLogs(old => ({ key, data: old?.key === key ? old.data : undefined, error: true }));
+      try {
+        const data = await apiGet<CoreRunLogPage>(`${base}/logs?date=${date}&page=${page}`, opts);
+        if (!controller.signal.aborted) setLogs({ key, data });
+      } catch {
+        if (!controller.signal.aborted) setLogs(old => ({ key, data: old?.key === key ? old.data : undefined, error: true }));
+      } finally {
+        pending = false;
+      }
     };
     void load();
     const timer = date === today ? window.setInterval(() => { if (!document.hidden) void load(); }, 15_000) : undefined;
@@ -151,7 +168,7 @@ export function CoreSourceSyncRunLog({ date, today, leaders, onSelectEvidence }:
   const showPage = active?.data;
   const pageRuns = showPage?.items ?? [];
   const rows = new Map(pageRuns.map(run => [run.sourceId, run]));
-  const sources = (roster?.sources ?? []).filter(s => rows.has(s.id) || (page === 1 && (showPage?.total ?? Infinity) <= CORE_RUN_PAGE_SIZE));
+  const sources = (roster?.sources ?? []).filter(s => rows.has(s.id) || page === 1);
   const firstAnomaly = pageRuns.find(runAnomaly);
   const pageOverview = summarizeCrawlLogDay(pageRuns, CORE_RUN_PAGE_SIZE,
     run => ({ discovered: run.discovered, output: run.published, anomaly: runAnomaly(run) }));

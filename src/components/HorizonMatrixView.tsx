@@ -271,7 +271,7 @@ export function HorizonMatrixView({
         {/* 3-Perspective Segmented Switcher */}
         {timeline && (
           <div
-            className="inline-flex items-center self-start lg:self-auto rounded-lg border border-slate-200 bg-slate-100 p-1 dark:border-slate-800 dark:bg-slate-900 shrink-0"
+            className="inline-flex max-w-full overflow-x-auto items-center self-start lg:self-auto rounded-lg border border-slate-200 bg-slate-100 p-1 dark:border-slate-800 dark:bg-slate-900 shrink-0"
             role="tablist"
             aria-label="预测视角切换"
           >

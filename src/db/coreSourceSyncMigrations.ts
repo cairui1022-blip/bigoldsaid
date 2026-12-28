@@ -55,6 +55,7 @@ export async function ensureCoreSourceSyncSchema(pool: Pool) {
       ALTER TABLE core_sync_candidates ADD COLUMN IF NOT EXISTS transcript_deadline timestamptz;
       CREATE INDEX IF NOT EXISTS core_sync_candidate_run ON core_sync_candidates(run_id);
       CREATE INDEX IF NOT EXISTS core_sync_candidate_due ON core_sync_candidates(next_at, discovered_at);
+      CREATE INDEX IF NOT EXISTS core_sync_candidate_source_next ON core_sync_candidates(source_id, next_at) WHERE next_at IS NOT NULL;
     `);
     for (const row of CORE_SOURCE_CATALOG) {
       await client.query(`INSERT INTO core_sync_sources(id,platform,name,handle) VALUES($1,$2,$3,$4) ON CONFLICT(id) DO NOTHING`,

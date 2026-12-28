@@ -339,6 +339,17 @@ async function startServer() {
     return false;
   };
   const app = express();
+  app.disable('x-powered-by');
+  const trustProxyHops = Number(process.env.TRUST_PROXY_HOPS ?? 1);
+  if (Number.isFinite(trustProxyHops) && trustProxyHops >= 0) {
+    app.set('trust proxy', trustProxyHops);
+  }
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
   app.use(express.json({ limit: '6mb' }));
 
   // Only anonymous reads on these routes may be stored and revalidated.
@@ -429,7 +440,7 @@ async function startServer() {
         return res.status(409).json({ error: '该手机号已注册，请直接登录。' });
       }
 
-      const passwordHash = hashPassword(parsed.data.password);
+      const passwordHash = await hashPassword(parsed.data.password);
       const maskedSuffix = normalized.slice(-4);
       const displayName =
         parsed.data.displayName && parsed.data.displayName.length > 0
@@ -485,7 +496,7 @@ async function startServer() {
       }
 
       const user = await findUserByPhone(normalized);
-      if (!user || !user.passwordHash || !verifyPassword(parsed.data.password, user.passwordHash)) {
+      if (!user || !user.passwordHash || !(await verifyPassword(parsed.data.password, user.passwordHash))) {
         return res.status(401).json({ error: '手机号或密码错误。' });
       }
 
@@ -569,7 +580,7 @@ async function startServer() {
         return res.status(400).json({ error: '管理员密码长度至少需要 8 位字符。' });
       }
 
-      const hash = hashPassword(parsed.data.passcode);
+      const hash = await hashPassword(parsed.data.passcode);
       const claimed = await claimAdminPasscodeHashOnce(hash);
       if (!claimed) {
         return res.status(409).json({ error: '管理员密码已被初始化，请直接输入密码登录。' });
@@ -621,7 +632,7 @@ async function startServer() {
         if (!storedHash) {
           return res.status(409).json({ error: '管理员密码尚未初始化，请先设置初始密码。' });
         }
-        ok = verifyPassword(parsed.data.passcode, storedHash);
+        ok = await verifyPassword(parsed.data.passcode, storedHash);
       }
 
       if (!ok) {
@@ -2312,7 +2323,7 @@ async function startServer() {
 
   const PORT = Number(process.env.PORT || 3000);
   const host = process.env.HOST || '0.0.0.0';
-  app.listen(PORT, host, () => {
+  const server = app.listen(PORT, host, () => {
     console.log(`Server listening on http://${host}:${PORT}`);
     startAutoCrawlScheduler();
     topicWatchScheduler.start();
@@ -2328,6 +2339,17 @@ async function startServer() {
       })().catch(() => { /* Non-fatal; live routes retry on demand. */ });
     }, 3_000).unref();
   });
+
+  const shutdown = (signal: string) => {
+    console.info(`Received ${signal}, shutting down gracefully...`);
+    coreRuntime.stop();
+    server.close(() => {
+      void corePool.end().catch(() => {}).finally(() => process.exit(0));
+    });
+    setTimeout(() => process.exit(1), 10_000).unref();
+  };
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
+  process.once('SIGINT', () => shutdown('SIGINT'));
 }
 
 startServer().catch((err) => {

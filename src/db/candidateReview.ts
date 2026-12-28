@@ -9,6 +9,7 @@ import { DateDetailsSchema } from '../lib/viewpointDateSchema.ts';
 import { dateDetailsError, type DateDetails } from '../lib/viewpointDates.ts';
 import { publicationDate } from '../lib/publicationWindow.ts';
 import { manualPublicSourceUrl, publicEvidenceUrl, sourceKey } from '../lib/sourceEvidence.ts';
+import { invalidatePublicReadCache } from '../lib/serverCache.ts';
 
 const MAX_ROWS = 200;
 export const CandidateBatchSchema = z.object({ rows: z.array(z.unknown()).min(1).max(MAX_ROWS) });
@@ -62,7 +63,7 @@ type CandidateResult = { index: number; status: CandidateStatus; reason?: string
 
 export async function reviewCandidates(rows: unknown[], adminUid?: string, mode: 'batch' | 'manual-source' = 'batch') {
   await ensureDatabaseSeeded();
-  return db.transaction(async tx => {
+  const outcome = await db.transaction(async tx => {
     // Serialize confirmations so every retry checks the records committed by the previous confirmation.
     if (adminUid) await tx.execute(sourceIngestionLock);
     const [people, rawRows, existing] = await Promise.all([
@@ -211,4 +212,8 @@ export async function reviewCandidates(rows: unknown[], adminUid?: string, mode:
       needsReview: results.filter(row => row.status === 'needs_review').length,
     };
   });
+  if (outcome.imported > 0 || outcome.updated > 0) {
+    invalidatePublicReadCache();
+  }
+  return outcome;
 }

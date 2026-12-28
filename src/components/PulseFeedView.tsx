@@ -1,5 +1,5 @@
 import { forecastTarget } from '../lib/forecastTimeline.ts';
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { lazy, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   BookmarkPlus,
   Check,
@@ -30,8 +30,10 @@ import { LeaderAvatar } from './LeaderAvatar.tsx';
 import { ViewpointEvidenceStatus } from './ViewpointEvidenceStatus.tsx';
 import { publicationDate } from '../lib/publicationWindow.ts';
 import { ViewpointDates } from './ViewpointDates.tsx';
-import { DailyBriefingPanel } from './DailyBriefingPanel.tsx';
+import { LazyDialog } from './LazyContent.tsx';
 import { WorkspaceDialog } from './WorkspaceDialog.tsx';
+
+const DailyBriefingPanel = lazy(() => import('./DailyBriefingPanel.tsx').then(m => ({ default: m.DailyBriefingPanel })));
 
 type FeedPage = { viewpoints: ViewpointRecord[]; total: number };
 type FeedResult = { url: string } & ({ data: FeedPage; error?: never } | { data?: never; error: string });
@@ -600,10 +602,10 @@ export function PulseFeedView({
                 {leaderDropdownOpen && (
                   <>
                     <div
-                      className="fixed inset-0 z-20"
+                      className="fixed inset-0 z-30 bg-slate-950/20 sm:bg-transparent"
                       onClick={() => setLeaderDropdownOpen(false)}
                     />
-                    <div className="absolute right-0 mt-1.5 w-80 max-h-96 flex flex-col z-30 bg-white dark:bg-[#141821] border border-slate-200 dark:border-slate-700 rounded-lg shadow-lg p-2 space-y-1.5">
+                    <div className="fixed inset-x-4 top-16 sm:inset-x-auto sm:top-auto sm:absolute sm:right-0 sm:mt-1.5 sm:w-80 max-h-[75dvh] sm:max-h-96 flex flex-col z-40 bg-white dark:bg-[#141821] border border-slate-200 dark:border-slate-700 rounded-lg shadow-lg p-2 space-y-1.5">
                       <div className="flex items-center justify-between px-2 py-1 border-b border-slate-100 dark:border-slate-800 shrink-0">
                         <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
                           勾选追踪人物（共 {leaders.length} 位）
@@ -937,17 +939,17 @@ export function PulseFeedView({
                             <ViewpointEvidenceStatus viewpoint={vp} />
                           </div>
 
-                          <div className="flex items-center gap-3.5 shrink-0 text-xs">
+                          <div className="flex flex-wrap items-start gap-x-3.5 gap-y-2 min-w-0 text-xs">
                             <button
                               type="button"
                               onClick={() => onSelectEvidence(vp)}
-                              className="inline-flex items-center gap-1 font-medium text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap"
+                              className="inline-flex items-center gap-1 py-1 font-medium text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap"
                             >
                               <FileSearch className="w-3.5 h-3.5" />
                               {t('原声溯源', 'Evidence')}
                             </button>
                             <details className="text-slate-600 dark:text-slate-400">
-                              <summary className="cursor-pointer whitespace-nowrap rounded focus-visible:outline-2 focus-visible:outline-blue-600">{t('更多操作', 'More actions')}</summary>
+                              <summary className="cursor-pointer py-1 whitespace-nowrap rounded focus-visible:outline-2 focus-visible:outline-blue-600">{t('更多操作', 'More actions')}</summary>
                               <div className="flex flex-wrap items-center gap-3 pt-2">
                             <button
                               type="button"
@@ -1031,46 +1033,48 @@ export function PulseFeedView({
       )}
       </section>
 
-      <WorkspaceDialog
-        open={active && briefingOpen}
-        label={t('今日 3 分钟早报', 'Daily 3-Minute Briefing')}
-        className="justify-end overscroll-none overflow-hidden"
-        onClose={onCloseBriefing}
-      >
-        <div className="flex h-full w-full max-w-4xl flex-col bg-white shadow-xl dark:bg-[#11141B]">
-          <header className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-200 px-4 py-2 dark:border-slate-800 sm:px-5">
-            <h2 className="text-base font-semibold">{t('今日 3 分钟早报', 'Daily 3-Minute Briefing')}</h2>
-            <button
-              type="button"
-              onClick={onCloseBriefing}
-              className="inline-flex min-h-10 items-center gap-1.5 rounded-md px-2 text-xs font-medium text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
-            >
-              <X className="h-4 w-4" aria-hidden="true" />
-              {t('关闭早报', 'Close briefing')}
-            </button>
-          </header>
-          {briefingNotices && <div className="shrink-0 space-y-2 p-4">{briefingNotices}</div>}
-          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
-            <DailyBriefingPanel
-              active={active && briefingOpen}
-              refreshVersion={refreshVersion}
-              leaders={leaders}
-              onOpenEvidenceById={onOpenEvidenceById}
-              onSelectEvidence={onSelectEvidence}
-              onOpenLeader={onOpenLeader}
-              onStartPkPair={onStartPkPair}
-              onShowRecordedDay={(date) => {
-                shouldFocusResults.current = true;
-                resetAllFilters();
-                setDateBasis('recorded');
-                setDay(date);
-                setAdvancedOpen(false);
-                onCloseBriefing();
-              }}
-            />
+      <LazyDialog open={active && briefingOpen} onClose={onCloseBriefing}>
+        <WorkspaceDialog
+          open={active && briefingOpen}
+          label={t('今日 3 分钟早报', 'Daily 3-Minute Briefing')}
+          className="justify-end overscroll-none overflow-hidden"
+          onClose={onCloseBriefing}
+        >
+          <div className="flex h-full w-full max-w-4xl flex-col bg-white shadow-xl dark:bg-[#11141B]">
+            <header className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-200 px-4 py-2 dark:border-slate-800 sm:px-5">
+              <h2 className="text-base font-semibold">{t('今日 3 分钟早报', 'Daily 3-Minute Briefing')}</h2>
+              <button
+                type="button"
+                onClick={onCloseBriefing}
+                className="inline-flex min-h-10 items-center gap-1.5 rounded-md px-2 text-xs font-medium text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+                {t('关闭早报', 'Close briefing')}
+              </button>
+            </header>
+            {briefingNotices && <div className="shrink-0 space-y-2 p-4">{briefingNotices}</div>}
+            <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+              <DailyBriefingPanel
+                active={active && briefingOpen}
+                refreshVersion={refreshVersion}
+                leaders={leaders}
+                onOpenEvidenceById={onOpenEvidenceById}
+                onSelectEvidence={onSelectEvidence}
+                onOpenLeader={onOpenLeader}
+                onStartPkPair={onStartPkPair}
+                onShowRecordedDay={(date) => {
+                  shouldFocusResults.current = true;
+                  resetAllFilters();
+                  setDateBasis('recorded');
+                  setDay(date);
+                  setAdvancedOpen(false);
+                  onCloseBriefing();
+                }}
+              />
+            </div>
           </div>
-        </div>
-      </WorkspaceDialog>
+        </WorkspaceDialog>
+      </LazyDialog>
     </div>
   );
 }

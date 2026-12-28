@@ -1002,7 +1002,7 @@ export function LeaderChatView({
       {/* Main Two-Pane Workbench */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch min-h-[620px]">
         {/* Left Pane: Leader Skill Directory */}
-        <aside className="hidden lg:flex lg:col-span-4 xl:col-span-3 flex-col rounded-lg bg-white dark:bg-[#11141B] border border-slate-200 dark:border-slate-800 overflow-hidden max-h-[calc(100vh-14.5rem)] min-h-[620px]">
+        <aside className="hidden lg:flex lg:col-span-4 xl:col-span-3 flex-col rounded-lg bg-white dark:bg-[#11141B] border border-slate-200 dark:border-slate-800 overflow-hidden max-h-[calc(100dvh-14.5rem)] min-h-[420px] lg:min-h-[620px]">
           <div className="p-3 border-b border-slate-200 dark:border-slate-800">
             <div className="relative">
               <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -1056,7 +1056,7 @@ export function LeaderChatView({
         </aside>
 
         {/* Right Pane: Active Skill Conversation Canvas */}
-        <section className="lg:col-span-8 xl:col-span-9 flex flex-col rounded-lg bg-white dark:bg-[#11141B] border border-slate-200 dark:border-slate-800 overflow-hidden max-h-[calc(100vh-14.5rem)] min-h-[620px]">
+        <section className="lg:col-span-8 xl:col-span-9 flex flex-col rounded-lg bg-white dark:bg-[#11141B] border border-slate-200 dark:border-slate-800 overflow-hidden h-[calc(100dvh-12rem)] min-h-[420px] lg:h-auto lg:max-h-[calc(100dvh-14.5rem)] lg:min-h-[620px]">
           {activeLeader && skill ? (
             <>
               {/* Chat Header */}

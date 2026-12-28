@@ -53,7 +53,7 @@ function readEncryptedKey(read: SettingRead): Promise<EncryptedSetting> {
 }
 
 export async function getDeepSeekCredential(): Promise<{ key: string | null; isCurrent: () => boolean }> {
-  for (;;) {
+  for (let attempt = 0; attempt < 5; attempt++) {
     const read = settingRead;
     let entry: EncryptedSetting;
     try {
@@ -76,6 +76,7 @@ export async function getDeepSeekCredential(): Promise<{ key: string | null; isC
       throw new AiServiceError('无法读取 DeepSeek API Key，请在管理端重新保存。', 503, 'AUTH_ERROR');
     }
   }
+  throw new AiServiceError('暂时无法读取 DeepSeek 配置，请稍后重试。', 503, 'MODEL_ERROR');
 }
 
 export async function getDeepSeekApiKey(): Promise<string | null> {

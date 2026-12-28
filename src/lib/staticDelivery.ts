@@ -46,7 +46,7 @@ export function mountProductionFrontend(app: Application, distDir: string): void
     // Older clients may send image/* or */* even though they cannot decode WebP.
     const supportsWebp = req.accepts().some(type => type.toLowerCase() === 'image/webp');
     if (supportsWebp && req.accepts('image/webp', 'image/jpeg') === 'image/webp') {
-      return res.sendFile(webp, { root: portraitDir });
+      return res.sendFile(webp, { root: portraitDir, maxAge: '7d' });
     }
     return next();
   });
@@ -55,7 +55,11 @@ export function mountProductionFrontend(app: Application, distDir: string): void
     index: false,
     redirect: false,
     setHeaders: (res, filename) => {
-      if (filename.endsWith('.html')) res.setHeader('Cache-Control', 'no-cache');
+      if (filename.endsWith('.html')) {
+        res.setHeader('Cache-Control', 'no-cache');
+      } else if (/\.(?:webp|jpe?g|png|svg|ico|woff2?)$/i.test(filename)) {
+        res.setHeader('Cache-Control', 'public, max-age=604800');
+      }
     },
   }));
   app.use(['/assets', '/src/assets'], (_req, res) => missingAsset(res));

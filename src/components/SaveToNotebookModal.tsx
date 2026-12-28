@@ -94,7 +94,7 @@ export function SaveToNotebookModal() {
       <form
         onSubmit={handleSubmit}
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-lg rounded-xl bg-white dark:bg-[#11141B] border border-slate-200 dark:border-slate-800 p-5 space-y-4"
+        className="w-full max-w-lg max-h-[90dvh] overflow-y-auto overscroll-contain rounded-xl bg-white dark:bg-[#11141B] border border-slate-200 dark:border-slate-800 p-5 space-y-4"
       >
         <div className="flex items-start justify-between gap-3">
           <div>

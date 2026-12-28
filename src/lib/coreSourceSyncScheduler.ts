@@ -26,19 +26,21 @@ export interface CoreSourceTickDeps {
   onError?: () => void;
 }
 
-export async function runCoreSourceTick(now: Date, deps: CoreSourceTickDeps): Promise<void> {
-  if (!deps.enabled.length && !deps.recordBlocked) return;
+export async function runCoreSourceTick(now: Date, deps: CoreSourceTickDeps): Promise<boolean> {
+  if (!deps.enabled.length && !deps.recordBlocked) return false;
   await deps.prepare?.();
   const day = publicationDate(now);
   if (now.getTime() - beijingDayBounds(day).start.getTime() >= SCHEDULE_MS) {
     await deps.recordBlocked?.(day, now);
     if (deps.enabled.length) await deps.repo.enqueueDay(day, deps.enabled);
   }
-  if (!deps.enabled.length) return;
+  if (!deps.enabled.length) return false;
+  let hadWork = false;
   for (let count = 0; count < BATCH_SIZE; count++) {
     const started = deps.clock?.() ?? now;
     const lease = await deps.repo.claimDue(started, deps.enabled);
     if (!lease) break;
+    hadWork = true;
     let result: DiscoveryResult;
     try {
       result = await deps.discover(lease, started);
@@ -58,24 +60,37 @@ export async function runCoreSourceTick(now: Date, deps: CoreSourceTickDeps): Pr
     }
   }
   await deps.afterDiscovery?.(deps.clock?.() ?? now);
+  return hadWork;
 }
 
 export function createCoreSourceScheduler(deps: CoreSourceTickDeps) {
-  let interval: ReturnType<typeof setInterval> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let running = false;
   let busy = false;
+  const scheduleNext = (delayMs: number) => {
+    if (!running) return;
+    clearTimeout(timer);
+    timer = setTimeout(wake, delayMs);
+    timer.unref();
+  };
   const wake = () => {
-    if (!interval || busy) return;
+    if (!running || busy) return;
     busy = true;
-    void runCoreSourceTick(deps.clock?.() ?? new Date(), deps).catch(() => deps.onError?.()).finally(() => { busy = false; });
+    void runCoreSourceTick(deps.clock?.() ?? new Date(), deps)
+      .then(hadWork => scheduleNext(hadWork ? 20_000 : 120_000))
+      .catch(() => {
+        deps.onError?.();
+        scheduleNext(60_000);
+      })
+      .finally(() => { busy = false; });
   };
   return {
     start() {
-      if (interval || (!deps.enabled.length && !deps.recordBlocked)) return;
-      interval = setInterval(wake, 20_000);
-      interval.unref();
+      if (running || (!deps.enabled.length && !deps.recordBlocked)) return;
+      running = true;
       wake();
     },
     wake,
-    stop() { clearInterval(interval); interval = undefined; },
+    stop() { running = false; clearTimeout(timer); timer = undefined; },
   };
 }

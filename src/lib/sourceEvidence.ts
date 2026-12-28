@@ -123,3 +123,46 @@ export function sourceKey(value: string) {
   url.searchParams.sort();
   return `${host}${url.port ? `:${url.port}` : ''}${url.pathname.replace(/\/+$/, '')}${url.search}`;
 }
+
+function isSafePublicRedirectHop(rawUrl: string): URL | null {
+  const parsed = manualPublicSourceUrl(rawUrl);
+  if (!parsed) return null;
+  const host = parsed.hostname.toLowerCase();
+  if (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '0.0.0.0' ||
+    host === '::1' ||
+    host.startsWith('169.254.') ||
+    host.startsWith('10.') ||
+    host.startsWith('192.168.') ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+  ) {
+    return null;
+  }
+  return parsed;
+}
+
+export async function resolveSafeGroundingUrl(uri: string): Promise<string> {
+  const isGroundingRedirect = (url: URL) =>
+    url.hostname === 'vertexaisearch.cloud.google.com' && url.pathname.includes('grounding-api-redirect');
+  let current = isSafePublicRedirectHop(uri.trim());
+  if (!current || !isGroundingRedirect(current)) return uri;
+  const requestHeaders = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
+  };
+  for (let hop = 0; current && hop < 5; hop++) {
+    if (!isGroundingRedirect(current)) return publicCrawlCitationUrl(current.href)?.href ?? uri;
+    const signal = AbortSignal.timeout(5000);
+    try {
+      const res = await fetch(current.href, { method: 'HEAD', redirect: 'manual', headers: requestHeaders, signal });
+      res.body?.cancel().catch(() => {});
+      const location = res.headers.get('location');
+      if (res.status < 300 || res.status >= 400 || !location) return uri;
+      current = isSafePublicRedirectHop(new URL(location, current).href);
+    } catch {
+      return uri;
+    }
+  }
+  return current && !isGroundingRedirect(current) ? (publicCrawlCitationUrl(current.href)?.href ?? uri) : uri;
+}

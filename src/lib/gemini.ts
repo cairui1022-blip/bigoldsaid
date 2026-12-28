@@ -21,7 +21,7 @@ import { AiServiceError } from './aiServiceError.ts';
 import { quoteAttributedToSpeaker } from './autoCrawlVerify.ts';
 import { crawlOriginalExcerpt, readCrawlOriginals, type CrawlOriginal } from './crawlOriginalSources.ts';
 import { generateDeepSeekContent, getDeepSeekApiKey, getDeepSeekCredential, type TextGenerationRequest, type TextGenerationResponse } from './deepseek.ts';
-import { publicCrawlCitationUrl, publicEvidenceUrl, sourceKey } from './sourceEvidence.ts';
+import { publicCrawlCitationUrl, publicEvidenceUrl, resolveSafeGroundingUrl, sourceKey } from './sourceEvidence.ts';
 import { validPublicationDay } from './publicationWindow.ts';
 import { containsTopicExcerpt, foldTopicText } from './topicWatchText.ts';
 
@@ -1234,26 +1234,6 @@ export interface ForecastVerificationResult {
   sources: Array<{ title: string; url: string }>;
 }
 
-async function resolveGroundingUrl(uri: string): Promise<string> {
-  if (!uri.includes('grounding-api-redirect')) return uri;
-  try {
-    const res = await fetch(uri, {
-      method: 'GET',
-      redirect: 'follow',
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
-      },
-      signal: AbortSignal.timeout(5000),
-    });
-    if (res.url && /^https?:\/\//i.test(res.url) && !res.url.includes('grounding-api-redirect')) {
-      return res.url;
-    }
-  } catch {
-    // Keep original URI fallback if redirect resolution times out
-  }
-  return uri;
-}
-
 /**
  * Uses live search grounding to verify whether a dated
  * prediction/company plan/policy goal has been fulfilled, partially met,
@@ -1325,7 +1305,7 @@ export async function verifyForecastOutcomeWithSearch(params: {
 
   const resolvedSources: Array<{ title: string; url: string }> = [];
   for (const chunk of webChunks.slice(0, 4)) {
-    const resolvedUrl = await resolveGroundingUrl(chunk.uri);
+    const resolvedUrl = await resolveSafeGroundingUrl(chunk.uri);
     if (!resolvedSources.some((s) => s.url === resolvedUrl)) {
       resolvedSources.push({
         title: chunk.title?.trim() || resolvedUrl,

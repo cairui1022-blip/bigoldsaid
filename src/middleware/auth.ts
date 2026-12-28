@@ -48,14 +48,15 @@ async function resolveBearerUser(token: string): Promise<AuthUser | null> {
   // 2. Otherwise verify Firebase ID token (Google Auth)
   try {
     const decodedToken = await adminAuth.verifyIdToken(token);
+    const verifiedEmail = decodedToken.email_verified === true ? (decodedToken.email ?? null) : null;
     const synced = await getOrCreateUser(
       decodedToken.uid,
-      decodedToken.email ?? null,
+      verifiedEmail,
       decodedToken.name ?? null
     );
     return {
       uid: decodedToken.uid,
-      email: synced?.email ?? decodedToken.email ?? null,
+      email: synced?.email ?? verifiedEmail,
       phone: synced?.phone ?? null,
       name: synced?.displayName ?? decodedToken.name ?? null,
       role: synced?.role === 'admin' ? 'admin' : 'user',

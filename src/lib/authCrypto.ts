@@ -1,4 +1,7 @@
 import crypto from 'crypto';
+import { promisify } from 'util';
+
+const scryptAsync = promisify(crypto.scrypt);
 
 const SESSION_SECRET: string =
   process.env.AUTH_SESSION_SECRET && process.env.AUTH_SESSION_SECRET.trim().length >= 16
@@ -19,19 +22,19 @@ export interface SessionTokenPayload {
   exp: number;
 }
 
-export function hashPassword(password: string): string {
+export async function hashPassword(password: string): Promise<string> {
   const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(password, salt, SCRYPT_KEYLEN).toString('hex');
-  return `${salt}:${derived}`;
+  const derived = (await scryptAsync(password, salt, SCRYPT_KEYLEN)) as Buffer;
+  return `${salt}:${derived.toString('hex')}`;
 }
 
-export function verifyPassword(password: string, storedHash: string): boolean {
+export async function verifyPassword(password: string, storedHash: string): Promise<boolean> {
   const parts = storedHash.split(':');
   if (parts.length !== 2) return false;
   const [salt, keyHex] = parts;
   if (!salt || !keyHex) return false;
   try {
-    const derived = crypto.scryptSync(password, salt, SCRYPT_KEYLEN);
+    const derived = (await scryptAsync(password, salt, SCRYPT_KEYLEN)) as Buffer;
     const expected = Buffer.from(keyHex, 'hex');
     if (derived.length !== expected.length) return false;
     return crypto.timingSafeEqual(derived, expected);
@@ -123,10 +126,23 @@ export function normalizePhoneNumber(countryCode: string, rawPhone: string): str
 
 // Simple in-memory sliding-window rate limiter for auth endpoints
 const rateBuckets = new Map<string, number[]>();
+const MAX_RATE_BUCKET_KEYS = 5000;
 
 export function checkRateLimit(key: string, maxRequests = 15, windowMs = 15 * 60 * 1000): boolean {
   const now = Date.now();
   const windowStart = now - windowMs;
+  if (rateBuckets.size >= MAX_RATE_BUCKET_KEYS && !rateBuckets.has(key)) {
+    for (const [k, timestamps] of rateBuckets) {
+      if (!timestamps.some((ts) => ts > windowStart)) {
+        rateBuckets.delete(k);
+      }
+    }
+    while (rateBuckets.size >= MAX_RATE_BUCKET_KEYS) {
+      const oldestKey = rateBuckets.keys().next().value;
+      if (oldestKey === undefined) break;
+      rateBuckets.delete(oldestKey);
+    }
+  }
   const existing = (rateBuckets.get(key) ?? []).filter((ts) => ts > windowStart);
   if (existing.length >= maxRequests) {
     rateBuckets.set(key, existing);
