@@ -299,3 +299,67 @@ export function formatNotebookMarkdown(notebook: ResearchNotebookRecord): string
 
   return lines.join('\n');
 }
+
+export function formatNotebookMemo(notebook: ResearchNotebookRecord): string {
+  const predictions = notebook.items.filter(item => item.viewpoint?.viewpointType === 'prediction');
+  const judgments = notebook.items.filter(item => item.itemType === 'viewpoint' && item.viewpoint?.viewpointType !== 'prediction');
+  const aiAnalyses = notebook.items.filter(item => item.itemType === 'chat' || item.itemType === 'roundtable');
+  const customNotes = notebook.items.filter(item => item.itemType === 'custom_note' || item.itemType === 'bridge');
+  const leaderNames = [...new Set(notebook.items.map(i => i.viewpoint?.leader.nameCn || i.viewpoint?.leader.name).filter(Boolean))];
+
+  const lines: string[] = [
+    `# 投研备忘录（Memo）：${notebook.title}`,
+    `> 赛道：${notebook.domainTag} ｜ 归档素材：${notebook.items.length} 条 ｜ 涉及人物：${leaderNames.join('、') || '多方综合'} ｜ 更新：${formatDateShort(notebook.updatedAt)}`,
+    '',
+    '## 一、核心研究假设（Thesis）',
+    notebook.thesisSummary?.trim() || '（待补充核心研究假设）',
+    '',
+  ];
+
+  if (predictions.length > 0) {
+    lines.push(`## 二、关键预测与时间刻度（${predictions.length} 条）`, '');
+    predictions.forEach((item, idx) => {
+      const vp = item.viewpoint!;
+      const name = vp.leader.nameCn || vp.leader.name;
+      const horizon = vp.targetYear ? `${vp.targetYear}年` : vp.timeHorizon !== 'none' ? vp.timeHorizon : '待定';
+      const date = vp.sourceDateVerified ? formatDateShort(vp.publishedAt) : '待核日期';
+      lines.push(`${idx + 1}. **${name}**（目标期：${horizon}，${date}）：${vp.summary} [^${idx + 1}]`);
+      if (item.personalNote?.trim()) lines.push(`   - 研判附注：${item.personalNote.trim()}`);
+    });
+    lines.push('');
+  }
+
+  if (judgments.length > 0) {
+    lines.push(`## 三、核心判断与原声论据（${judgments.length} 条）`, '');
+    judgments.forEach((item) => {
+      const vp = item.viewpoint;
+      const speaker = vp ? (vp.leader.nameCn || vp.leader.name) : item.title;
+      const date = vp ? (vp.sourceDateVerified ? formatDateShort(vp.publishedAt) : '待核日期') : '';
+      lines.push(`- **${speaker}**${date ? `（${date}）` : ''}：${vp?.summary ?? item.title}`);
+      if (vp?.evidenceQuote) lines.push(`  > 「${vp.evidenceQuote}」`);
+      if (item.personalNote?.trim()) lines.push(`  - 研判附注：${item.personalNote.trim()}`);
+    });
+    lines.push('');
+  }
+
+  if (aiAnalyses.length > 0 || customNotes.length > 0) {
+    lines.push('## 四、推演纪要与独立笔记', '');
+    [...customNotes, ...aiAnalyses].forEach(item => {
+      const tag = item.itemType === 'chat' || item.itemType === 'roundtable' ? 'AI 推演 · 非本人言论' : NOTEBOOK_ITEM_LABELS[item.itemType];
+      lines.push(`- **[${tag}] ${item.title}**：${item.excerpt.replace(/\s+/g, ' ').slice(0, 220)}`);
+      if (item.personalNote?.trim()) lines.push(`  - 研判附注：${item.personalNote.trim()}`);
+    });
+    lines.push('');
+  }
+
+  const cited = notebook.items.filter(i => i.viewpoint?.source?.sourceUrl);
+  if (cited.length > 0) {
+    lines.push('---', '## 附：原声溯源脚标', '');
+    cited.forEach((item, idx) => {
+      const vp = item.viewpoint!;
+      lines.push(`[^${idx + 1}] ${vp.leader.name} (${formatDateShort(vp.publishedAt)}): ${vp.source?.sourceUrl}`);
+    });
+  }
+
+  return lines.join('\n');
+}

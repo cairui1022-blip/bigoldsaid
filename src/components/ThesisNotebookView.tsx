@@ -15,6 +15,7 @@ import {
   formatDateShort,
   formatNotebookItemExcerpt,
   formatNotebookMarkdown,
+  formatNotebookMemo,
   NOTEBOOK_ITEM_LABELS,
 } from '../lib/format.ts';
 import { useAuth } from '../context/AuthContext.tsx';
@@ -72,6 +73,7 @@ export function ThesisNotebookView({
   const [itemNoteDraft, setItemNoteDraft] = useState('');
 
   const [copiedMd, setCopiedMd] = useState(false);
+  const [copiedMemo, setCopiedMemo] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
@@ -149,6 +151,18 @@ export function ThesisNotebookView({
       await navigator.clipboard.writeText(md);
       setCopiedMd(true);
       setTimeout(() => setCopiedMd(false), 1800);
+    } catch {
+      // Clipboard blocked
+    }
+  };
+
+  const handleCopyMemo = async () => {
+    if (!activeNotebook) return;
+    const memo = formatNotebookMemo(activeNotebook);
+    try {
+      await navigator.clipboard.writeText(memo);
+      setCopiedMemo(true);
+      setTimeout(() => setCopiedMemo(false), 1800);
     } catch {
       // Clipboard blocked
     }
@@ -383,7 +397,18 @@ export function ThesisNotebookView({
                     </h2>
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      onClick={() => void handleCopyMemo()}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-blue-200 bg-blue-50/70 text-blue-700 hover:bg-blue-100/80 dark:border-blue-800 dark:bg-blue-950/40 dark:text-blue-300 whitespace-nowrap"
+                    >
+                      {copiedMemo ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-600" />
+                      ) : (
+                        <FileText className="w-3.5 h-3.5" />
+                      )}
+                      {copiedMemo ? '已复制 Memo' : '复制投研 Memo'}
+                    </button>
                     <button
                       onClick={() => void handleCopyMarkdown()}
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"

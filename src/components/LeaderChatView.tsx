@@ -60,6 +60,7 @@ function readStoredRoundtables(): RoundtableResponse[] {
 interface LeaderChatViewProps {
   leaders: LeaderRecord[];
   initialLeaderId?: string | null;
+  initialPromptDraft?: { leaderId: string; text: string; key: number } | null;
   onSelectEvidence: (vp: ViewpointRecord) => void;
   onOpenLeader: (leaderId: string) => void;
 }
@@ -85,6 +86,7 @@ const INPUT_TEMPLATES = [
 export function LeaderChatView({
   leaders,
   initialLeaderId,
+  initialPromptDraft,
   onSelectEvidence,
   onOpenLeader,
 }: LeaderChatViewProps) {
@@ -204,6 +206,13 @@ export function LeaderChatView({
       setMode('single');
     }
   }, [initialLeaderId]);
+
+  useEffect(() => {
+    if (!initialPromptDraft?.text) return;
+    setSelectedLeaderId(initialPromptDraft.leaderId);
+    setMode('single');
+    setInput(initialPromptDraft.text);
+  }, [initialPromptDraft]);
 
   useEffect(() => {
     if (!selectedLeaderId && leaders.length > 0) {

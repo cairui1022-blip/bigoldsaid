@@ -504,6 +504,11 @@ function TopicFollow({ navigation, setNavigation }: {
           {keyword && !!feed?.data?.total && <p role="status" className={quiet}>匹配 {feed.data.total} 条观点</p>}
           {feed?.data?.total === 0 && !feed.error && <div className={`${surface} ${quiet} space-y-2 p-4`}>
             <p>{noResults}</p>
+            {scope === 'today' && sync?.latest && sync.latest.day === today && sync.latest.discovered > 0 && (
+              <p className="text-xs text-slate-600 dark:text-slate-300">
+                今日已从公开渠道检索到 {sync.latest.discovered} 条线索（核验未通过 {sync.latest.blocked} 条），暂无同时满足「可信发布日期 + 本人原话」的新观点入池。
+              </p>
+            )}
             {scope !== 'history' && <button type="button" className={button} onClick={() => changeNavigation({ scope: 'history', page: 1 })}>查看历史观点</button>}
           </div>}
           {feed?.data?.items.map(item => <article key={item.evidenceKey} className={`${surface} space-y-2 p-4`}>

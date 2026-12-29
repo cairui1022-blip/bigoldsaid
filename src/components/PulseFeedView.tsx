@@ -6,6 +6,7 @@ import {
   ChevronDown,
   Copy,
   FileSearch,
+  MessageSquare,
   Newspaper,
   Scale,
   Search,
@@ -16,6 +17,7 @@ import {
 import { apiGet, getCachedApiGet, invalidateApiCache } from '../lib/api.ts';
 import { DOMAIN_TAGS } from '../lib/constants.ts';
 import {
+  formatDateShort,
   formatMarkdownCitation,
   formatTimestampSec,
   PLATFORM_LABELS,
@@ -49,7 +51,9 @@ interface PulseFeedViewProps {
   onOpenEvidenceById: (id: string, trigger: HTMLElement) => Promise<void>;
   onSelectEvidence: (vp: ViewpointRecord) => void;
   onOpenLeader: (leaderId: string) => void;
+  onOpenCredibility?: () => void;
   onOpenForecastTimeline: () => void;
+  onChatWithLeader?: (leaderId: string, initialPrompt?: string) => void;
   onStartPk: (leaderId: string, domainTag: string) => void;
   onStartPkPair: (leaderAId: string, leaderBId: string, domainTag: string) => void;
 }
@@ -76,12 +80,44 @@ export function PulseFeedView({
   onOpenEvidenceById,
   onSelectEvidence,
   onOpenLeader,
+  onOpenCredibility,
   onOpenForecastTimeline,
+  onChatWithLeader,
   onStartPk,
   onStartPkPair,
 }: PulseFeedViewProps) {
   const { followedLeaderIds, followedDomains, openSaveToNotebook } = useResearchWorkspace();
   const { lang, t } = useLanguage();
+  const [credibilityByLeader, setCredibilityByLeader] = useState<
+    Record<string, { accuracyRate: number | null; reviewedCount: number; isRanked: boolean }>
+  >({});
+
+  useEffect(() => {
+    if (!active) return;
+    let cancelled = false;
+    apiGet<{
+      leaders?: Array<{
+        leader: { id: string };
+        metrics: { accuracyRate: number | null; reviewedCount: number; isRanked: boolean };
+      }>;
+    }>('/api/leaderboard/credibility')
+      .then((res) => {
+        if (cancelled || !Array.isArray(res.leaders)) return;
+        const map: Record<string, { accuracyRate: number | null; reviewedCount: number; isRanked: boolean }> = {};
+        for (const item of res.leaders) {
+          if (item.metrics.reviewedCount > 0) {
+            map[item.leader.id] = {
+              accuracyRate: item.metrics.accuracyRate,
+              reviewedCount: item.metrics.reviewedCount,
+              isRanked: item.metrics.isRanked,
+            };
+          }
+        }
+        setCredibilityByLeader(map);
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [active, refreshVersion]);
   const [watchlistOnly, setWatchlistOnly] = useState(false);
   const [dateBasis, setDateBasis] = useState<'source' | 'recorded'>('source');
   const [day, setDay] = useState('');
@@ -846,6 +882,7 @@ export function PulseFeedView({
                   {group.items.map((vp) => {
                     const ts = formatTimestampSec(vp.videoTimestampSec);
                     const target = vp.viewpointType === 'prediction' ? forecastTarget(vp) : null;
+                    const cred = credibilityByLeader[vp.leader.id];
                     return (
                       <article
                         key={vp.id}
@@ -875,6 +912,24 @@ export function PulseFeedView({
                             <span className="text-slate-400 dark:text-slate-500">
                               {vp.leader.company}
                             </span>
+                            {cred && (
+                              <button
+                                type="button"
+                                onClick={() => onOpenCredibility?.()}
+                                title={t('查看人物预测信用榜', 'View forecast credibility leaderboard')}
+                                className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-mono tabular-nums font-medium transition-colors ${
+                                  cred.isRanked && cred.accuracyRate !== null
+                                    ? cred.accuracyRate >= 0.7
+                                      ? 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                      : 'bg-blue-50 text-blue-700 hover:bg-blue-100 dark:bg-blue-950/60 dark:text-blue-300'
+                                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300'
+                                }`}
+                              >
+                                {cred.isRanked && cred.accuracyRate !== null
+                                  ? t(`兑现 ${Math.round(cred.accuracyRate * 100)}% · ${cred.reviewedCount}`, `${Math.round(cred.accuracyRate * 100)}% acc · ${cred.reviewedCount}`)
+                                  : t(`已复盘 ${cred.reviewedCount}`, `${cred.reviewedCount} rev`)}
+                              </button>
+                            )}
                             <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">
                               ·
                             </span>
@@ -990,6 +1045,24 @@ export function PulseFeedView({
                               <Scale className="w-3.5 h-3.5" />
                               PK
                             </button>
+                            {onChatWithLeader && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onChatWithLeader(
+                                    vp.leader.id,
+                                    lang === 'en'
+                                      ? `Regarding your statement (${formatDateShort(vp.publishedAt)}): "${vp.summary}" — what are the key premises and latest updates behind this view?`
+                                      : `关于你在 ${formatDateShort(vp.publishedAt)} 提到的「${vp.summary}」，能结合你的思考框架展开讲讲背后的核心前提与最新进展吗？`
+                                  )
+                                }
+                                className="inline-flex items-center gap-1 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 whitespace-nowrap"
+                                title={t('带着这条观点向他追问', 'Ask follow-up in Leader Chat')}
+                              >
+                                <MessageSquare className="w-3.5 h-3.5" />
+                                {t('追问', 'Ask')}
+                              </button>
+                            )}
                               </div>
                             </details>
                           </div>

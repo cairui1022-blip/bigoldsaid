@@ -217,6 +217,7 @@ function WorkspaceShell({
   const pulseScroll = useRef(0);
   const [selectedLeaderId, setSelectedLeaderId] = useState<string | null>(null);
   const [chatLeaderId, setChatLeaderId] = useState<string | null>(null);
+  const [chatPromptDraft, setChatPromptDraft] = useState<{ leaderId: string; text: string; key: number } | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const prefetchedTabs = useRef(new Set<NavTab>());
 
@@ -389,8 +390,11 @@ function WorkspaceShell({
     navigateTab('leaders');
   };
 
-  const handleOpenChatWithLeader = (leaderId: string) => {
+  const handleOpenChatWithLeader = (leaderId: string, initialPrompt?: string) => {
     setChatLeaderId(leaderId);
+    if (initialPrompt?.trim()) {
+      setChatPromptDraft({ leaderId, text: initialPrompt.trim(), key: Date.now() });
+    }
     navigateTab('chat');
   };
 
@@ -676,7 +680,9 @@ function WorkspaceShell({
                 onOpenEvidenceById={openEvidenceById}
                 onSelectEvidence={selectEvidence}
                 onOpenLeader={handleOpenLeader}
+                onOpenCredibility={() => navigateTab('credibility')}
                 onOpenForecastTimeline={() => navigateTab('matrix')}
+                onChatWithLeader={handleOpenChatWithLeader}
                 onStartPk={(leaderId, domainTag) => handleStartPk(leaderId, domainTag)}
                 onStartPkPair={handleStartPkPair}
               />
@@ -732,6 +738,7 @@ function WorkspaceShell({
               <LeaderChatView
                 leaders={leaders}
                 initialLeaderId={chatLeaderId}
+                initialPromptDraft={chatPromptDraft}
                 onSelectEvidence={selectEvidence}
                 onOpenLeader={handleOpenLeader}
               />
