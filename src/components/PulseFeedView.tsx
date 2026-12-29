@@ -1,4 +1,3 @@
-import { forecastTarget } from '../lib/forecastTimeline.ts';
 import React, { lazy, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   BookmarkCheck,
@@ -20,13 +19,14 @@ import { apiGet, getCachedApiGet, invalidateApiCache } from '../lib/api.ts';
 import { DOMAIN_TAGS } from '../lib/constants.ts';
 import { MIN_CREDIBILITY_SAMPLE } from '../lib/credibility.ts';
 import {
+  forecastTargetLabelLite,
   formatDateShort,
   formatMarkdownCitation,
   formatTimestampSec,
   PLATFORM_LABELS,
   VIEWPOINT_TYPE_LABELS,
   viewpointExcerptLabel,
-} from '../lib/format.ts';
+} from '../lib/formatLite.ts';
 import { matchesLeaderQuery } from '../lib/leaderSearch.ts';
 import { localizeDomain, useLanguage } from '../context/LanguageContext.tsx';
 import { useResearchWorkspace } from '../context/ResearchWorkspaceContext.tsx';
@@ -892,11 +892,26 @@ export function PulseFeedView({
                   </span>
                 </header>
 
-                {/* Hairline-Divided Feed Entries */}
+                {/* Hairline-Divided Feed Entries (clustered by same leader + same source URL within the day) */}
                 <div className="divide-y divide-slate-200/80 dark:divide-slate-800">
-                  {group.items.map((vp) => {
+                  {(() => {
+                    const clusters: Array<{ primary: ViewpointRecord; extras: ViewpointRecord[] }> = [];
+                    const clusterMap = new Map<string, { primary: ViewpointRecord; extras: ViewpointRecord[] }>();
+                    for (const item of group.items) {
+                      const srcUrl = item.source?.sourceUrl?.trim();
+                      const key = srcUrl ? `${item.leader.id}::${srcUrl}` : '';
+                      const existing = key ? clusterMap.get(key) : undefined;
+                      if (existing) {
+                        existing.extras.push(item);
+                      } else {
+                        const cluster = { primary: item, extras: [] as ViewpointRecord[] };
+                        if (key) clusterMap.set(key, cluster);
+                        clusters.push(cluster);
+                      }
+                    }
+                    return clusters.map(({ primary: vp, extras }) => {
                     const ts = formatTimestampSec(vp.videoTimestampSec);
-                    const target = vp.viewpointType === 'prediction' ? forecastTarget(vp) : null;
+                    const targetLabel = vp.viewpointType === 'prediction' ? forecastTargetLabelLite(vp) : null;
                     const cred = credibilityByLeader[vp.leader.id];
                     const followed = isLeaderFollowed(vp.leader.id);
                     const isSaved = savedViewpointIds.has(vp.id);
@@ -978,7 +993,7 @@ export function PulseFeedView({
                           {vp.viewpointType === 'prediction' && (
                             <span className="font-mono tabular-nums font-semibold text-blue-700 dark:text-blue-400 shrink-0">
                               {t('目标期 ', 'Target ')}
-                              {target?.label ?? t('待确认', 'TBD')}
+                              {targetLabel ?? t('待确认', 'TBD')}
                             </span>
                           )}
                         </div>
@@ -1104,9 +1119,53 @@ export function PulseFeedView({
                             </details>
                           </div>
                         </div>
+
+                        {extras.length > 0 && (
+                          <details className="mt-1 border-t border-slate-100 pt-2 dark:border-slate-800/80">
+                            <summary className="cursor-pointer text-xs font-medium text-blue-700 hover:underline dark:text-blue-400">
+                              {t(`同来源还有 ${extras.length} 条观点（展开查看）`, `${extras.length} more viewpoint(s) from this source`)}
+                            </summary>
+                            <ul className="mt-2 space-y-2 pl-3 border-l-2 border-slate-200 dark:border-slate-700">
+                              {extras.map((extra) => {
+                                const extraTarget = extra.viewpointType === 'prediction' ? forecastTargetLabelLite(extra) : null;
+                                return (
+                                  <li key={extra.id} className="space-y-0.5 text-xs">
+                                    <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                                      <button
+                                        type="button"
+                                        onClick={() => onSelectEvidence(extra, viewpoints)}
+                                        className="text-left font-medium text-slate-800 hover:text-blue-700 hover:underline dark:text-slate-200 dark:hover:text-blue-400"
+                                      >
+                                        {extra.summary}
+                                      </button>
+                                      {extraTarget && (
+                                        <span className="font-mono tabular-nums text-[10px] text-blue-700 dark:text-blue-400 shrink-0">
+                                          {extraTarget}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="flex flex-wrap items-center gap-x-2 text-[11px] text-slate-500 dark:text-slate-400">
+                                      <span>{localizeDomain(extra.domainTag, lang)}</span>
+                                      <span aria-hidden="true">·</span>
+                                      <span>{VIEWPOINT_TYPE_LABELS[extra.viewpointType]}</span>
+                                      <button
+                                        type="button"
+                                        onClick={() => onSelectEvidence(extra, viewpoints)}
+                                        className="text-blue-700 hover:underline dark:text-blue-400"
+                                      >
+                                        {t('原声溯源', 'Evidence')}
+                                      </button>
+                                    </div>
+                                  </li>
+                                );
+                              })}
+                            </ul>
+                          </details>
+                        )}
                       </article>
                     );
-                  })}
+                    });
+                  })()}
                 </div>
               </section>
             );

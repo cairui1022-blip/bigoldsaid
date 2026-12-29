@@ -1,12 +1,42 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
-import { auth, googleAuthProvider } from '../lib/firebase.ts';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
   clearAllInMemoryTokens,
+  registerFirebaseAuthBridge,
   setAdminBearerToken,
   setUserBearerToken,
 } from '../lib/authTokenStore.ts';
 import { invalidateApiCache } from '../lib/api.ts';
+
+const FIREBASE_SESSION_HINT_KEY = 'bigold_firebase_session_hint_v1';
+
+type FirebaseClient = {
+  authMod: typeof import('firebase/auth');
+  firebaseMod: typeof import('../lib/firebase.ts');
+};
+
+let firebaseClientPromise: Promise<FirebaseClient> | null = null;
+
+function loadFirebaseClient(): Promise<FirebaseClient> {
+  if (!firebaseClientPromise) {
+    firebaseClientPromise = Promise.all([
+      import('firebase/auth'),
+      import('../lib/firebase.ts'),
+    ]).then(([authMod, firebaseMod]) => {
+      registerFirebaseAuthBridge({
+        getUid: () => firebaseMod.auth.currentUser?.uid ?? null,
+        getIdToken: () =>
+          firebaseMod.auth.currentUser
+            ? firebaseMod.auth.currentUser.getIdToken()
+            : Promise.resolve(null),
+      });
+      return { authMod, firebaseMod };
+    }).catch((err) => {
+      firebaseClientPromise = null;
+      throw err;
+    });
+  }
+  return firebaseClientPromise;
+}
 
 export interface AppUser {
   uid: string;
@@ -66,6 +96,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
+  const firebaseUnsubRef = useRef<(() => void) | null>(null);
+  const firebaseListenerPromiseRef = useRef<Promise<void> | null>(null);
 
   const syncFirebaseProfile = useCallback(async (idToken: string, fallback: {
     uid: string;
@@ -106,34 +138,77 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
-  useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, async (nextUser) => {
-      if (nextUser) {
-        try {
-          const token = await nextUser.getIdToken();
-          const synced = await syncFirebaseProfile(token, {
-            uid: nextUser.uid,
-            email: nextUser.email,
-            displayName: nextUser.displayName,
-          });
-          setFirebaseUser(synced);
-        } catch {
-          setFirebaseUser({
-            uid: nextUser.uid,
-            email: nextUser.email,
-            phone: null,
-            displayName: nextUser.displayName,
-            role: 'user',
-            authProvider: 'firebase',
-          });
-        }
-      } else {
-        setFirebaseUser(null);
-      }
-      setLoading(false);
-    });
-    return () => unsubscribe();
+  const ensureFirebaseListener = useCallback(() => {
+    if (firebaseUnsubRef.current) return Promise.resolve();
+    if (firebaseListenerPromiseRef.current) return firebaseListenerPromiseRef.current;
+    firebaseListenerPromiseRef.current = loadFirebaseClient()
+      .then(({ authMod, firebaseMod }) => {
+        if (firebaseUnsubRef.current) return;
+        firebaseUnsubRef.current = authMod.onAuthStateChanged(
+          firebaseMod.auth,
+          async (nextUser) => {
+            if (nextUser) {
+              try {
+                localStorage.setItem(FIREBASE_SESSION_HINT_KEY, '1');
+              } catch {
+                // ignore storage errors
+              }
+              try {
+                const token = await nextUser.getIdToken();
+                const synced = await syncFirebaseProfile(token, {
+                  uid: nextUser.uid,
+                  email: nextUser.email,
+                  displayName: nextUser.displayName,
+                });
+                setFirebaseUser(synced);
+              } catch {
+                setFirebaseUser({
+                  uid: nextUser.uid,
+                  email: nextUser.email,
+                  phone: null,
+                  displayName: nextUser.displayName,
+                  role: 'user',
+                  authProvider: 'firebase',
+                });
+              }
+            } else {
+              try {
+                localStorage.removeItem(FIREBASE_SESSION_HINT_KEY);
+              } catch {
+                // ignore storage errors
+              }
+              setFirebaseUser(null);
+            }
+            setLoading(false);
+          }
+        );
+      })
+      .catch(() => {
+        setLoading(false);
+      })
+      .finally(() => {
+        firebaseListenerPromiseRef.current = null;
+      });
+    return firebaseListenerPromiseRef.current;
   }, [syncFirebaseProfile]);
+
+  useEffect(() => {
+    let hasHint = false;
+    try {
+      hasHint = localStorage.getItem(FIREBASE_SESSION_HINT_KEY) === '1';
+    } catch {
+      hasHint = false;
+    }
+    if (!hasHint) {
+      setLoading(false);
+      return;
+    }
+    void ensureFirebaseListener();
+    return () => {
+      firebaseUnsubRef.current?.();
+      firebaseUnsubRef.current = null;
+    };
+  }, [ensureFirebaseListener]);
 
   const user: AppUser | null = phoneUser ?? firebaseUser;
   const isAdmin = Boolean(
@@ -158,7 +233,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const signInWithGoogle = async (): Promise<boolean> => {
     setAuthError(null);
     try {
-      const result = await signInWithPopup(auth, googleAuthProvider);
+      const { authMod, firebaseMod } = await loadFirebaseClient();
+      void ensureFirebaseListener();
+      const result = await authMod.signInWithPopup(firebaseMod.auth, firebaseMod.googleAuthProvider);
+      try {
+        localStorage.setItem(FIREBASE_SESSION_HINT_KEY, '1');
+      } catch {
+        // ignore storage errors
+      }
       const token = await result.user.getIdToken();
       const synced = await syncFirebaseProfile(token, {
         uid: result.user.uid,
@@ -323,9 +405,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setAuthError(null);
     setUserBearerToken(null);
     setPhoneUser(null);
-    if (auth.currentUser) {
-      await signOut(auth);
-      setFirebaseUser(null);
+    try {
+      localStorage.removeItem(FIREBASE_SESSION_HINT_KEY);
+    } catch {
+      // ignore storage errors
+    }
+    if (firebaseClientPromise) {
+      try {
+        const { authMod, firebaseMod } = await firebaseClientPromise;
+        if (firebaseMod.auth.currentUser) {
+          await authMod.signOut(firebaseMod.auth);
+          setFirebaseUser(null);
+        }
+      } catch {
+        setFirebaseUser(null);
+      }
     }
     invalidateApiCache();
   };
@@ -334,9 +428,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setAuthError(null);
     setAdminBearerToken(null);
     setAdminSessionUser(null);
-    if (auth.currentUser && firebaseUser?.role === 'admin') {
-      await signOut(auth);
-      setFirebaseUser(null);
+    if (firebaseClientPromise && firebaseUser?.role === 'admin') {
+      try {
+        localStorage.removeItem(FIREBASE_SESSION_HINT_KEY);
+      } catch {
+        // ignore storage errors
+      }
+      try {
+        const { authMod, firebaseMod } = await firebaseClientPromise;
+        if (firebaseMod.auth.currentUser) {
+          await authMod.signOut(firebaseMod.auth);
+          setFirebaseUser(null);
+        }
+      } catch {
+        setFirebaseUser(null);
+      }
     }
     clearAllInMemoryTokens();
     setPhoneUser(null);

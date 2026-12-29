@@ -373,6 +373,8 @@ const reprintCredit = /(?:^|[\r\n。.!?]\s*)(?:(?:this (?:article|story|piece|po
 
 const visibleDateSelectors = 'time, [id*=pubtime i], [class*=pubtime i], [id*=publish i], [class*=publish i], [id*=date i], [class*=date i], [id*=time i], [class*=time i]';
 
+const nonArticleDateContainers = '[class*=comment i], [id*=comment i], [class*=related i], [id*=related i], [class*=recommend i], [id*=recommend i], footer';
+
 // Chinese outlets frequently print a publication timestamp in a span and ship
 // no schema.org record. Only short, explicit timestamp blocks on the article
 // page are trusted; arbitrary date-like prose elsewhere is not.
@@ -381,6 +383,7 @@ function visiblePublicationDates($: ReturnType<typeof load>): string[] {
   const container = scope.length ? scope : $('body');
   const days = container.find(visibleDateSelectors).add(container.filter(visibleDateSelectors)).toArray().flatMap(node => {
     const element = $(node);
+    if (element.closest(nonArticleDateContainers).length > 0) return [];
     const label = element.text().trim().replace(/\s+/gu, ' ');
     const raw = `${element.attr('datetime') ?? ''}\n${label}`;
     if (label.length > 40) return [];
@@ -450,10 +453,20 @@ export async function readPublicSource(url: URL, options: { topicWatch?: boolean
     .map((_, node) => $(node).attr('datetime')?.trim()).get();
   // A page's own printed timestamp is source evidence too, not a hint from search.
   const pageDates = topicWatch && readable ? visiblePublicationDates($) : [];
-  const explicitDates = [...metaValues('article:published_time'), ...metaValues('datePublished'), ...structuredDates,
+  const explicitDates = [
+    ...metaValues('article:published_time'),
+    ...metaValues('datePublished'),
+    ...metaValues('pubdate'),
+    ...metaValues('PublishDate'),
+    ...metaValues('publishdate'),
+    ...metaValues('og:release_date'),
+    ...structuredDates,
     ...(videoId ? metaValues('uploadDate') : publicationDates(records, topicWatch)),
   ];
-  const publishedDates = [...explicitDates, ...pageDates];
+  // Only fall back to printed visible timestamps when no authoritative structured/meta date exists,
+  // so unrelated body dates cannot invalidate an explicit publication tag while conflicting explicit
+  // dates are still strictly rejected.
+  const publishedDates = explicitDates.length > 0 ? explicitDates : pageDates;
   const verifiedDates = [...new Set(publishedDates.filter(value => value.length === 10 || Number.isFinite(Date.parse(value)))
     .map(value => z.iso.date().safeParse(value.slice(0, 10)).data).filter(Boolean))];
   const dateHint = explicitDates.find(Boolean) || pageDates[0] || meta('uploadDate') || meta('date');

@@ -120,6 +120,9 @@ export interface ViewpointRecord {
   dateDetails?: DateDetails | null;
   /** Supporting schedule only; not evidence of when the quoted words were published. */
   conferenceAgenda?: ConferenceAgenda;
+  /** Server-precomputed forecast target label & review status so the home feed avoids loading reviewedForecasts. */
+  forecastTargetLabel?: string | null;
+  forecastReviewStatus?: { label: string; tone: string; due: boolean } | null;
   relatedSources?: Array<{ url: string; title: string | null }>;
   leader: {
     id: string;

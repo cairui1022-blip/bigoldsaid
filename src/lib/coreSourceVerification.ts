@@ -34,6 +34,8 @@ export interface VerificationDeps {
   readX: (lease: VerificationLease) => Promise<XPublicProof | null>;
   readTranscript: (lease: VerificationLease) => Promise<(PublisherTranscript & { url: string }) | null>;
   findLeader: (name: string) => Promise<string | null>;
+  enrichView?: (view: CandidateViewpointInput, lease: VerificationLease) => Promise<Partial<CandidateViewpointInput> | null>;
+  embed?: (view: CandidateViewpointInput) => Promise<number[] | null>;
 }
 
 export function transcriptRecheckDeadline(discovered: Date): Date {
@@ -197,6 +199,34 @@ export async function runCoreVerificationTick(now: Date, input: {
       const { code, retryAfterMs = 0 } = error instanceof CoreProviderError ? error.detail : { code: 'upstream' as const };
       result = { kind: 'retryable', reason: code, nextAt: nextCoreRetryAt(finished, lease.attempt, code, retryAfterMs),
         notBefore: retryAfterMs ? new Date(finished.getTime() + retryAfterMs) : null };
+    }
+    if (result.kind === 'verified' && (input.deps.enrichView || input.deps.embed)) {
+      for (const view of result.views) {
+        if (input.deps.enrichView) {
+          try {
+            const enriched = await input.deps.enrichView(view, lease);
+            if (enriched) {
+              if (enriched.summary?.trim()) view.summary = enriched.summary.trim().slice(0, 180);
+              if (enriched.evidenceTranslation !== undefined) view.evidenceTranslation = enriched.evidenceTranslation;
+              if (enriched.domainTag?.trim()) view.domainTag = enriched.domainTag.trim();
+              if (enriched.viewpointType?.trim()) view.viewpointType = enriched.viewpointType.trim();
+              if (enriched.timeHorizon?.trim()) view.timeHorizon = enriched.timeHorizon.trim();
+              if (enriched.targetYear !== undefined) view.targetYear = enriched.targetYear;
+              if (enriched.reasoningPremise !== undefined) view.reasoningPremise = enriched.reasoningPremise;
+            }
+          } catch {
+            // Fail open: keep verified original text when enrichment is unavailable.
+          }
+        }
+        if (input.deps.embed) {
+          try {
+            const embedding = await input.deps.embed(view);
+            if (embedding) view.embedding = embedding;
+          } catch {
+            // Fail open: publish even when embeddings are unavailable.
+          }
+        }
+      }
     }
     const finished = input.clock?.() ?? now;
     try { await input.repo.finishVerification(lease, result, finished); }

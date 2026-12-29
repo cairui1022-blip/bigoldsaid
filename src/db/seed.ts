@@ -323,6 +323,39 @@ export async function ensureDatabaseSeeded(): Promise<void> {
             if to_regclass('auto_crawl_runs_started_at_idx') is null then
               create index auto_crawl_runs_started_at_idx on auto_crawl_runs (started_at desc, id desc);
             end if;
+            if to_regclass('atomic_viewpoints_feed_idx') is null then
+              create index atomic_viewpoints_feed_idx on atomic_viewpoints (source_date_verified, published_at desc, created_at desc, id desc);
+            end if;
+            if to_regclass('atomic_viewpoints_leader_pub_idx') is null then
+              create index atomic_viewpoints_leader_pub_idx on atomic_viewpoints (leader_id, published_at desc);
+            end if;
+            if to_regclass('atomic_viewpoints_raw_content_idx') is null then
+              create index atomic_viewpoints_raw_content_idx on atomic_viewpoints (raw_content_id);
+            end if;
+            if to_regclass('raw_contents_leader_idx') is null then
+              create index raw_contents_leader_idx on raw_contents (leader_id);
+            end if;
+            if to_regclass('auto_crawl_candidates_status_created_idx') is null then
+              create index auto_crawl_candidates_status_created_idx on auto_crawl_candidates (status, created_at desc, id desc);
+            end if;
+            if to_regclass('auto_crawl_candidates_run_status_idx') is null then
+              create index auto_crawl_candidates_run_status_idx on auto_crawl_candidates (run_id, status);
+            end if;
+            if to_regclass('leader_chat_messages_user_leader_idx') is null then
+              create index leader_chat_messages_user_leader_idx on leader_chat_messages (user_uid, leader_id, created_at);
+            end if;
+            if to_regclass('roundtable_sessions_user_created_idx') is null then
+              create index roundtable_sessions_user_created_idx on roundtable_sessions (user_uid, created_at desc);
+            end if;
+            if to_regclass('research_notebooks_user_updated_idx') is null then
+              create index research_notebooks_user_updated_idx on research_notebooks (user_uid, updated_at desc);
+            end if;
+            if to_regclass('notebook_items_notebook_created_idx') is null then
+              create index notebook_items_notebook_created_idx on notebook_items (notebook_id, created_at desc);
+            end if;
+            if to_regclass('notebook_items_user_idx') is null then
+              create index notebook_items_user_idx on notebook_items (user_uid);
+            end if;
             if not exists (
               select 1 from pg_attribute
               where attrelid = 'auto_crawl_candidates'::regclass and attname = 'content_verified' and not attisdropped

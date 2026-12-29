@@ -46,13 +46,14 @@ import { beijingDayBounds, publicationDate, publicationWindow } from '../lib/pub
 import { selectBriefingUnread } from '../lib/briefingUnread.ts';
 import { groupPublicStatements } from '../lib/autoCrawlVerify.ts';
 import { scheduledRetryState } from '../lib/autoCrawlPolicy.ts';
-import { hasReviewEvidence } from '../lib/format.ts';
+import { hasReviewEvidence, predictionReviewStatus } from '../lib/format.ts';
 import {
   addCalendarMonths,
   buildForecastTimeline,
   currentForecastAsOf,
   forecastProgress,
   forecastReviewWrite,
+  forecastTarget,
   forecastWindowKey,
   matchReviewedForecast,
   matchesForecastReviewFilter,
@@ -210,7 +211,13 @@ function serializeViewpointRow(row: ViewpointRowInput): ViewpointRecord {
 }
 
 function toViewpointRecord(row: ViewpointRowInput): ViewpointRecord {
-  return publicForecastReview(serializeViewpointRow(row));
+  const record = publicForecastReview(serializeViewpointRow(row));
+  if (record.viewpointType !== 'prediction') return record;
+  return {
+    ...record,
+    forecastTargetLabel: forecastTarget(record)?.label ?? null,
+    forecastReviewStatus: predictionReviewStatus(record),
+  };
 }
 
 export async function listLeaders(): Promise<LeaderRecord[]> {
@@ -511,7 +518,7 @@ function viewpointsCacheKey(
 function readPublicStatementGroups(filters: ViewpointFilters) {
   // Deduplicate only after matching the filters: otherwise a search for the alternate
   // title, platform or recorded day can miss a statement whose preferred copy is outside the scope.
-  return cachedPublicRead(`viewpoint-statement-groups:${viewpointsCacheKey(filters)}`, async () => {
+  const load = async () => {
     const rows = await db.select({
       id: atomicViewpoints.id,
       leaderId: atomicViewpoints.leaderId,
@@ -537,15 +544,17 @@ function readPublicStatementGroups(filters: ViewpointFilters) {
         ? (row.archivedReviewSuppressed ? 'withdrawn' : 'matched')
         : undefined,
     })));
-  });
+  };
+  // Free-text queries are skipped from the shared 300-entry cache to prevent cache eviction amplification.
+  if (filters.search?.trim()) return load();
+  return cachedPublicRead(`viewpoint-statement-groups:${viewpointsCacheKey(filters)}`, load);
 }
 
 async function readViewpoints(filters: ViewpointFilters, pagination?: { limit: number; offset: number }): Promise<{ viewpoints: ViewpointRecord[]; total: number; readStartedAt: string }> {
   await ensureDatabaseSeeded();
   const { verification, ...scope } = filters;
   const asOf = verification ? currentForecastAsOf() : '';
-  const key = `vps:${asOf}:${viewpointsCacheKey(filters, pagination)}`;
-  return cachedPublicRead(key, async () => {
+  const load = async () => {
     const readStartedAt = new Date().toISOString();
     if (verification) {
       if (scope.viewpointType && !['all', 'prediction'].includes(scope.viewpointType)) return { viewpoints: [], total: 0, readStartedAt };
@@ -593,7 +602,10 @@ async function readViewpoints(filters: ViewpointFilters, pagination?: { limit: n
         .where(condition),
     ]);
     return { viewpoints: rows.map(serialize), total: result.total, readStartedAt };
-  });
+  };
+  if (filters.search?.trim()) return load();
+  const key = `vps:${asOf}:${viewpointsCacheKey(filters, pagination)}`;
+  return cachedPublicRead(key, load);
 }
 
 export async function listViewpoints(filters: ViewpointFilters): Promise<ViewpointRecord[]> {

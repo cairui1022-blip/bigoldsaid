@@ -1,8 +1,10 @@
 import type { CoreSourceSyncRepository } from '../db/coreSourceSyncRepository.ts';
 import type { CoreConfigurationFailure, CorePlatform, CoreSourceAvailability } from '../types/coreSourceSync.ts';
+import { DOMAIN_TAGS } from './constants.ts';
 import { CoreProviderError, createCoreSourceConnector } from './coreSourceConnectors.ts';
 import { createCoreSourceScheduler, runCoreSourceTick } from './coreSourceSyncScheduler.ts';
 import { readCorePublisherTranscript, readCoreXEmbed, runCoreVerificationTick } from './coreSourceVerification.ts';
+import { generateEmbedding, hasGeminiApiKey, hasTextAi, structureVerifiedPublicVoice } from './gemini.ts';
 import { publicationDate } from './publicationWindow.ts';
 
 type RuntimeRepository = Pick<CoreSourceSyncRepository, 'ensureReady' | 'enqueueDay' | 'claimDue' | 'commitDiscovery'
@@ -45,6 +47,31 @@ export function createCoreSourceRuntime({ repo, env = process.env, clock = () =>
         // Re-read public/processed status and any links added since discovery. Never fall back to a stale description.
         const description = await connector('youtube').readVideoDescription(lease.source, lease.item.contentId, clock());
         return description === null ? null : readCorePublisherTranscript(lease, description);
+      },
+      enrichView: async (view, lease) => {
+        if (!(await hasTextAi())) return null;
+        const structured = await structureVerifiedPublicVoice({
+          leaderName: lease.source.name,
+          quote: view.evidenceQuote,
+          sourceTitle: view.sourceTitle,
+          sourceUrl: view.sourceUrl,
+          publishedAt: view.publishedAt,
+          domainTags: DOMAIN_TAGS,
+        });
+        if (!structured) return null;
+        return {
+          summary: structured.summary,
+          evidenceTranslation: structured.evidenceTranslation,
+          domainTag: structured.domainTag,
+          viewpointType: structured.viewpointType,
+          timeHorizon: structured.timeHorizon,
+          targetYear: structured.targetYear,
+          reasoningPremise: structured.reasoningPremise,
+        };
+      },
+      embed: async view => {
+        if (!hasGeminiApiKey()) return null;
+        return generateEmbedding(`${view.summary}\n${view.evidenceQuote}`);
       },
     } }),
   } satisfies Parameters<typeof runCoreSourceTick>[1];

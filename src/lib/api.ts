@@ -1,5 +1,9 @@
-import { auth } from './firebase.ts';
-import { getAdminBearerToken, getUserBearerToken } from './authTokenStore.ts';
+import {
+  getAdminBearerToken,
+  getFirebaseIdToken,
+  getFirebaseUid,
+  getUserBearerToken,
+} from './authTokenStore.ts';
 
 interface CachedGetEntry {
   data: unknown;
@@ -23,8 +27,9 @@ function getAuthCacheScope(): string {
   if (userToken) {
     return `user:${userToken.slice(-12)}`;
   }
-  if (auth.currentUser?.uid) {
-    return `fb:${auth.currentUser.uid}`;
+  const fbUid = getFirebaseUid();
+  if (fbUid) {
+    return `fb:${fbUid}`;
   }
   if (adminToken) {
     return `admin:${adminToken.slice(-12)}`;
@@ -97,12 +102,9 @@ async function resolveAuthToken(): Promise<string | null> {
     return userToken;
   }
 
-  if (auth.currentUser) {
-    try {
-      return await auth.currentUser.getIdToken();
-    } catch {
-      // Fall through
-    }
+  const fbToken = await getFirebaseIdToken();
+  if (fbToken) {
+    return fbToken;
   }
 
   if (adminToken) {
@@ -189,6 +191,29 @@ function isReadOnlyPost(url: string): boolean {
   );
 }
 
+function invalidationPrefixesForMutation(url: string): string[] | null {
+  if (url.startsWith('/api/watchlist')) return ['/api/watchlist', '/api/daily-briefing'];
+  if (url.startsWith('/api/topics')) return ['/api/topics'];
+  if (url.startsWith('/api/chat')) return ['/api/chat'];
+  if (url.startsWith('/api/notebooks')) return ['/api/notebooks'];
+  if (url.startsWith('/api/daily-briefing')) return ['/api/daily-briefing'];
+  if (url.startsWith('/api/digest')) return ['/api/digest'];
+  if (url.startsWith('/api/admin/core-source-sync')) return ['/api/admin/core-source-sync'];
+  if (url.startsWith('/api/admin/topic-watch')) return ['/api/admin/topic-watch'];
+  return null;
+}
+
+function invalidateForMutation(url: string): void {
+  const prefixes = invalidationPrefixesForMutation(url);
+  if (!prefixes) {
+    invalidateApiCache();
+    return;
+  }
+  for (const prefix of prefixes) {
+    invalidateApiCache(prefix);
+  }
+}
+
 export async function apiPost<T>(url: string, body: unknown, options?: { signal?: AbortSignal }): Promise<T> {
   const headers = await buildHeaders(true);
   const res = await fetch(url, {
@@ -202,7 +227,7 @@ export async function apiPost<T>(url: string, body: unknown, options?: { signal?
     throw new Error((data as { error?: string }).error || `Request failed (${res.status})`);
   }
   if (!isReadOnlyPost(url)) {
-    invalidateApiCache();
+    invalidateForMutation(url);
   }
   return data as T;
 }
@@ -218,7 +243,7 @@ export async function apiPut<T>(url: string, body: unknown): Promise<T> {
   if (!res.ok) {
     throw new Error((data as { error?: string }).error || `Request failed (${res.status})`);
   }
-  invalidateApiCache();
+  invalidateForMutation(url);
   return data as T;
 }
 
@@ -234,7 +259,7 @@ export async function apiPatch<T>(url: string, body: unknown, options?: { signal
   if (!res.ok) {
     throw new Error((data as { error?: string }).error || `Request failed (${res.status})`);
   }
-  invalidateApiCache();
+  invalidateForMutation(url);
   return data as T;
 }
 
@@ -249,7 +274,7 @@ export async function apiDelete<T>(url: string, options?: { signal?: AbortSignal
   if (!res.ok) {
     throw new Error((data as { error?: string }).error || `Request failed (${res.status})`);
   }
-  invalidateApiCache();
+  invalidateForMutation(url);
   return data as T;
 }
 
@@ -259,7 +284,7 @@ export async function apiPostFile<T>(url: string, file: File, mime: string): Pro
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error((data as { error?: string }).error || `上传失败（${res.status}）`);
   if (!isReadOnlyPost(url)) {
-    invalidateApiCache();
+    invalidateForMutation(url);
   }
   return data as T;
 }

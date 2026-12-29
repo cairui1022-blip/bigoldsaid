@@ -1,8 +1,8 @@
-import { predictionReviewStatus } from '../lib/format.ts';
+import { predictionReviewStatusLite } from '../lib/formatLite.ts';
 import type { ViewpointRecord } from '../types/research.ts';
 
 export function ViewpointEvidenceStatus({ viewpoint }: { viewpoint: ViewpointRecord }) {
-  const review = predictionReviewStatus(viewpoint);
+  const review = predictionReviewStatusLite(viewpoint);
   return (
     <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px]">
       <span

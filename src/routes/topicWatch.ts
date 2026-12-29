@@ -49,13 +49,20 @@ const wakeSafely = (wake: () => void) => {
   try { wake(); } catch { /* A scheduler outage must not turn a saved topic into a request failure. */ }
 };
 
+export interface TopicWatchRouterOptions {
+  checkPerspectiveBudget?: (req: AuthRequest, res: express.Response) => boolean;
+  checkRateLimit?: (key: string, maxRequests: number, windowMs: number) => boolean;
+}
+
 export function createTopicWatchRouter(
   repo: TopicClientRepo,
   getAvailability: () => TopicAvailability | Promise<TopicAvailability>,
   generatePerspectives: TopicPerspectiveGenerator = generateTopicPerspectiveGroups,
   wakeWorker: () => void = () => {},
+  options: TopicWatchRouterOptions = {},
 ): express.Router {
   const router = express.Router();
+  const inflightPerspectives = new Map<string, ReturnType<typeof resolveTopicPerspectives>>();
   router.use(privateNoStore, requireAuth);
   router.get('/', async (req: AuthRequest, res) => {
     try { return res.json({ topics: await repo.listTopics(req.user!.uid), availability: await getAvailability() }); }
@@ -106,7 +113,26 @@ export function createTopicWatchRouter(
           semanticState: prepared.statements.length ? 'ready' as const : 'empty' as const };
       }
       if (!resolution) {
-        resolution = await resolveTopicPerspectives(prepared, generatePerspectives);
+        const flightKey = `${req.user!.uid}:${id.data}:${query.data.range}:${prepared.inputHash}`;
+        let pending = inflightPerspectives.get(flightKey);
+        if (!pending) {
+          if (prepared.statements.length > 0) {
+            if (options.checkRateLimit && !options.checkRateLimit(`topic-perspectives:${req.user!.uid}`, 20, 15 * 60 * 1000)) {
+              return res.status(429).json({ error: '视角归纳请求过于频繁，请稍后再试。' });
+            }
+            if (options.checkPerspectiveBudget && !options.checkPerspectiveBudget(req, res)) {
+              return res;
+            }
+          }
+          pending = resolveTopicPerspectives(prepared, generatePerspectives)
+            .finally(() => {
+              if (inflightPerspectives.get(flightKey) === pending) {
+                inflightPerspectives.delete(flightKey);
+              }
+            });
+          inflightPerspectives.set(flightKey, pending);
+        }
+        resolution = await pending;
         if (resolution.semanticState === 'ready' && prepared.statements.length) {
           await repo.saveTopicPerspectivePlan(req.user!.uid, id.data, query.data.range, prepared.inputHash, resolution.plan)
             .catch(() => false);

@@ -26,3 +26,27 @@ export function clearAllInMemoryTokens(): void {
   userBearerToken = null;
   adminBearerToken = null;
 }
+
+type FirebaseAuthBridge = {
+  getUid: () => string | null;
+  getIdToken: () => Promise<string | null>;
+};
+
+let firebaseBridge: FirebaseAuthBridge | null = null;
+
+export function registerFirebaseAuthBridge(bridge: FirebaseAuthBridge | null): void {
+  firebaseBridge = bridge;
+}
+
+export function getFirebaseUid(): string | null {
+  return firebaseBridge?.getUid() ?? null;
+}
+
+export async function getFirebaseIdToken(): Promise<string | null> {
+  if (!firebaseBridge) return null;
+  try {
+    return await firebaseBridge.getIdToken();
+  } catch {
+    return null;
+  }
+}

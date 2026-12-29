@@ -468,7 +468,7 @@ function WorkspaceShell({
     navigateTab('rag');
   };
 
-  const syncPkParams = (leaderAId?: string, leaderBId?: string, domainTag = 'all') => {
+  const syncPkParams = useCallback((leaderAId?: string, leaderBId?: string, domainTag = 'all') => {
     const url = new URL(window.location.href);
     if (leaderAId && leaderBId) {
       url.searchParams.set('pk', `${leaderAId},${leaderBId}`);
@@ -479,7 +479,7 @@ function WorkspaceShell({
       url.searchParams.delete('domain');
     }
     if (url.href !== window.location.href) window.history.replaceState(null, '', url);
-  };
+  }, []);
 
   const handleStartPk = (leaderAId?: string, domainTag = 'all') => {
     setPkLeaderA(leaderAId);
@@ -918,6 +918,7 @@ function WorkspaceShell({
           initialDomain={pkDomain}
           onClose={handleClosePk}
           onSelectEvidence={selectEvidence}
+          onSelectionChange={syncPkParams}
         />
       </LazyDialog>
 

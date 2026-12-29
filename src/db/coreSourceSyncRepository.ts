@@ -300,7 +300,7 @@ export class CoreSourceSyncRepository {
         if (active.expires <= this.clock()) return false;
         evidenceUrl = result.evidenceUrl;
         for (const view of result.views) {
-          const publication = await writePublishedCrawlViewpoint(transactionDb, view, null, { now, exactContent: true });
+          const publication = await writePublishedCrawlViewpoint(transactionDb, view, view.embedding ?? null, { now, exactContent: true });
           ids.push(publication.viewpointId);
           if (publication.status === 'published') published++;
         }

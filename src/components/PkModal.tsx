@@ -25,6 +25,7 @@ interface PkModalProps {
   initialDomain?: string;
   onClose: () => void;
   onSelectEvidence: (vp: ViewpointRecord) => void;
+  onSelectionChange?: (leaderAId: string, leaderBId: string, domainTag: string) => void;
 }
 
 export function PkModal({
@@ -35,6 +36,7 @@ export function PkModal({
   initialDomain = 'all',
   onClose,
   onSelectEvidence,
+  onSelectionChange,
 }: PkModalProps) {
   const { lang } = useLanguage();
   const [leaderAId, setLeaderAId] = useState<string>(initialLeaderAId || '');
@@ -85,6 +87,7 @@ export function PkModal({
 
   useEffect(() => {
     if (!open || !leaderAId || !leaderBId) return;
+    onSelectionChange?.(leaderAId, leaderBId, domainTag);
     let cancelled = false;
     setData(null);
     setLoading(true);

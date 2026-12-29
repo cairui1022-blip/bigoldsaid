@@ -23,6 +23,7 @@ export type CandidateViewpointInput = {
   reasoningPremise: string | null;
   videoTimestampSec?: number;
   createdByUid?: string | null;
+  embedding?: number[] | null;
 };
 export type CandidatePublication = { status: 'published' | 'duplicate'; viewpointId: string };
 export type CrawlStatement = Pick<CandidateViewpointInput, 'summary' | 'evidenceQuote' | 'publishedAt' | 'viewpointType' | 'sourceUrl'>;

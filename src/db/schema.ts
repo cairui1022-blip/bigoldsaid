@@ -115,7 +115,7 @@ export const rawContents = pgTable('raw_contents', {
   status: text('status').default('processed').notNull(), // 'pending' | 'processed' | 'noise'
   createdByUid: text('created_by_uid'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-});
+}, (table) => [index('raw_contents_leader_idx').on(table.leaderId)]);
 
 export const atomicViewpoints = pgTable('atomic_viewpoints', {
   id: uuid('id').defaultRandom().primaryKey(),
@@ -148,7 +148,11 @@ export const atomicViewpoints = pgTable('atomic_viewpoints', {
   embedding: jsonb('embedding').$type<number[]>(),
   publishedAt: timestamp('published_at', { withTimezone: true }).notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-});
+}, (table) => [
+  index('atomic_viewpoints_feed_idx').on(table.sourceDateVerified, table.publishedAt.desc(), table.createdAt.desc(), table.id.desc()),
+  index('atomic_viewpoints_leader_pub_idx').on(table.leaderId, table.publishedAt.desc()),
+  index('atomic_viewpoints_raw_content_idx').on(table.rawContentId),
+]);
 
 export const horizonSyntheses = pgTable('horizon_syntheses', {
   id: serial('id').primaryKey(),
@@ -170,7 +174,7 @@ export const leaderChatMessages = pgTable('leader_chat_messages', {
   skillName: text('skill_name'),
   citedViewpointIds: jsonb('cited_viewpoint_ids').$type<string[]>().default([]).notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-});
+}, (table) => [index('leader_chat_messages_user_leader_idx').on(table.userUid, table.leaderId, table.createdAt)]);
 
 export const roundtableSessions = pgTable('roundtable_sessions', {
   id: uuid('id').defaultRandom().primaryKey(),
@@ -178,7 +182,7 @@ export const roundtableSessions = pgTable('roundtable_sessions', {
   prompt: text('prompt').notNull(),
   payload: jsonb('payload').$type<import('../types/research.ts').RoundtableResponse>().notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-});
+}, (table) => [index('roundtable_sessions_user_created_idx').on(table.userUid, table.createdAt.desc())]);
 
 export const userWatchlists = pgTable('user_watchlists', {
   id: serial('id').primaryKey(),
@@ -199,7 +203,7 @@ export const researchNotebooks = pgTable('research_notebooks', {
   domainTag: text('domain_tag').default('AI与世界模型').notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
-});
+}, (table) => [index('research_notebooks_user_updated_idx').on(table.userUid, table.updatedAt.desc())]);
 
 export const notebookItems = pgTable('notebook_items', {
   guestImportKey: text('guest_import_key').unique(),
@@ -217,7 +221,10 @@ export const notebookItems = pgTable('notebook_items', {
   personalNote: text('personal_note'),
   metadata: jsonb('metadata').$type<Record<string, unknown>>().default({}).notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-});
+}, (table) => [
+  index('notebook_items_notebook_created_idx').on(table.notebookId, table.createdAt.desc()),
+  index('notebook_items_user_idx').on(table.userUid),
+]);
 
 export const paperProductBridges = pgTable('paper_product_bridges', {
   id: uuid('id').defaultRandom().primaryKey(),
@@ -285,7 +292,10 @@ export const autoCrawlCandidates = pgTable('auto_crawl_candidates', {
   reviewedByUid: text('reviewed_by_uid'),
   reviewedAt: timestamp('reviewed_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-});
+}, (table) => [
+  index('auto_crawl_candidates_status_created_idx').on(table.status, table.createdAt.desc(), table.id.desc()),
+  index('auto_crawl_candidates_run_status_idx').on(table.runId, table.status),
+]);
 
 export const leadersRelations = relations(leaders, ({ many }) => ({
   rawContents: many(rawContents),

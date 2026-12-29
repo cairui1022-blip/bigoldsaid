@@ -911,9 +911,14 @@ async function startServer() {
         watchLeaderIds: z.string().transform(value => value.split(',').filter(Boolean)).pipe(z.array(z.string().uuid())).optional(),
         watchDomains: z.string().transform(value => value.split(',').filter(Boolean)).pipe(z.array(z.enum(DOMAIN_TAGS))).optional(),
         verification: z.enum(['reviewed', 'pending']).optional(),
+        q: z.string().trim().max(120).optional(),
+        domain: z.string().trim().max(60).optional(),
+        type: z.string().trim().max(30).optional(),
+        horizon: z.string().trim().max(20).optional(),
+        platform: z.string().trim().max(30).optional(),
       }).safeParse(req.query);
       if (!query.success) return res.status(400).json({ error: '观点筛选参数无效' });
-      const { dateBasis, day, days, page, limit, leaderIds, watchLeaderIds, watchDomains, verification } = query.data;
+      const { dateBasis, day, days, page, limit, leaderIds, watchLeaderIds, watchDomains, verification, q, domain, type, horizon, platform } = query.data;
       const asOf = new Date();
       const filters = {
         dateBasis,
@@ -923,15 +928,15 @@ async function startServer() {
         watchLeaderIds,
         watchDomains,
         verification,
-        domainTag: typeof req.query.domain === 'string' ? req.query.domain : null,
+        domainTag: domain ?? null,
         leaderIds,
-        viewpointType: typeof req.query.type === 'string' ? req.query.type : null,
-        timeHorizon: typeof req.query.horizon === 'string' ? req.query.horizon : null,
-        platform: typeof req.query.platform === 'string' ? req.query.platform : null,
-        search: typeof req.query.q === 'string' ? req.query.q : null,
+        viewpointType: type ?? null,
+        timeHorizon: horizon ?? null,
+        platform: platform ?? null,
+        search: q ?? null,
       };
       const result = page === undefined
-        ? { viewpoints: await listViewpoints(filters) }
+        ? { viewpoints: (await listViewpointPage(filters, 1000, 0)).viewpoints }
         : await listViewpointPage(filters, limit, (page - 1) * limit);
       const period = day ? publicationWindow(1, new Date(`${day}T00:00:00+08:00`)) : days ? publicationWindow(days, asOf) : null;
       res.json({ ...result, ...(period && { windowStart: period.start.toISOString(), timeZone: period.timeZone }) });
@@ -2282,7 +2287,13 @@ async function startServer() {
 
   const topicWatch = new TopicWatchRepository(createPool(), isAutoCrawlWorkerActive);
   const topicWatchScheduler = createTopicWatchScheduler(topicWorkerDependencies(topicWatch, isAutoCrawlWorkerActive));
-  app.use('/api/topics', createTopicWatchRouter(topicWatch, topicWatchAvailability, undefined, () => topicWatchScheduler.wake()));
+  app.use('/api/topics', createTopicWatchRouter(
+    topicWatch,
+    topicWatchAvailability,
+    undefined,
+    () => topicWatchScheduler.wake(),
+    { checkPerspectiveBudget: (req, res) => reserveAi(req, res, 1), checkRateLimit },
+  ));
   app.use('/api/admin/topic-watch', createTopicWatchAdminRouter(topicWatch));
 
   const corePool = createPool();
