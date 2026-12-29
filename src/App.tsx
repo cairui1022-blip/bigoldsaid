@@ -50,6 +50,7 @@ const AuthModal = lazy(() => import('./components/AuthModal.tsx').then(m => ({ d
 const EvidenceDrawer = lazy(() => import('./components/EvidenceDrawer.tsx').then(m => ({ default: m.EvidenceDrawer })));
 const PkModal = lazy(() => import('./components/PkModal.tsx').then(m => ({ default: m.PkModal })));
 const SaveToNotebookModal = lazy(() => import('./components/SaveToNotebookModal.tsx').then(m => ({ default: m.SaveToNotebookModal })));
+const CommandPaletteModal = lazy(() => import('./components/CommandPaletteModal.tsx').then(m => ({ default: m.CommandPaletteModal })));
 
 type NavTab = 'pulse' | 'matrix' | 'credibility' | 'bridge' | 'leaders' | 'chat' | 'notebooks' | 'rag' | 'topics';
 
@@ -215,9 +216,14 @@ function WorkspaceShell({
   const [visitedTopics, setVisitedTopics] = useState(activeTab === 'topics');
   const [briefingOpen, setBriefingOpen] = useState(false);
   const pulseScroll = useRef(0);
-  const [selectedLeaderId, setSelectedLeaderId] = useState<string | null>(null);
+  const [selectedLeaderId, setSelectedLeaderId] = useState<string | null>(() => {
+    const params = new URLSearchParams(window.location.search);
+    return tabFromLocation() === 'leaders' ? params.get('leader') : null;
+  });
   const [chatLeaderId, setChatLeaderId] = useState<string | null>(null);
   const [chatPromptDraft, setChatPromptDraft] = useState<{ leaderId: string; text: string; key: number } | null>(null);
+  const [ragInitialQuery, setRagInitialQuery] = useState<{ text: string; key: number } | null>(null);
+  const [commandOpen, setCommandOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const prefetchedTabs = useRef(new Set<NavTab>());
 
@@ -233,13 +239,31 @@ function WorkspaceShell({
   const evidenceRequest = useRef(0);
   const evidenceTrigger = useRef<HTMLElement | null>(null);
   const [evidenceVp, setEvidenceVp] = useState<ViewpointRecord | null>(null);
+  const [evidenceList, setEvidenceList] = useState<ViewpointRecord[]>([]);
   const [evidenceErrorId, setEvidenceErrorId] = useState<string | null>(null);
-  const selectEvidence = useCallback((viewpoint: ViewpointRecord | null) => {
+
+  const syncViewpointParam = useCallback((viewpointId: string | null) => {
+    const url = new URL(window.location.href);
+    if (viewpointId) url.searchParams.set('viewpoint', viewpointId);
+    else url.searchParams.delete('viewpoint');
+    if (url.href !== window.location.href) {
+      window.history.replaceState(null, '', url);
+    }
+  }, []);
+
+  const selectEvidence = useCallback((viewpoint: ViewpointRecord | null, list?: ViewpointRecord[]) => {
     evidenceRequest.current += 1;
     evidenceTrigger.current = null;
     setEvidenceErrorId(null);
     setEvidenceVp(viewpoint);
-  }, []);
+    if (viewpoint) {
+      if (list) setEvidenceList(list);
+      syncViewpointParam(viewpoint.id);
+    } else {
+      setEvidenceList([]);
+      syncViewpointParam(null);
+    }
+  }, [syncViewpointParam]);
 
   const closeEvidence = () => {
     const trigger = evidenceTrigger.current;
@@ -274,17 +298,31 @@ function WorkspaceShell({
     const url = new URL(window.location.href);
     if (tab === 'pulse') url.searchParams.delete('tab');
     else url.searchParams.set('tab', tab);
+    if (tab !== 'leaders') url.searchParams.delete('leader');
     if (url.href !== window.location.href) window.history.pushState(null, '', url);
     applyTab(tab);
     setMobileMenuOpen(false);
   }, [applyTab]);
 
   useEffect(() => {
+    const onGlobalKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        setCommandOpen((open) => !open);
+      }
+    };
+    window.addEventListener('keydown', onGlobalKeyDown);
+    return () => window.removeEventListener('keydown', onGlobalKeyDown);
+  }, []);
+
+  useEffect(() => {
     const scrollRestoration = window.history.scrollRestoration;
     window.history.scrollRestoration = 'manual';
     const onPopState = () => {
-      applyTab(tabFromLocation());
-      setSelectedLeaderId(null);
+      const nextTab = tabFromLocation();
+      const params = new URLSearchParams(window.location.search);
+      applyTab(nextTab);
+      setSelectedLeaderId(nextTab === 'leaders' ? params.get('leader') : null);
       setMobileMenuOpen(false);
     };
     window.addEventListener('popstate', onPopState);
@@ -366,7 +404,7 @@ function WorkspaceShell({
     };
   }, [activeTab, hasNotebookTracking]);
 
-  const openEvidenceById = async (id: string, trigger = evidenceTrigger.current) => {
+  const openEvidenceById = async (id: string, trigger: HTMLElement | null = evidenceTrigger.current) => {
     const canApply = () => !trigger || (trigger.isConnected && trigger.getClientRects().length > 0);
     if (!canApply()) {
       setEvidenceErrorId(null);
@@ -379,15 +417,42 @@ function WorkspaceShell({
       const { viewpoint } = await apiGet<{ viewpoint: ViewpointRecord }>(
         `/api/viewpoints/${encodeURIComponent(id)}`
       );
-      if (request === evidenceRequest.current && canApply()) setEvidenceVp(viewpoint);
+      if (request === evidenceRequest.current && canApply()) {
+        setEvidenceVp(viewpoint);
+        setEvidenceList([]);
+        syncViewpointParam(viewpoint.id);
+      }
     } catch {
       if (request === evidenceRequest.current && canApply()) setEvidenceErrorId(id);
     }
   };
 
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const vpParam = params.get('viewpoint');
+    if (vpParam) {
+      void openEvidenceById(vpParam, null);
+    }
+    const pkParam = params.get('pk');
+    if (pkParam) {
+      const [a, b] = pkParam.split(',').map((s) => s.trim());
+      if (a && b) {
+        setPkLeaderA(a);
+        setPkLeaderB(b);
+        setPkDomain(params.get('domain') || 'all');
+        setPkOpen(true);
+      }
+    }
+  }, []);
+
   const handleOpenLeader = (leaderId: string) => {
     setSelectedLeaderId(leaderId);
-    navigateTab('leaders');
+    const url = new URL(window.location.href);
+    url.searchParams.set('tab', 'leaders');
+    url.searchParams.set('leader', leaderId);
+    if (url.href !== window.location.href) window.history.pushState(null, '', url);
+    applyTab('leaders');
+    setMobileMenuOpen(false);
   };
 
   const handleOpenChatWithLeader = (leaderId: string, initialPrompt?: string) => {
@@ -398,10 +463,29 @@ function WorkspaceShell({
     navigateTab('chat');
   };
 
+  const handleAskRag = (question: string) => {
+    setRagInitialQuery({ text: question, key: Date.now() });
+    navigateTab('rag');
+  };
+
+  const syncPkParams = (leaderAId?: string, leaderBId?: string, domainTag = 'all') => {
+    const url = new URL(window.location.href);
+    if (leaderAId && leaderBId) {
+      url.searchParams.set('pk', `${leaderAId},${leaderBId}`);
+      if (domainTag && domainTag !== 'all') url.searchParams.set('domain', domainTag);
+      else url.searchParams.delete('domain');
+    } else {
+      url.searchParams.delete('pk');
+      url.searchParams.delete('domain');
+    }
+    if (url.href !== window.location.href) window.history.replaceState(null, '', url);
+  };
+
   const handleStartPk = (leaderAId?: string, domainTag = 'all') => {
     setPkLeaderA(leaderAId);
     setPkLeaderB(undefined);
     setPkDomain(domainTag);
+    syncPkParams(undefined, undefined);
     setPkOpen(true);
   };
 
@@ -409,7 +493,13 @@ function WorkspaceShell({
     setPkLeaderA(leaderAId);
     setPkLeaderB(leaderBId);
     setPkDomain(domainTag);
+    syncPkParams(leaderAId, leaderBId, domainTag);
     setPkOpen(true);
+  };
+
+  const handleClosePk = () => {
+    setPkOpen(false);
+    syncPkParams(undefined, undefined);
   };
 
   const activeNavItem = NAV_ITEMS.find((i) => i.id === activeTab) ?? NAV_ITEMS[0];
@@ -649,6 +739,26 @@ function WorkspaceShell({
 
           <div className="flex items-center gap-2 shrink-0">
             <button
+              type="button"
+              onClick={() => setCommandOpen(true)}
+              aria-label={t('快捷搜索与跳转', 'Quick search and jump')}
+              className="inline-flex items-center gap-1.5 min-h-9 px-2 sm:px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+            >
+              <Search className="w-3.5 h-3.5" aria-hidden="true" />
+              <span className="hidden sm:inline">{t('快捷跳转', 'Jump')}</span>
+              <kbd className="hidden md:inline-flex items-center px-1 py-0.5 text-[10px] font-mono leading-none text-slate-400 bg-slate-100 dark:bg-slate-800 rounded">
+                ⌘K
+              </kbd>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleStartPk()}
+              aria-label={t('双人 PK 对比', 'Dual PK')}
+              className="lg:hidden inline-flex items-center justify-center min-h-9 min-w-9 rounded-md border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+            >
+              <Scale className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+            <button
               onClick={toggleLang}
               className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
               aria-label={t('切换中英文', 'Switch language')}
@@ -755,6 +865,7 @@ function WorkspaceShell({
 
             {activeTab === 'rag' && (
               <RagSearchView
+                initialQuery={ragInitialQuery}
                 onSelectEvidence={selectEvidence}
                 onOpenLeader={handleOpenLeader}
               />
@@ -772,31 +883,57 @@ function WorkspaceShell({
       <BackToTopButton label={t('回到顶部', 'Back to top')} shortLabel={t('顶部', 'Top')} />
 
       {/* Dialog chunks are not loaded until the corresponding action opens them. */}
-      <LazyDialog open={Boolean(evidenceVp)} onClose={closeEvidence}>
-        <EvidenceDrawer
-          viewpoint={evidenceVp}
-          onClose={closeEvidence}
-          onOpenLeader={handleOpenLeader}
-          onStartPk={(leaderId, domainTag) => handleStartPk(leaderId, domainTag)}
-          onChatWithLeader={handleOpenChatWithLeader}
-          onViewpointUpdated={(updated) => {
-            setEvidenceVp(previous => previous?.id === updated.id ? updated : previous);
-            setNotebookViewpoints((prev) => prev.map((v) => (v.id === updated.id ? updated : v)));
-            invalidateApiCache();
-            setRefreshTick((tick) => tick + 1);
-          }}
-        />
-      </LazyDialog>
+      {(() => {
+        const evidenceIndex = evidenceVp ? evidenceList.findIndex((v) => v.id === evidenceVp.id) : -1;
+        const canStep = evidenceIndex >= 0 && evidenceList.length > 1;
+        return (
+          <LazyDialog open={Boolean(evidenceVp)} onClose={closeEvidence}>
+            <EvidenceDrawer
+              viewpoint={evidenceVp}
+              onClose={closeEvidence}
+              onOpenLeader={handleOpenLeader}
+              onStartPk={(leaderId, domainTag) => handleStartPk(leaderId, domainTag)}
+              onChatWithLeader={handleOpenChatWithLeader}
+              onPrev={canStep && evidenceIndex > 0 ? () => selectEvidence(evidenceList[evidenceIndex - 1], evidenceList) : undefined}
+              onNext={canStep && evidenceIndex < evidenceList.length - 1 ? () => selectEvidence(evidenceList[evidenceIndex + 1], evidenceList) : undefined}
+              positionLabel={canStep ? `${evidenceIndex + 1} / ${evidenceList.length}` : undefined}
+              onViewpointUpdated={(updated) => {
+                setEvidenceVp(previous => previous?.id === updated.id ? updated : previous);
+                setEvidenceList(prev => prev.map((v) => (v.id === updated.id ? updated : v)));
+                setNotebookViewpoints((prev) => prev.map((v) => (v.id === updated.id ? updated : v)));
+                invalidateApiCache();
+                setRefreshTick((tick) => tick + 1);
+              }}
+            />
+          </LazyDialog>
+        );
+      })()}
 
-      <LazyDialog open={pkOpen} onClose={() => setPkOpen(false)}>
+      <LazyDialog open={pkOpen} onClose={handleClosePk}>
         <PkModal
           open={pkOpen}
           leaders={leaders}
           initialLeaderAId={pkLeaderA}
           initialLeaderBId={pkLeaderB}
           initialDomain={pkDomain}
-          onClose={() => setPkOpen(false)}
+          onClose={handleClosePk}
           onSelectEvidence={selectEvidence}
+        />
+      </LazyDialog>
+
+      <LazyDialog open={commandOpen} onClose={() => setCommandOpen(false)}>
+        <CommandPaletteModal
+          open={commandOpen}
+          leaders={leaders}
+          onClose={() => setCommandOpen(false)}
+          onOpenLeader={handleOpenLeader}
+          onNavigateTab={(tab) => navigateTab(tab)}
+          onAskRag={handleAskRag}
+          onOpenPk={() => handleStartPk()}
+          onOpenBriefing={() => {
+            navigateTab('pulse');
+            setBriefingOpen(true);
+          }}
         />
       </LazyDialog>
 

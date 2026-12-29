@@ -11,6 +11,7 @@ import { LeaderAvatar } from './LeaderAvatar.tsx';
 import { SafeMarkdown } from './SafeMarkdown.tsx';
 
 interface RagSearchViewProps {
+  initialQuery?: { text: string; key: number } | null;
   onSelectEvidence: (vp: ViewpointRecord) => void;
   onOpenLeader: (leaderId: string) => void;
 }
@@ -23,10 +24,33 @@ const STARTER_QUESTIONS = [
 ];
 
 const RAG_SESSION_STORAGE_KEY = 'bigold_last_rag_result_v1';
+const RAG_HISTORY_STORAGE_KEY = 'bigold_rag_history_v1';
+type RagHistoryEntry = { question: string; domainTag: string };
 
-export function RagSearchView({ onSelectEvidence, onOpenLeader }: RagSearchViewProps) {
+function readRagHistory(): RagHistoryEntry[] {
+  try {
+    const raw = localStorage.getItem(RAG_HISTORY_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is RagHistoryEntry =>
+          Boolean(item) &&
+          typeof item === 'object' &&
+          typeof (item as RagHistoryEntry).question === 'string' &&
+          typeof (item as RagHistoryEntry).domainTag === 'string'
+      )
+      .slice(0, 8);
+  } catch {
+    return [];
+  }
+}
+
+export function RagSearchView({ initialQuery, onSelectEvidence, onOpenLeader }: RagSearchViewProps) {
   const { lang, t } = useLanguage();
   const { openSaveToNotebook } = useResearchWorkspace();
+  const [history, setHistory] = useState<RagHistoryEntry[]>(() => readRagHistory());
   const [question, setQuestion] = useState(() => {
     try {
       const saved = sessionStorage.getItem(RAG_SESSION_STORAGE_KEY);
@@ -80,12 +104,29 @@ export function RagSearchView({ onSelectEvidence, onOpenLeader }: RagSearchViewP
         lang,
       });
       setResult(data);
+      setHistory((prev) => {
+        const next = [
+          { question: trimmed, domainTag: effectiveDomain },
+          ...prev.filter((item) => item.question !== trimmed),
+        ].slice(0, 8);
+        try {
+          localStorage.setItem(RAG_HISTORY_STORAGE_KEY, JSON.stringify(next));
+        } catch {
+          // ignore quota errors
+        }
+        return next;
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : t('检索失败，请稍后重试', 'Search failed. Please retry.'));
     } finally {
       setLoading(false);
     }
   };
+
+  useEffect(() => {
+    if (!initialQuery?.text) return;
+    void runQuery(initialQuery.text, 'all');
+  }, [initialQuery]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -213,6 +254,39 @@ export function RagSearchView({ onSelectEvidence, onOpenLeader }: RagSearchViewP
             </button>
           ))}
         </div>
+
+        {history.length > 0 && (
+          <div className="pt-2 border-t border-slate-100 dark:border-slate-800/80 flex flex-wrap items-center gap-1.5 text-[11px]">
+            <span className="text-slate-400 dark:text-slate-500 mr-0.5">
+              {t('最近提问：', 'Recent:')}
+            </span>
+            {history.map((item) => (
+              <button
+                key={item.question}
+                type="button"
+                onClick={() => void runQuery(item.question, item.domainTag)}
+                className="max-w-[220px] truncate px-2 py-0.5 rounded-full border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/60 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                title={item.question}
+              >
+                {item.question}
+              </button>
+            ))}
+            <button
+              type="button"
+              onClick={() => {
+                setHistory([]);
+                try {
+                  localStorage.removeItem(RAG_HISTORY_STORAGE_KEY);
+                } catch {
+                  // ignore storage errors
+                }
+              }}
+              className="ml-auto text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:underline"
+            >
+              {t('清空', 'Clear')}
+            </button>
+          </div>
+        )}
       </form>
 
       {error && (

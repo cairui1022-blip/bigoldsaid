@@ -1,7 +1,7 @@
 import { forecastTarget } from '../lib/forecastTimeline.ts';
 import { WorkspaceDialog } from './WorkspaceDialog.tsx';
-import React, { useEffect, useState } from 'react';
-import { ArrowLeftRight, Check, Copy, Download, ExternalLink, X } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { ArrowLeftRight, Check, Copy, Download, ExternalLink, Link2, X } from 'lucide-react';
 import { apiGet } from '../lib/api.ts';
 import { DOMAIN_TAGS } from '../lib/constants.ts';
 import {
@@ -44,6 +44,28 @@ export function PkModal({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
+
+  const curatedMatchups = useMemo(() => {
+    const specs: Array<{ a: string; b: string; label: string; domain: string }> = [
+      { a: 'Sam Altman', b: 'Dario Amodei', label: 'Altman vs Amodei', domain: 'AI与世界模型' },
+      { a: 'Elon Musk', b: 'Yann LeCun', label: 'Musk vs LeCun', domain: 'AI与世界模型' },
+      { a: 'Jensen Huang', b: 'Satya Nadella', label: '黄仁勋 vs 纳德拉', domain: 'all' },
+      { a: 'Warren Buffett', b: 'Ray Dalio', label: '巴菲特 vs 达利欧', domain: 'all' },
+    ];
+    const findLeader = (query: string) => {
+      const q = query.toLowerCase();
+      return leaders.find(
+        (l) => l.name.toLowerCase() === q || (l.nameCn && l.nameCn.toLowerCase() === q)
+      );
+    };
+    return specs.flatMap((spec) => {
+      const la = findLeader(spec.a);
+      const lb = findLeader(spec.b);
+      if (!la || !lb || la.id === lb.id) return [];
+      return [{ label: spec.label, leaderAId: la.id, leaderBId: lb.id, domain: spec.domain }];
+    });
+  }, [leaders]);
 
   useEffect(() => {
     if (!open || leaders.length < 2) return;
@@ -104,6 +126,20 @@ export function PkModal({
       await navigator.clipboard.writeText(md);
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // Clipboard blocked
+    }
+  };
+
+  const handleCopyShareLink = async () => {
+    if (!leaderAId || !leaderBId) return;
+    const params = new URLSearchParams();
+    params.set('pk', `${leaderAId},${leaderBId}`);
+    if (domainTag !== 'all') params.set('domain', domainTag);
+    try {
+      await navigator.clipboard.writeText(`${window.location.origin}/?${params.toString()}`);
+      setCopiedLink(true);
+      setTimeout(() => setCopiedLink(false), 1800);
     } catch {
       // Clipboard blocked
     }
@@ -333,7 +369,16 @@ export function PkModal({
               同赛道并排核对核心结论、推演前提与目标时间节点
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleCopyShareLink}
+              disabled={!leaderAId || !leaderBId}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
+            >
+              {copiedLink ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Link2 className="w-3.5 h-3.5" />}
+              {copiedLink ? '已复制链接' : '复制链接'}
+            </button>
             <button
               onClick={handleCopyMarkdown}
               disabled={!data}
@@ -362,6 +407,32 @@ export function PkModal({
 
         {/* Selector Bar (Two Clean Stacked Rows — Zero Overlap) */}
         <div className="px-6 py-3.5 bg-slate-50/80 dark:bg-slate-900/50 border-b border-slate-200 dark:border-slate-800 space-y-3 shrink-0">
+          {curatedMatchups.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              <span className="text-slate-500 dark:text-slate-400 mr-0.5">热门对决：</span>
+              {curatedMatchups.map((preset) => {
+                const isActive = leaderAId === preset.leaderAId && leaderBId === preset.leaderBId && domainTag === preset.domain;
+                return (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    onClick={() => {
+                      setLeaderAId(preset.leaderAId);
+                      setLeaderBId(preset.leaderBId);
+                      setDomainTag(preset.domain);
+                    }}
+                    className={`px-2 py-0.5 rounded-full border transition-colors whitespace-nowrap ${
+                      isActive
+                        ? 'border-blue-600 bg-blue-50 text-blue-700 dark:border-blue-500 dark:bg-blue-950/60 dark:text-blue-300 font-medium'
+                        : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#141821] dark:text-slate-300 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
           <div className="grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2.5">
             <select
               value={leaderAId}

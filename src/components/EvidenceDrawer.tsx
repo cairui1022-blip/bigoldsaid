@@ -8,9 +8,12 @@ import {
   BookmarkPlus,
   Camera,
   Check,
+  ChevronLeft,
+  ChevronRight,
   Copy,
   ExternalLink,
   Image as ImageIcon,
+  Link2,
   Loader2,
   MessageSquare,
   Play,
@@ -24,6 +27,7 @@ import {
 import type { ViewpointRecord } from '../types/research.ts';
 import {
   extractYouTubeVideoId,
+  formatDateShort,
   formatMarkdownCitation,
   formatTimestampSec,
   getYouTubeThumbnailUrl,
@@ -43,8 +47,11 @@ interface EvidenceDrawerProps {
   onClose: () => void;
   onOpenLeader: (leaderId: string) => void;
   onStartPk: (leaderId: string, domainTag: string) => void;
-  onChatWithLeader: (leaderId: string) => void;
+  onChatWithLeader: (leaderId: string, initialPrompt?: string) => void;
   onViewpointUpdated?: (updated: ViewpointRecord) => void;
+  onPrev?: () => void;
+  onNext?: () => void;
+  positionLabel?: string;
 }
 
 export function EvidenceDrawer({
@@ -54,14 +61,19 @@ export function EvidenceDrawer({
   onStartPk,
   onChatWithLeader,
   onViewpointUpdated,
+  onPrev,
+  onNext,
+  positionLabel,
 }: EvidenceDrawerProps) {
   const { isAdmin } = useAuth();
   const { lang } = useLanguage();
   const { openSaveToNotebook } = useResearchWorkspace();
   const [copied, setCopied] = useState(false);
   const [copiedQuote, setCopiedQuote] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
   const [iframeKey, setIframeKey] = useState(0);
   const [mediaMode, setMediaMode] = useState<'snapshot' | 'video'>('snapshot');
+  const markRef = useRef<HTMLElement | null>(null);
 
   // Inline video screenshot upload / URL persistence state
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -84,6 +96,7 @@ export function EvidenceDrawer({
   useEffect(() => {
     setCopied(false);
     setCopiedQuote(false);
+    setCopiedLink(false);
     setIframeKey((k) => k + 1);
     setShotError(null);
     setShotNotice(null);
@@ -91,6 +104,31 @@ export function EvidenceDrawer({
     setShotUrlInput('');
     setMediaMode('snapshot');
   }, [viewpoint?.id]);
+
+  useEffect(() => {
+    if (!viewpoint || (!onPrev && !onNext)) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (event.key === 'ArrowLeft' && onPrev) {
+        event.preventDefault();
+        onPrev();
+      } else if (event.key === 'ArrowRight' && onNext) {
+        event.preventDefault();
+        onNext();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [viewpoint, onPrev, onNext]);
 
   // Lazily fetch the source context for records coming from a lean list response.
   useEffect(() => {
@@ -169,6 +207,17 @@ export function EvidenceDrawer({
     }
   };
 
+  const handleCopyShareLink = async () => {
+    try {
+      const shareUrl = `${window.location.origin}/?viewpoint=${encodeURIComponent(viewpoint.id)}`;
+      await navigator.clipboard.writeText(shareUrl);
+      setCopiedLink(true);
+      setTimeout(() => setCopiedLink(false), 1800);
+    } catch {
+      // Fallback ignored if clipboard blocked
+    }
+  };
+
   const persistScreenshot = async (nextUrl: string | null, successLabel: string) => {
     if (!isAdmin) {
       setShotError('保存视频截图需要管理员权限（请在 /admin 独立管理端操作）。');
@@ -229,7 +278,10 @@ export function EvidenceDrawer({
     return (
       <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400 whitespace-pre-wrap">
         {before}
-        <mark className="bg-amber-200/70 dark:bg-amber-500/25 text-slate-900 dark:text-amber-100 rounded px-0.5">
+        <mark
+          ref={markRef}
+          className="bg-amber-200/70 dark:bg-amber-500/25 text-slate-900 dark:text-amber-100 rounded px-0.5 scroll-my-16"
+        >
           {match}
         </mark>
         {after}
@@ -272,14 +324,45 @@ export function EvidenceDrawer({
             </div>
           </div>
 
-          <button
-            onClick={onClose}
-            className="p-2 rounded-md text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shrink-0"
-            aria-label="关闭溯源抽屉"
-            autoFocus
-          >
-            <span className="inline-flex items-center gap-1 text-xs"><X className="w-4 h-4" />关闭</span>
-          </button>
+          <div className="flex items-center gap-1 shrink-0">
+            {(onPrev || onNext) && (
+              <div className="flex items-center gap-0.5 mr-1">
+                {positionLabel && (
+                  <span className="text-[11px] font-mono tabular-nums text-slate-400 dark:text-slate-500 mr-1">
+                    {positionLabel}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={onPrev}
+                  disabled={!onPrev}
+                  aria-label="上一条观点"
+                  title="上一条观点（←）"
+                  className="p-1.5 rounded-md text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-30 transition-colors"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={onNext}
+                  disabled={!onNext}
+                  aria-label="下一条观点"
+                  title="下一条观点（→）"
+                  className="p-1.5 rounded-md text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-30 transition-colors"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+            <button
+              onClick={onClose}
+              className="p-2 rounded-md text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shrink-0"
+              aria-label="关闭溯源抽屉"
+              autoFocus
+            >
+              <span className="inline-flex items-center gap-1 text-xs"><X className="w-4 h-4" />关闭</span>
+            </button>
+          </div>
         </div>
 
         {/* Drawer Body */}
@@ -449,9 +532,23 @@ export function EvidenceDrawer({
             </button>
 
             <button
+              type="button"
+              onClick={handleCopyShareLink}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+            >
+              {copiedLink ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Link2 className="w-3.5 h-3.5" />}
+              {copiedLink ? '已复制链接' : '复制链接'}
+            </button>
+
+            <button
               onClick={() => {
                 onClose();
-                onChatWithLeader(viewpoint.leader.id);
+                onChatWithLeader(
+                  viewpoint.leader.id,
+                  lang === 'en'
+                    ? `Regarding your statement (${formatDateShort(viewpoint.publishedAt)}): "${viewpoint.summary}" — what are the key premises and latest updates behind this view?`
+                    : `关于你在 ${formatDateShort(viewpoint.publishedAt)} 提到的「${viewpoint.summary}」，能结合你的思考框架展开讲讲背后的核心前提与最新进展吗？`
+                );
               }}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
             >
@@ -707,9 +804,22 @@ export function EvidenceDrawer({
                 </div>
 
                 <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800/80">
-                  <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-1.5">
-                    {viewpoint.sourceDateVerified ? '来源上下文或存档摘录' : '历史存档材料 · 原话或日期待核'}
-                  </p>
+                  <div className="flex items-center justify-between gap-2 mb-1.5">
+                    <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                      {viewpoint.sourceDateVerified ? '来源上下文或存档摘录' : '历史存档材料 · 原话或日期待核'}
+                    </p>
+                    {effectiveRawText &&
+                      viewpoint.evidenceQuote &&
+                      effectiveRawText.toLowerCase().includes(viewpoint.evidenceQuote.toLowerCase()) && (
+                        <button
+                          type="button"
+                          onClick={() => markRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' })}
+                          className="text-[11px] font-medium text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap shrink-0"
+                        >
+                          定位原话
+                        </button>
+                      )}
+                  </div>
                   {loadingRawText ? (
                     <div className="flex items-center gap-2 py-2 text-xs text-slate-400">
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />

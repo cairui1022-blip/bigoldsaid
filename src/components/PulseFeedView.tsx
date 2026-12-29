@@ -1,6 +1,7 @@
 import { forecastTarget } from '../lib/forecastTimeline.ts';
 import React, { lazy, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  BookmarkCheck,
   BookmarkPlus,
   Check,
   ChevronDown,
@@ -8,6 +9,7 @@ import {
   FileSearch,
   MessageSquare,
   Newspaper,
+  Plus,
   Scale,
   Search,
   SlidersHorizontal,
@@ -16,6 +18,7 @@ import {
 } from 'lucide-react';
 import { apiGet, getCachedApiGet, invalidateApiCache } from '../lib/api.ts';
 import { DOMAIN_TAGS } from '../lib/constants.ts';
+import { MIN_CREDIBILITY_SAMPLE } from '../lib/credibility.ts';
 import {
   formatDateShort,
   formatMarkdownCitation,
@@ -27,7 +30,7 @@ import {
 import { matchesLeaderQuery } from '../lib/leaderSearch.ts';
 import { localizeDomain, useLanguage } from '../context/LanguageContext.tsx';
 import { useResearchWorkspace } from '../context/ResearchWorkspaceContext.tsx';
-import type { LeaderRecord, PlatformType, ViewpointRecord } from '../types/research.ts';
+import type { CredibilityLeaderboardResponse, LeaderRecord, PlatformType, ViewpointRecord } from '../types/research.ts';
 import { LeaderAvatar } from './LeaderAvatar.tsx';
 import { ViewpointEvidenceStatus } from './ViewpointEvidenceStatus.tsx';
 import { publicationDate } from '../lib/publicationWindow.ts';
@@ -49,7 +52,7 @@ interface PulseFeedViewProps {
   onOpenBriefing: () => void;
   onCloseBriefing: () => void;
   onOpenEvidenceById: (id: string, trigger: HTMLElement) => Promise<void>;
-  onSelectEvidence: (vp: ViewpointRecord) => void;
+  onSelectEvidence: (vp: ViewpointRecord, list?: ViewpointRecord[]) => void;
   onOpenLeader: (leaderId: string) => void;
   onOpenCredibility?: () => void;
   onOpenForecastTimeline: () => void;
@@ -86,8 +89,25 @@ export function PulseFeedView({
   onStartPk,
   onStartPkPair,
 }: PulseFeedViewProps) {
-  const { followedLeaderIds, followedDomains, openSaveToNotebook } = useResearchWorkspace();
+  const {
+    notebooks,
+    followedLeaderIds,
+    followedDomains,
+    isLeaderFollowed,
+    watchlistLoaded,
+    toggleLeaderFollow,
+    openSaveToNotebook,
+  } = useResearchWorkspace();
   const { lang, t } = useLanguage();
+  const savedViewpointIds = useMemo(
+    () =>
+      new Set(
+        notebooks.flatMap((nb) =>
+          nb.items.flatMap((item) => (item.viewpointId ? [item.viewpointId] : []))
+        )
+      ),
+    [notebooks]
+  );
   const [credibilityByLeader, setCredibilityByLeader] = useState<
     Record<string, { accuracyRate: number | null; reviewedCount: number; isRanked: boolean }>
   >({});
@@ -95,21 +115,16 @@ export function PulseFeedView({
   useEffect(() => {
     if (!active) return;
     let cancelled = false;
-    apiGet<{
-      leaders?: Array<{
-        leader: { id: string };
-        metrics: { accuracyRate: number | null; reviewedCount: number; isRanked: boolean };
-      }>;
-    }>('/api/leaderboard/credibility')
+    apiGet<CredibilityLeaderboardResponse>('/api/leaderboard/credibility')
       .then((res) => {
-        if (cancelled || !Array.isArray(res.leaders)) return;
+        if (cancelled || !Array.isArray(res.entries)) return;
         const map: Record<string, { accuracyRate: number | null; reviewedCount: number; isRanked: boolean }> = {};
-        for (const item of res.leaders) {
-          if (item.metrics.reviewedCount > 0) {
-            map[item.leader.id] = {
-              accuracyRate: item.metrics.accuracyRate,
-              reviewedCount: item.metrics.reviewedCount,
-              isRanked: item.metrics.isRanked,
+        for (const entry of res.entries) {
+          if (entry.totalReviewed > 0) {
+            map[entry.leader.id] = {
+              accuracyRate: entry.accuracyRate,
+              reviewedCount: entry.totalReviewed,
+              isRanked: entry.totalReviewed >= MIN_CREDIBILITY_SAMPLE,
             };
           }
         }
@@ -883,6 +898,8 @@ export function PulseFeedView({
                     const ts = formatTimestampSec(vp.videoTimestampSec);
                     const target = vp.viewpointType === 'prediction' ? forecastTarget(vp) : null;
                     const cred = credibilityByLeader[vp.leader.id];
+                    const followed = isLeaderFollowed(vp.leader.id);
+                    const isSaved = savedViewpointIds.has(vp.id);
                     return (
                       <article
                         key={vp.id}
@@ -919,17 +936,31 @@ export function PulseFeedView({
                                 title={t('查看人物预测信用榜', 'View forecast credibility leaderboard')}
                                 className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-mono tabular-nums font-medium transition-colors ${
                                   cred.isRanked && cred.accuracyRate !== null
-                                    ? cred.accuracyRate >= 0.7
+                                    ? cred.accuracyRate >= 70
                                       ? 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-950/60 dark:text-emerald-300'
                                       : 'bg-blue-50 text-blue-700 hover:bg-blue-100 dark:bg-blue-950/60 dark:text-blue-300'
                                     : 'bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300'
                                 }`}
                               >
                                 {cred.isRanked && cred.accuracyRate !== null
-                                  ? t(`兑现 ${Math.round(cred.accuracyRate * 100)}% · ${cred.reviewedCount}`, `${Math.round(cred.accuracyRate * 100)}% acc · ${cred.reviewedCount}`)
+                                  ? t(`兑现 ${Math.round(cred.accuracyRate)}% · ${cred.reviewedCount}`, `${Math.round(cred.accuracyRate)}% acc · ${cred.reviewedCount}`)
                                   : t(`已复盘 ${cred.reviewedCount}`, `${cred.reviewedCount} rev`)}
                               </button>
                             )}
+                            <button
+                              type="button"
+                              disabled={!watchlistLoaded}
+                              onClick={() => void toggleLeaderFollow(vp.leader.id)}
+                              aria-pressed={followed}
+                              className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors disabled:opacity-40 ${
+                                followed
+                                  ? 'bg-amber-50 text-amber-700 hover:bg-amber-100 dark:bg-amber-950/50 dark:text-amber-300'
+                                  : 'text-slate-400 hover:text-slate-700 hover:bg-slate-100 dark:text-slate-500 dark:hover:text-slate-200 dark:hover:bg-slate-800'
+                              }`}
+                            >
+                              {followed ? <Check className="w-2.5 h-2.5" aria-hidden="true" /> : <Plus className="w-2.5 h-2.5" aria-hidden="true" />}
+                              {followed ? t('已关注', 'Following') : t('关注', 'Follow')}
+                            </button>
                             <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">
                               ·
                             </span>
@@ -957,7 +988,7 @@ export function PulseFeedView({
                           <h2 className="text-[15px] sm:text-base font-medium leading-relaxed text-slate-900 dark:text-slate-50">
                             <button
                               type="button"
-                              onClick={() => onSelectEvidence(vp)}
+                              onClick={() => onSelectEvidence(vp, viewpoints)}
                               className="text-left hover:text-blue-700 dark:hover:text-blue-400 transition-colors"
                             >
                               {vp.summary}
@@ -995,9 +1026,15 @@ export function PulseFeedView({
                           </div>
 
                           <div className="flex flex-wrap items-start gap-x-3.5 gap-y-2 min-w-0 text-xs">
+                            {isSaved && (
+                              <span className="inline-flex items-center gap-1 py-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
+                                <BookmarkCheck className="w-3.5 h-3.5" aria-hidden="true" />
+                                {t('已收藏', 'Saved')}
+                              </span>
+                            )}
                             <button
                               type="button"
-                              onClick={() => onSelectEvidence(vp)}
+                              onClick={() => onSelectEvidence(vp, viewpoints)}
                               className="inline-flex items-center gap-1 py-1 font-medium text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap"
                             >
                               <FileSearch className="w-3.5 h-3.5" />
@@ -1076,6 +1113,35 @@ export function PulseFeedView({
           })}
         </div>
       )}
+
+      {/* Low-freshness nudge when default 7-day window has fewer than 5 items */}
+      {!loading &&
+        !error &&
+        !day &&
+        days === 7 &&
+        total > 0 &&
+        total < 5 &&
+        !search.trim() &&
+        domain === 'all' &&
+        viewpointType === 'all' &&
+        platformFilter === 'all' &&
+        verification === 'all' &&
+        selectedLeaderIds.length === 0 &&
+        !watchlistOnly && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50/80 px-4 py-2.5 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-900/40 dark:text-slate-300">
+            <span>{t(`近 7 天共 ${total} 条已核验动态`, `${total} verified viewpoints in the last 7 days`)}</span>
+            <button
+              type="button"
+              onClick={() => {
+                setDays(30);
+                setPage(1);
+              }}
+              className="font-medium text-blue-700 hover:underline dark:text-blue-400"
+            >
+              {t('查看近 30 天', 'View last 30 days')}
+            </button>
+          </div>
+        )}
 
       {/* Clean Pagination */}
       {!error && total > pageSize && (
